@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Repositories · Agent Worker Service{% endblock %}
+{% block content %}
+<div class="page-heading"><div><h1>Repositories</h1><p>Approved repositories and machine access checks</p></div></div>
+<section class="panel">
+  <div class="table-wrap"><table><thead><tr><th>Repository</th><th>Admission</th><th>Details</th><th></th></tr></thead><tbody>
+  {% for repo in repos %}
+  <tr><td><a href="https://github.com/{{ repo.name }}">{{ repo.name }}</a></td><td><span class="state {{ repo.state }}">{{ repo.state }}</span></td><td>{{ repo.error or '—' }}</td>
+  <td><form method="post" action="/actions/remove/{{ repo.name }}"><input type="hidden" name="token" value="{{ csrf }}"><button class="secondary danger">Remove</button></form></td></tr>
+  {% else %}<tr><td colspan="4">No repositories registered.</td></tr>{% endfor %}
+  </tbody></table></div>
+</section>
+<section class="panel">
+  <h2>Approve a repository</h2>
+  <p>On a trusted machine, verify the manager's access, branch protection and effective CODEOWNERS. Run the verification command with a manager token and the separate registration credential.</p>
+  <pre>agent-worker-service verify OWNER/REPO --manager {{ config.identity.manager }} --developer {{ config.identity.developer }} --service-url http://127.0.0.1:8765</pre>
+  <p>Invite the machine account as a write collaborator on GitHub before running the command. The service accepts only invitations to approved repositories.</p>
+</section>
+{% endblock %}

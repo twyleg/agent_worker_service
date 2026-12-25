@@ -1,0 +1,11 @@
+Agent Worker Service
+Copyright (C) 2024 twyleg (Torsten Wylegala), upstream Agent Worker.
+
+This project incorporates and adapts code and tests from twyleg/agent_worker,
+commit 98e365f864bc4e454c0551447782732bc3f66100.
+https://github.com/twyleg/agent_worker/tree/98e365f864bc4e454c0551447782732bc3f66100
+
+The upstream work and these adaptations are distributed under the GNU General
+Public License, version 3. See LICENSE. The standalone service, its HTTP API,
+browser interface, persistence and packaging are modifications to that work.
+See README.md for the module-level attribution and operational differences.

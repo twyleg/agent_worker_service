@@ -1,0 +1,14 @@
+[Unit]
+Description=Agent Worker Service
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/agent-worker-service serve
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=3h
+UMask=0077
+
+[Install]
+WantedBy=default.target

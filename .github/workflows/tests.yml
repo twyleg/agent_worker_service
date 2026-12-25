@@ -1,0 +1,31 @@
+name: Tests
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.11', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install '.[test]'
+      - run: python -m pytest
+      - run: python -m build --wheel
+      - run: |
+          python -m venv /tmp/wheel-check
+          /tmp/wheel-check/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/wheel-check/bin/agent-worker-service --version
+          /tmp/wheel-check/bin/python - <<'PYTHON'
+          from importlib.resources import files
+          from importlib.util import find_spec
+          package = files("agent_worker_service")
+          for asset in ("templates/base.html", "templates/dashboard.html", "templates/jobs.html",
+                        "templates/job.html", "templates/repositories.html", "templates/settings.html",
+                        "templates/job_table.html", "static/style.css", "agent-worker-service.service"):
+              assert package.joinpath(asset).is_file(), asset
+          assert find_spec("agent_worker") is None
+          PYTHON
