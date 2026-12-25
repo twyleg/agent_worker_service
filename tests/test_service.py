@@ -240,7 +240,7 @@ def test_lost_pr_response_retry_reuses_completed_result(service_paths, fake_code
 def test_authentication_validation_csrf_and_assets(service_paths, monkeypatch):
     github = FakeGitHub()
     with connect(service_paths, github) as client:
-        assert client.get("/api/v1/version").json()["api_version"] == "v1"
+        assert client.get("/api/v1/version").json() == {"api_version": "v1", "version": __version__}
         assert client.get("/api/v1/status").status_code == 401
         assert client.get("/api/v1/status", headers=REGISTER).status_code == 401
         assert client.post("/api/v1/repositories", headers=AUTH, json=REGISTRATION_BODY).status_code == 403
@@ -258,7 +258,9 @@ def test_authentication_validation_csrf_and_assets(service_paths, monkeypatch):
         assert client.get("/api/v1/config", headers=AUTH).json()["desired"]["interval"] == 10
         monkeypatch.setattr(web, "read_usage", Mock(side_effect=RuntimeError(MACHINE)))
         assert client.get("/api/v1/usage", headers=AUTH).json() == {"available": False, "error": "[redacted]"}
-        assert "stylesheet" in client.get("/", auth=("admin", MANAGEMENT)).text
+        dashboard = client.get("/", auth=("admin", MANAGEMENT)).text
+        assert "stylesheet" in dashboard
+        assert __version__ in dashboard
         assert client.get("/static/style.css").status_code == 200
         assert "/api/v1/repositories" in client.get("/openapi.json").json()["paths"]
         for url in ("/api/v1/config", "/api/v1/status", "/api/v1/repositories", "/api/v1/jobs"):

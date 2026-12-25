@@ -9,6 +9,9 @@ from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from agent_worker_service import __version__
+from agent_worker_service._version import get_versions
+
 
 def check_cli(command: list[str], home: Path) -> None:
     args = [*command, "--home", str(home)]
@@ -32,10 +35,20 @@ def main() -> None:
         for asset in (
             "templates/base.html", "templates/dashboard.html", "templates/jobs.html",
             "templates/job.html", "templates/repositories.html", "templates/settings.html",
-            "templates/job_table.html", "static/style.css", "agent-worker-service.service",
+            "templates/job_table.html", "static/style.css", "systemd/agent-worker-service.service",
         ):
-            assert package.joinpath(asset).is_file(), asset
+            assert package.joinpath("resources", asset).is_file(), asset
+        for old_path in ("templates", "static", "agent-worker-service.service"):
+            assert not package.joinpath(old_path).exists(), old_path
         assert find_spec("agent_worker") is None
+        assert find_spec("versioneer") is None
+        assert __version__ == version("agent-worker-service")
+        version_info = get_versions()
+        assert version_info["error"] is None
+        checkout = Path(__file__).resolve().parents[1]
+        if (checkout / ".git").exists():
+            revision = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
+            assert version_info["full-revisionid"] == revision
         print("Installed console, module, version, help and package assets verified.")
 
 

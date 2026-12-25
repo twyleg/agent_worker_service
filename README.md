@@ -15,7 +15,7 @@ authenticated as the Linux account that will run the service. Check
 Install from a release wheel or from this repository.
 
 ```bash
-pipx install ./dist/agent_worker_service-0.1.0-py3-none-any.whl
+pipx install ./dist/agent_worker_service-VERSION-py3-none-any.whl  # Substitute the wheel's version
 # Or, from the source checkout:
 pipx install .
 agent-worker-service --version
@@ -257,15 +257,15 @@ the execution thread is blocked, so status, history and logs stay available.
 
 ## Optional systemd user unit
 
-The package includes `agent-worker-service.service`. Copy the packaged unit to
-`~/.config/systemd/user/agent-worker-service.service` (from the checkout, copy
-`agent_worker_service/agent-worker-service.service`). The default ExecStart
-assumes pipx's executable is in `~/.local/bin`. Adjust the PATH for Codex if
-needed and the ExecStart `--home` option for nondefault storage.
+The package includes `resources/systemd/agent-worker-service.service`. Copy the
+packaged unit to `~/.config/systemd/user/agent-worker-service.service`. The
+checkout path is shown below. The default ExecStart assumes pipx's executable
+is in `~/.local/bin`. Adjust the PATH for Codex if needed and the ExecStart
+`--home` option for nondefault storage.
 
 ```bash
 mkdir -p ~/.config/systemd/user
-cp agent_worker_service/agent-worker-service.service ~/.config/systemd/user/
+cp agent_worker_service/resources/systemd/agent-worker-service.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now agent-worker-service.service
 systemctl --user status agent-worker-service.service
@@ -339,6 +339,21 @@ console entry point, module invocation, help, version and packaged HTML,
 CSS and systemd unit from an independent wheel installation. CI runs all
 four Python environments and the CLI check once on Linux without live
 credentials. Missing required interpreters fail their matrix jobs.
+
+Versioneer derives the package and running service version from Git using
+unprefixed release tags such as `0.1.0`, following the original project's
+convention. Untagged checkouts report a development version including the
+commit hash. Use a full Git checkout with tags when building releases.
+The build embeds the calculated version in the wheel and source distribution,
+so installed packages can report their version independently of Git.
+The build configuration remains in `pyproject.toml`, with a minimal `setup.py`
+for Versioneer's setuptools hooks.
+
+Packaged resources live under `agent_worker_service/resources/`, with
+`templates/`, `static/` and `systemd/` subdirectories. Existing installed
+systemd units can continue to be used during an upgrade. Start with a clean
+generated `build/` directory when rebuilding a checkout with the old resource
+layout to avoid including stale files in the wheel.
 
 The CLI uses `simple-python-app` 0.4.1 for command registration and dispatch.
 Existing commands, options, exit codes, credential prompts, service data

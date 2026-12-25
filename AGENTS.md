@@ -49,4 +49,6 @@ The full matrix is `py311`, `py312`, `py313`, `py314` and `cli`. Use `tox -e pyt
 
 Report any skipped or unavailable interpreters separately from passing environments. CI must run each configured matrix entry. For packaging, entry point or web asset changes, verify the installed wheel outside the source tree.
 
+Use Versioneer for Git-derived versions, with unprefixed release tags. Keep package metadata in `pyproject.toml` and the setuptools Versioneer hooks in `setup.py`. Keep packaged templates, static assets and systemd units under `agent_worker_service/resources/`.
+
 Update the README when setup, configuration, API behavior or operating procedures change. Report what changed, which checks ran, failures and anything still unverified.

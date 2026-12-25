@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=77", "wheel"]
+requires = ["setuptools>=77", "wheel", "versioneer[toml]==0.29"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-worker-service"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Standalone GitHub and Codex issue worker service"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -31,7 +31,15 @@ agent-worker-service = "agent_worker_service.cli:main"
 include = ["agent_worker_service*"]
 
 [tool.setuptools.package-data]
-agent_worker_service = ["templates/*.html", "static/*.css", "*.service"]
+agent_worker_service = ["resources/templates/*.html", "resources/static/*.css", "resources/systemd/*.service"]
+
+[tool.versioneer]
+VCS = "git"
+style = "pep440"
+versionfile_source = "agent_worker_service/_version.py"
+versionfile_build = "agent_worker_service/_version.py"
+tag_prefix = ""
+parentdir_prefix = ""
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

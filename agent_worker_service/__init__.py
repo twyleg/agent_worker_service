@@ -1,5 +1,6 @@
 """Standalone agent worker service."""
-from importlib.metadata import version
+from agent_worker_service._version import get_versions
 
-__version__ = version("agent-worker-service")
+__version__ = get_versions()["version"]
+del get_versions
 API_VERSION = "v1"

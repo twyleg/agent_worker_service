@@ -26,7 +26,7 @@ from .context import validate_identity, validate_repo
 from .runtime import Runtime
 from .store import Conflict, Missing
 
-ASSETS = Path(__file__).parent
+ASSETS = Path(__file__).parent / "resources"
 
 bearer = HTTPBearer(auto_error=False)
 basic = HTTPBasic(auto_error=False)
