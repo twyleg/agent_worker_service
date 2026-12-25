@@ -313,16 +313,55 @@ Git/GitHub operations).
 
 ## Development and verification
 
+Create a fresh virtual environment from the repository root and install the
+service and all development tools in editable mode.
+
+**Bash**
+
 ```bash
-python3 -m venv .venv
-. .venv/bin/activate
-pip install 'tox>=4,<5'
+python -m venv venv
+source venv/bin/activate
+pip install -e '.[dev]'
+```
+
+**Fish**
+
+```fish
+python -m venv venv
+source venv/bin/activate.fish
+pip install -e '.[dev]'
+```
+
+An editable installation uses Python source files directly from the checkout,
+so changes are available to subsequent invocations without reinstalling. The
+`agent-worker-service` console entry point and `python -m agent_worker_service`
+are available anywhere while the environment is active. Rerun the installation
+command after changing package metadata, dependencies or entry points.
+
+Development dependencies are defined in `pyproject.toml`. Install an
+individual extra to work with a smaller set of tools.
+
+| Extra | Tools | Installation |
+| --- | --- | --- |
+| `test` | pytest, HTTPX, build | `pip install -e '.[test]'` |
+| `lint` | Black, Ruff | `pip install -e '.[lint]'` |
+| `type` | mypy | `pip install -e '.[type]'` |
+| `docs` | Sphinx, Sphinx RTD theme | `pip install -e '.[docs]'` |
+| `dev` | All four extras, tox, Twine | `pip install -e '.[dev]'` |
+
+Use `pip install .` for a regular installation or `pip install -e .` for an
+editable installation with only the service's runtime dependencies.
+
+Run tests through tox from the repository root.
+
+```bash
 tox
 ```
 
-Tox builds and installs the service wheel with the `test` extra for each
-environment. A plain `tox` runs Python 3.11, 3.12, 3.13 and 3.14 and the
-installed CLI smoke check. These interpreters must be available on `PATH`.
+Tox builds and installs the service wheel with the `test` extra in pytest
+environments. The CLI smoke check uses only runtime dependencies. A plain
+`tox` runs Python 3.11, 3.12, 3.13 and 3.14 and the installed CLI smoke check.
+These interpreters must be available on `PATH`.
 For local development with fewer interpreters, select the environments you
 have installed.
 

@@ -36,6 +36,18 @@ Apply Robert C. Martin’s Clean Code principles pragmatically. Prefer code that
 
 Read the relevant code and tests before editing. For bug fixes, reproduce the failure with a regression test when practical. Test observable behavior, including the failure path, using fake services, temporary repositories and a fake Codex executable.
 
+Set up the standard development environment from the repository root.
+
+```bash
+python -m venv venv
+source venv/bin/activate
+pip install -e '.[dev]'
+```
+
+In Fish, activate the environment with `source venv/bin/activate.fish`. Editable installations expose changes to Python source files and install the CLI entry point. Reinstall after changing package metadata, dependencies or entry points.
+
+Declare development dependencies in `[project.optional-dependencies]` in `pyproject.toml`. Keep `test` (pytest, HTTPX, build), `lint` (Black, Ruff), `type` (mypy) and `docs` (Sphinx and its theme) independently installable with `pip install -e '.[EXTRA]'`. Compose `dev` from those extras plus tox and Twine. Keep development tools out of runtime dependencies and avoid duplicate requirements files.
+
 Use tox 4 as the shared test entry point for local development and CI. Keep supported Python environments and checks in `tox.ini`. Run these commands from the repository root.
 
 ```bash
@@ -45,7 +57,7 @@ tox -e cli                            # Installed wheel and CLI checks
 tox                                   # Full matrix and packaging checks
 ```
 
-The full matrix is `py311`, `py312`, `py313`, `py314` and `cli`. Use `tox -e pytest` for the current interpreter, `tox -e py311,cli` for a local subset and `--` to forward arguments to pytest. Tox tests the installed wheel using the `test` extra. Install tox as a development tool outside the service's runtime dependencies.
+The full matrix is `py311`, `py312`, `py313`, `py314` and `cli`. Use `tox -e pytest` for the current interpreter, `tox -e py311,cli` for a local subset and `--` to forward arguments to pytest. Tox tests the installed wheel using the `test` extra in pytest environments and only runtime dependencies in the CLI environment. Each environment should install only the dependencies required for its task.
 
 Report any skipped or unavailable interpreters separately from passing environments. CI must run each configured matrix entry. For packaging, entry point or web asset changes, verify the installed wheel outside the source tree.
 

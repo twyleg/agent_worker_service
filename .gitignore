@@ -1,4 +1,5 @@
 .venv/
+/venv/
 .tox/
 __pycache__/
 *.py[cod]
