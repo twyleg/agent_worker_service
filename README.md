@@ -316,13 +316,36 @@ Git/GitHub operations).
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-pip install -e '.[test]'
-python -m pytest
-python -m build --wheel
+pip install 'tox>=4,<5'
+tox
 ```
 
-CI runs on Linux Python 3.11 and 3.13 without live credentials. Tests use
-local HTTP servers for the real PyGithub adapter, fake GitHub representations
+Tox builds and installs the service wheel with the `test` extra for each
+environment. A plain `tox` runs Python 3.11, 3.12, 3.13 and 3.14 and the
+installed CLI smoke check. These interpreters must be available on `PATH`.
+For local development with fewer interpreters, select the environments you
+have installed.
+
+```bash
+tox -e pytest                            # Current interpreter
+tox -e pytest -- tests/test_service.py    # Focused pytest run
+tox -e py311                             # Specific Python version
+tox -e py314,cli                         # Local subset
+tox -e cli                               # Installed CLI and asset checks
+```
+
+Pytest arguments are forwarded after `--`. The CLI check exercises the
+console entry point, module invocation, help, version and packaged HTML,
+CSS and systemd unit from an independent wheel installation. CI runs all
+four Python environments and the CLI check once on Linux without live
+credentials. Missing required interpreters fail their matrix jobs.
+
+The CLI uses `simple-python-app` 0.4.1 for command registration and dispatch.
+Existing commands, options, exit codes, credential prompts, service data
+directories and the systemd unit work with this release. Upgrade with the
+normal procedure above. No service state or configuration migration is needed.
+
+Tests use local HTTP servers for the real PyGithub adapter, fake GitHub representations
 for workflow tests, temporary Git repositories and a fake Codex executable.
 The end-to-end service test registers a repository through the authenticated
 HTTP API, discovers an issue, runs the executable, checks a responsive browser

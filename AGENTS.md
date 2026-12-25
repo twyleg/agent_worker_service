@@ -45,6 +45,8 @@ tox -e cli                            # Installed wheel and CLI checks
 tox                                   # Full matrix and packaging checks
 ```
 
+The full matrix is `py311`, `py312`, `py313`, `py314` and `cli`. Use `tox -e pytest` for the current interpreter, `tox -e py311,cli` for a local subset and `--` to forward arguments to pytest. Tox tests the installed wheel using the `test` extra. Install tox as a development tool outside the service's runtime dependencies.
+
 Report any skipped or unavailable interpreters separately from passing environments. CI must run each configured matrix entry. For packaging, entry point or web asset changes, verify the installed wheel outside the source tree.
 
 Update the README when setup, configuration, API behavior or operating procedures change. Report what changed, which checks ran, failures and anything still unverified.

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import re
 import time
@@ -11,7 +12,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
-from agent_worker_service import cli, web, workflow
+from agent_worker_service import __version__, cli, web, workflow
 from agent_worker_service.config import Identity, Paths
 from agent_worker_service.git_operations import atomic_json
 from agent_worker_service.runtime import Runtime
@@ -272,25 +273,32 @@ def test_duplicate_worker_prevention(service_paths):
                 pass
 
 
-def test_manager_verification_never_sends_manager_token(service_paths, monkeypatch):
+def test_manager_verification_never_sends_manager_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     github = FakeGitHub()
     github.login = "manager"
-    monkeypatch.setattr(cli, "GitHub", lambda token: github)
-    monkeypatch.setattr(cli, "prompt_token", lambda stdin: MANAGER)
+    github_client = Mock(return_value=github)
+    monkeypatch.setattr(cli, "GitHub", github_client)
     monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: REGISTRATION)
     post = Mock(return_value=Mock(status_code=202))
     monkeypatch.setattr(cli.requests, "post", post)
-    args = ["verify", REPO, "--manager", "manager", "--developer", "developer", "--service-url", "http://127.0.0.1:8765"]
+    home = tmp_path / "trusted-client"
+    args = ["--home", str(home), "verify", REPO, "--manager", "manager", "--developer", "developer",
+            "--token-stdin", "--service-url", "http://127.0.0.1:8765"]
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(MANAGER + "\n"))
     assert cli.main(args) == 0
+    github_client.assert_called_once_with(MANAGER)
     assert MANAGER not in repr(post.call_args)
     assert post.call_args.kwargs["headers"] == REGISTER
     assert post.call_args.kwargs["json"] == REGISTRATION_BODY
     github.login = "developer"
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(MANAGER + "\n"))
     assert cli.main(args) == 1
     github.login = "manager"
     github.protection["required_pull_request_reviews"]["require_code_owner_reviews"] = False
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(MANAGER + "\n"))
     assert cli.main(args) == 1
     post.assert_called_once()
+    assert not home.exists()
 
 
 def test_only_approved_invitation_is_accepted(service_paths, monkeypatch):
@@ -370,13 +378,15 @@ def test_blocked_admission_requires_confirmed_nonadmin_access(service_paths, mon
         assert not github.posts
 
 
-def test_init_uses_private_separate_credentials(tmp_path, monkeypatch):
+def test_init_uses_private_separate_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     github = FakeGitHub()
-    monkeypatch.setattr(cli, "GitHub", lambda token: github)
-    monkeypatch.setattr(cli, "prompt_token", lambda stdin: MACHINE)
+    github_client = Mock(return_value=github)
+    monkeypatch.setattr(cli, "GitHub", github_client)
+    monkeypatch.setattr(cli.sys, "stdin", io.StringIO(MACHINE + "\n"))
     root = tmp_path / "new"
-    args = ["--home", str(root), "init", "--developer", "developer", "--manager", "manager"]
+    args = ["--home", str(root), "init", "--developer", "developer", "--manager", "manager", "--token-stdin"]
     assert cli.main(args) == 0
+    github_client.assert_called_once_with(MACHINE)
     paths = Paths(root)
     assert paths.machine_token.read_text().strip() == MACHINE
     assert paths.management_token.read_text() != paths.registration_token.read_text()
@@ -386,6 +396,86 @@ def test_init_uses_private_separate_credentials(tmp_path, monkeypatch):
     before = paths.management_token.read_text()
     assert cli.main(args) == 1
     assert paths.management_token.read_text() == before
+
+
+def test_cli_init_interactive_prompts_and_default_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    usernames = Mock(side_effect=["developer", "manager"])
+    token_prompt = Mock(return_value=MACHINE)
+    monkeypatch.setattr("builtins.input", usernames)
+    monkeypatch.setattr(cli.getpass, "getpass", token_prompt)
+    github_client = Mock(return_value=FakeGitHub())
+    monkeypatch.setattr(cli, "GitHub", github_client)
+
+    assert cli.main(["init", "--allow-unrestricted"]) == 0
+
+    assert usernames.call_count == 2
+    token_prompt.assert_called_once_with("GitHub personal access token: ")
+    github_client.assert_called_once_with(MACHINE)
+    paths = Paths(tmp_path / "agent-worker-service")
+    assert paths.machine_token.read_text().strip() == MACHINE
+    assert Identity.model_validate_json(paths.identity.read_text()).allow_unrestricted
+
+
+@pytest.mark.parametrize("options, host, port", [([], "127.0.0.1", 8765), (["--host", "localhost", "--port", "9000"], "localhost", 9000)])
+def test_cli_serve_starts_one_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: list[str], host: str, port: int) -> None:
+    paths = setup_paths(tmp_path / "service")
+    application = Mock()
+    create_app = Mock(return_value=application)
+    run = Mock()
+    monkeypatch.setattr(cli, "create_app", create_app)
+    monkeypatch.setattr(cli.uvicorn, "run", run)
+
+    assert cli.main(["--home", str(paths.root), "serve", *options]) == 0
+
+    create_app.assert_called_once()
+    assert create_app.call_args.args[0].root == paths.root
+    run.assert_called_once_with(application, host=host, port=port, workers=1, timeout_graceful_shutdown=7300, access_log=False)
+
+
+@pytest.mark.parametrize("args", [[], ["unknown"], ["--unknown"], ["init", "--unknown"], ["serve", "--port", "bad"],
+                                  ["verify", REPO], ["verify", REPO, "--manager", "manager", "--developer", "developer", "--unknown"]])
+def test_cli_invalid_arguments_do_not_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: list[str]) -> None:
+    github = Mock()
+    create_app = Mock()
+    monkeypatch.setattr(cli, "GitHub", github)
+    monkeypatch.setattr(cli, "create_app", create_app)
+    home = tmp_path / "uninitialized"
+
+    with pytest.raises(SystemExit) as error:
+        cli.main(["--home", str(home), *args])
+
+    assert error.value.code == 2
+    github.assert_not_called()
+    create_app.assert_not_called()
+    assert not home.exists()
+
+
+@pytest.mark.parametrize("args", [["--help"], ["--version"], ["init", "--help"], ["serve", "--help"], ["verify", "--help"]])
+def test_cli_help_and_version_before_init(tmp_path: Path, capsys: pytest.CaptureFixture[str], args: list[str]) -> None:
+    home = tmp_path / "uninitialized"
+    with pytest.raises(SystemExit) as error:
+        cli.main(["--home", str(home), *args])
+    assert error.value.code == 0
+    output = capsys.readouterr().out
+    if args == ["--version"]:
+        assert output.strip() == __version__
+    else:
+        assert "usage: agent-worker-service" in output
+    assert not home.exists()
+
+
+def test_cli_redacts_credentials_in_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    github = Mock(side_effect=RuntimeError(f"failed with {MANAGER} and ghp_example_secret"))
+    monkeypatch.setattr(cli, "GitHub", github)
+    monkeypatch.setattr(cli.getpass, "getpass", Mock(return_value=MANAGER))
+
+    assert cli.main(["--home", str(tmp_path / "trusted-client"), "verify", REPO, "--manager", "manager", "--developer", "developer"]) == 1
+
+    github.assert_called_once_with(MANAGER)
+    captured = capsys.readouterr()
+    assert captured.err == "ERROR: failed with [redacted] and [redacted]\n"
+    assert MANAGER not in captured.out
 
 
 def test_lost_review_response_recovers_consumed_request(service_paths, fake_codex, review_environment, monkeypatch):

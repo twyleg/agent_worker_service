@@ -9,8 +9,6 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
-HELPER = ROOT / "agent_worker_service/codex_usage.py"
 MOCK_SERVER = """#!/usr/bin/env python3
 import json, os, sys
 initialized = False
@@ -56,7 +54,7 @@ class UsageTests(unittest.TestCase):
     def run_helper(self, result: dict[str, Any], *args: str) -> subprocess.CompletedProcess[str]:
         self.env["MOCK_RESULT"] = json.dumps(result)
         return subprocess.run(
-            [sys.executable, str(HELPER), *args],
+            [sys.executable, "-m", "agent_worker_service.codex_usage", *args],
             env=self.env,
             text=True,
             capture_output=True,

@@ -18,6 +18,7 @@ dependencies = [
   "python-multipart>=0.0.18,<1",
   "PyGithub~=2.10.0",
   "requests>=2.31,<3",
+  "simple-python-app==0.4.1",
 ]
 
 [project.optional-dependencies]
