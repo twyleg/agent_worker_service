@@ -2,22 +2,11 @@
 {% block title %}Job #{{ job.id }} · Agent Worker Service{% endblock %}
 {% block content %}
 <a href="/jobs">← Job history</a>
-<div class="page-heading"><div><h1>Job #{{ job.id }}</h1><p>{{ job.title }}</p></div>
-{% if job.state == "failed" %}<form method="post" action="/actions/retry/{{ job.id }}"><input type="hidden" name="token" value="{{ csrf }}"><button>Retry job</button></form>{% endif %}
-</div>
-<section class="panel"><dl>
-  <dt>Repository</dt><dd>{{ job.repo }}</dd><dt>Kind</dt><dd>{{ job.kind }}</dd>
-  <dt>State</dt><dd><span class="state {{ job.state }}">{{ job.state }}</span></dd>
-  <dt>GitHub</dt><dd><a href="{{ job.issue_url }}">Open {{ job.kind }}</a>{% if job.pull_url and job.pull_url != job.issue_url %} · <a href="{{ job.pull_url }}">Pull request</a>{% endif %}</dd>
-  {% if job.error %}<dt>Error</dt><dd class="error">{{ job.error }}</dd>{% endif %}
-</dl></section>
+{% include "job-state.html" %}
 <section class="panel">
-  <div class="section-heading"><h2>Codex log</h2><a href="/jobs/{{ job.id }}">Refresh</a></div>
-  <pre class="log">{{ log or 'No output captured yet.' }}</pre>
+  <div class="section-heading"><h2>Codex log</h2><div><button type="button" class="secondary" data-log-follow hidden>Jump to latest</button> <a href="/jobs/{{ job.id }}">Refresh</a></div></div>
+  <pre class="log" data-log-job="{{ job.id }}" tabindex="0">{{ log or 'No output captured yet.' }}</pre>
 </section>
-<section class="panel"><h2>State transitions</h2>
-<div class="table-wrap"><table><thead><tr><th>Time</th><th>State</th><th>Details</th></tr></thead><tbody>
-{% for event in job.transitions %}<tr><td>{{ event.recorded_at|timestamp }}</td><td>{{ event.state }}</td><td>{{ event.error }}</td></tr>{% else %}<tr><td colspan="3">No recorded transitions.</td></tr>{% endfor %}
-</tbody></table></div></section>
-<section class="panel"><details><summary>GitHub context</summary><pre>{{ job.context|tojson(indent=2) }}</pre></details></section>
+{% include "job-transitions.html" %}
+{% include "job-context.html" %}
 {% endblock %}

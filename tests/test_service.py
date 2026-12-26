@@ -47,6 +47,7 @@ if "danger-full-access" in args:
     result = {"title": "Implement feature", "message": "Implemented and tested.", "status": "ready"}
 else:
     result = {"summary": "Reviewed", "findings": []}
+print("Final test-registration-secret", end="", flush=True)
 Path(args[args.index("--output-last-message") + 1]).write_text(json.dumps(result))
 """
 

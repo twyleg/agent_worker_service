@@ -203,8 +203,13 @@ blocked for manual resolution to protect existing work.
 The five browser pages are Dashboard, Job history, Job details, Repositories
 and Settings. The dashboard shows worker state, active job, last/next poll,
 rate-limit cooldown, pending pause, job counts, repository status and errors.
-Refresh the page for the latest snapshot. Job details include state
-transitions, GitHub links, context and bounded log output.
+All five pages update automatically while connected. The header indicates
+connection status and provides a manual refresh link when necessary. Job
+history retains filters and pagination, and job details show state transitions,
+GitHub links, context and live Codex output. The log follows the newest output
+when scrolled to the bottom. Scroll up to inspect earlier lines, or use
+**Jump to latest** to resume following. Settings retain unsaved edits and offer
+to load the latest desired configuration if another session changes it.
 
 The REST API is versioned under `/api/v1`. Interactive OpenAPI docs are at
 `/docs`, and the schema is at `/openapi.json`. Health and version are public
@@ -217,8 +222,10 @@ management bearer credential (or HTTP Basic with a CSRF header for mutation).
 | GET | /version | Package and API versions |
 | GET | /status | Phase, heartbeat, job, queue, poll schedule, settings, errors |
 | GET | /jobs | Paginated history, optional state, repo, kind, offset and limit |
-| GET | /jobs/{id} | Context, GitHub links and state transitions |
+| GET | /jobs/{id} | Context, GitHub links, state transitions and retry availability |
 | GET | /jobs/{id}/logs | Redacted Codex log tail, limit 1–65536 characters |
+| GET | /jobs/{id}/logs/stream | Incremental redacted log, optional opaque cursor |
+| GET | /session | Current CSRF token for authenticated browser actions |
 | POST | /jobs/{id}/retries | Queue eligible failed job |
 | GET | /repositories | Repository admission states |
 | POST | /repositories | Approve repository with separate registration credential |
@@ -266,6 +273,122 @@ while discovery can continue. Multiple poll requests coalesce. A request
 received during Codex is handled after its turn and any rate-limit cooldown.
 The service uses a heartbeat and independent SQLite read connections while
 the execution thread is blocked, so status, history and logs stay available.
+
+### Live updates and WebSocket API
+
+The server-rendered Jinja pages use a packaged vanilla JavaScript module and
+one native WebSocket per page at `/api/v1/ws`. SQLite writes emit change
+notifications after successful commits. The worker publishes changes to its
+status snapshot and the existing heartbeat, and Codex emits log notifications
+after flushing redacted output. A thread-safe in-process hub batches changes
+for about 150 ms, coalesces repeated changes and bounds each connection's
+pending notifications. Delivery cannot hold up the worker. There is no event
+store, additional GitHub traffic or periodic browser/database refresh polling.
+The existing worker polling schedule still produces events when its state
+changes.
+
+Every event is a JSON object with a `types` array. Multiple types can appear in
+one message. The browser retrieves the affected HTML fragments using HTTP, and
+all state changes use the existing authenticated HTTP operations. API clients
+can use the same event types as invalidations and read the authoritative state
+through REST.
+
+| Event type | Meaning |
+| --- | --- |
+| `sync` | Initial connection or reconnection. Read current state. |
+| `worker.changed` | Worker phase, scheduling, errors, pause or poll request changed. |
+| `heartbeat.changed` | Heartbeat changed. `heartbeat` contains the Unix timestamp. |
+| `jobs.changed` | Job history, state, context or association changed. Optional `job_ids` narrows the change. |
+| `job.log.changed` | Redacted Codex output was flushed. Optional `log_job_ids` narrows the change. |
+| `repositories.changed` | Registration, removal or admission state changed. |
+| `configuration.changed` | Desired or effective runtime settings changed. |
+
+An event can omit job IDs when a change affects multiple jobs or a burst
+exceeds the bounded batch. In that case, refresh the relevant job state.
+Notifications are transient. On reconnection the `sync` event triggers a
+fresh snapshot of the current page, including any renewed CSRF token. The
+browser reconnects with exponential backoff and jitter, up to 30 seconds.
+HTTP requests within each component are serialized to prevent delayed updates
+from overwriting newer ones. The browser also supports ordinary navigation and
+form submissions when JavaScript or the WebSocket connection is unavailable.
+
+The existing bounded log tail API is unchanged. The incremental endpoint
+`GET /api/v1/jobs/{id}/logs/stream` starts with up to 64 KiB of recent output at
+a line boundary and returns `log`, `cursor`, `reset` and `more`. Pass the last
+returned cursor back unchanged to get subsequent output. Append the returned
+text, or replace the displayed text when `reset` is true (for example after
+truncation or replacement). If `more` is true, request the next chunk before
+waiting for a new notification. Cursors are authenticated and survive service
+restarts with the same machine credential and log file. The endpoint omits
+individual lines beyond the 1 MiB capture limit to preserve redaction and
+bounded memory. Ordinary responses stay within 64 KiB, with up to 1 MiB for
+a single long line. The browser retains the most recent 256 Ki characters, while the
+complete captured log remains in the service's run directory. Log output and
+credentials are never included in WebSocket events.
+
+### WebSocket authentication and reverse proxies
+
+WebSocket connections require the management credential via HTTP Basic or
+Bearer authentication. Registration credentials cannot connect. For browser
+Basic authentication, the page authenticates the API path with an HTTP
+request before opening the socket. Management tokens remain in the browser's
+HTTP authentication mechanism. The WebSocket URL contains no credentials.
+All connections must supply an `Origin` matching the externally visible
+HTTP(S) scheme, host and port. Cross-origin connections and missing origins
+are rejected before sending any application data. Browser forms still use
+CSRF tokens and Content Security Policy, with an explicit same-origin
+WebSocket source for browser compatibility.
+
+Direct loopback access and SSH forwarding work over `http://` and `ws://`.
+For HTTPS access, the browser automatically uses `wss://` on the same host and
+port. Reverse proxies must support WebSocket upgrades and keep the original
+`Host`, `Origin` and `Authorization` headers. They must provide the original
+scheme with `X-Forwarded-Proto`. For example, a Caddy instance on the service
+host can use the following configuration at the root of a dedicated domain.
+
+```caddyfile
+worker.example.com {
+    reverse_proxy 127.0.0.1:8765
+}
+```
+
+Keep the upstream service bound to loopback. Uvicorn trusts forwarded headers
+from loopback by default. When using a separate trusted proxy, set the
+`FORWARDED_ALLOW_IPS` environment variable for the service to its actual IP or
+trusted network, and restrict access to the upstream accordingly. The proxy
+must overwrite incoming forwarded scheme headers. Avoid a wildcard trust
+configuration. The public host and scheme used for origin validation come
+from the preserved Host header and Uvicorn's trusted scheme handling.
+
+If the header reports a lost connection, open the browser's Network and
+Console panels. Verify that `/api/v1/session` succeeds, that `/api/v1/ws`
+receives HTTP 101, and that HTTPS uses a secure WebSocket. A denied handshake
+usually means authentication or Origin does not match the public address.
+Check forwarded scheme and Host preservation at the proxy, and confirm the
+installed wheel has the WebSocket backend and JavaScript asset. The header's
+Refresh link remains available when the connection is unavailable.
+
+### Manual live-update verification
+
+Use a trusted test repository and the same management login on multiple pages.
+
+1. Open two dashboards. Pause in one, then resume through `PATCH /api/v1/worker`.
+   Both pages should show the same state and controls automatically.
+2. Open job history and a dashboard. Register or assign an eligible issue and
+   request a poll. Observe queued, running and completed or failed states.
+3. Open a running job. Confirm output arrives while Codex runs, scroll up and
+   verify it stays in place, then jump to latest. Check final output and redaction.
+4. Open Settings in two sessions, edit a field in one without saving, and
+   change it in the other. Confirm the first session preserves its input and
+   indicates newer configuration.
+5. Stop and restart the service. Observe the disconnected and connected
+   indicators, refreshed state and a successful management action after restart.
+6. Leave an idle dashboard open with developer tools recording network traffic.
+   It should have no recurring HTTP refreshes when there are no state changes.
+   Heartbeat notifications use the socket, and actual polling or job changes
+   can trigger fragment requests.
+7. Repeat through an HTTPS proxy. Confirm `wss://`, authenticated live updates
+   and reconnect after a restart.
 
 ## Optional systemd user unit
 
@@ -387,7 +510,7 @@ tox -e cli                               # Installed CLI and asset checks
 
 Pytest arguments are forwarded after `--`. The CLI check exercises the
 console entry point, module invocation, help, version and packaged HTML,
-CSS and systemd unit from an independent wheel installation. CI runs all
+CSS, JavaScript, the WebSocket backend and systemd unit from an independent wheel installation. CI runs all
 four Python environments and the CLI check once on Linux without live
 credentials. Missing required interpreters fail their matrix jobs.
 
@@ -418,7 +541,9 @@ HTTP API, discovers an issue, runs the executable, checks a responsive browser
 and API during execution, publishes the result, restarts, recovers in a fresh
 database and processes one follow-up turn. Other coverage includes
 authentication, CSRF, admission, revocation during execution, settings,
-redaction, pause/resume, retries and duplicate-worker locking.
+redaction, pause/resume, retries and duplicate-worker locking. Reactive tests
+cover WebSocket authentication, origin checks, simultaneous clients, committed
+changes, coalescing, disconnection, recovery and incremental redacted logs.
 
 Live compatibility checks still require a real GitHub machine/manager account
 and a real authenticated Codex installation, including actual invitation

@@ -8,8 +8,9 @@ import time
 from logging.handlers import RotatingFileHandler
 from typing import Any
 
-from .config import Identity, Paths
-from .executor import Executor
+from agent_worker_service.changes import Notify, ignore_change
+from agent_worker_service.config import Identity, Paths
+from agent_worker_service.executor import Executor, LocalExecutor
 from .git_operations import exclusive
 from .github_client import GitHub, RateLimitError
 from .protection import authenticate, check_repository
@@ -32,6 +33,7 @@ class RedactingFormatter(logging.Formatter):
 
 class Runtime:
     def __init__(self, paths: Paths, *, github: Any = None, executor: Executor | None = None):
+        self.notify: Notify = ignore_change
         self.paths = paths
         self.identity = Identity.model_validate_json(paths.identity.read_text())
         self.machine_token = paths.machine_token.read_text().strip()
@@ -63,7 +65,7 @@ class Runtime:
         self.lease = exclusive(self.paths.state / "worker.lock")
         self.lease.__enter__()
         try:
-            self.store = Store(self.paths.database)
+            self.store = Store(self.paths.database, self.notify)
             self.log_handler = RotatingFileHandler(self.paths.logs / "workflow.log", maxBytes=5 * 1024 * 1024, backupCount=3)
             (self.paths.logs / "workflow.log").chmod(0o600)
             self.log_handler.setFormatter(RedactingFormatter(self.redactor))
@@ -95,12 +97,14 @@ class Runtime:
         while not self.stopping.wait(5):
             if self.thread and self.thread.is_alive():
                 self.heartbeat = time.time()
+                self.notify("heartbeat.changed")
 
     def request_poll(self):
         with self.lock:
             if not self.poll_requested:
                 self.poll_requested = True
                 self.wake.set()
+                self.notify("worker.changed")
 
     def pause(self, value: bool):
         with self.lock:
@@ -206,14 +210,15 @@ class Runtime:
         return self.redactor.value(result)
 
     def run(self):
-        queue = Queue(self.paths.database)
+        queue = Queue(self.paths.database, self.notify)
         try:
             github = self.github if self.github is not None else GitHub(self.machine_token)
             github.retry_at = max(getattr(github, "retry_at", 0), queue.setting("rate_retry_at", 0))
             queue.recover_running()
             settings = self.store.settings().model_dump()
+            executor = self.executor or LocalExecutor(self.redactor, self.notify)
             worker = Worker({**self.identity.model_dump(), **settings, "repositories": []}, github, queue,
-                            state=self.paths.state, checkouts=self.paths.checkouts, executor=self.executor,
+                            state=self.paths.state, checkouts=self.paths.checkouts, executor=executor,
                             credential_path=self.paths.machine_token, redactor=self.redactor,
                             allowed=self.allowed, mutation_guard=self.guard)
             self.worker = worker
@@ -235,6 +240,8 @@ class Runtime:
                         with self.lock:
                             manual = self.poll_requested
                             self.poll_requested = False
+                            if manual:
+                                self.notify("worker.changed")
                     if worker.config["repositories"]:
                         worker.poll(manual=manual)
                     else:
@@ -251,6 +258,7 @@ class Runtime:
                     if isinstance(error, RateLimitError) and manual:
                         with self.lock:
                             self.poll_requested = True
+                            self.notify("worker.changed")
 
                 job = None
                 with self.lock:
@@ -315,3 +323,4 @@ class Runtime:
             LOGGER.exception("Worker stopped unexpectedly")
         finally:
             queue.db.close()
+            self.notify("worker.changed")

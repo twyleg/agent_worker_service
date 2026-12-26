@@ -2,14 +2,7 @@
 {% block title %}Repositories · Agent Worker Service{% endblock %}
 {% block content %}
 <div class="page-heading"><div><h1>Repositories</h1><p>Approved repositories and machine access checks</p></div></div>
-<section class="panel">
-  <div class="table-wrap"><table><thead><tr><th>Repository</th><th>Admission</th><th>Details</th><th></th></tr></thead><tbody>
-  {% for repo in repos %}
-  <tr><td><a href="https://github.com/{{ repo.name }}">{{ repo.name }}</a></td><td><span class="state {{ repo.state }}">{{ repo.state }}</span></td><td>{{ repo.error or '—' }}</td>
-  <td><form method="post" action="/actions/remove/{{ repo.name }}"><input type="hidden" name="token" value="{{ csrf }}"><button class="secondary danger">Remove</button></form></td></tr>
-  {% else %}<tr><td colspan="4">No repositories registered.</td></tr>{% endfor %}
-  </tbody></table></div>
-</section>
+{% include "repository-table.html" %}
 <section class="panel">
   <h2>Add a repository directly</h2>
   <p class="notice">Direct registration skips manager-side verification of access, detailed branch protection and CODEOWNERS. The worker still checks machine-account access and observable branch protection before processing.</p>

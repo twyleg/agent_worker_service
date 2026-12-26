@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import github_review
-from .redaction import Redactor
-from .codex_process import run_process
+from agent_worker_service import github_review
+from agent_worker_service.changes import Notify
+from agent_worker_service.codex_process import run_process
+from agent_worker_service.redaction import Redactor
 
 RESULT_SCHEMA = {
     "type": "object",
@@ -17,7 +19,11 @@ RESULT_SCHEMA = {
 }
 
 
-def run_codex(workdir: Path, context: dict[str, Any], directory: Path, manager: str, *, model: str | None = None, reasoning_effort: str | None = None, redactor: Redactor | None = None) -> dict[str, str]:
+def run_codex(
+    workdir: Path, context: dict[str, Any], directory: Path, manager: str, *,
+    model: str | None = None, reasoning_effort: str | None = None,
+    redactor: Redactor | None = None, log_changed: Callable[[], None] | None = None,
+) -> dict[str, str]:
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     schema = directory / "schema.json"
     answer = directory / "answer.json"
@@ -41,7 +47,7 @@ def run_codex(workdir: Path, context: dict[str, Any], directory: Path, manager: 
         ["codex", "--sandbox", "danger-full-access", "--ask-for-approval", "never", "exec",
          *codex_options(model, reasoning_effort), "--output-schema", str(schema),
          "--output-last-message", str(answer), "-"],
-        cwd=workdir, input=prompt, log_path=log_path, timeout=7200, redactor=redactor,
+        cwd=workdir, input=prompt, log_path=log_path, timeout=7200, redactor=redactor, log_changed=log_changed,
     )
     if code:
         raise RuntimeError(f"Codex exited {code}; see {log_path}")
@@ -67,14 +73,19 @@ class Executor(Protocol):
 
 
 class LocalExecutor:
-    def __init__(self, redactor: Redactor | None = None):
+    def __init__(self, redactor: Redactor | None = None, notify: Notify | None = None) -> None:
+        self.notify = notify
         self.redactor = redactor or Redactor()
         self.explicit_redactor = redactor
 
-    def options(self, config: dict) -> dict:
+    def options(self, config: dict, directory: Path | None = None) -> dict:
         options = {key: config[key] for key in ("model", "reasoning_effort") if config.get(key)}
         if self.explicit_redactor is not None:
             options["redactor"] = self.redactor
+        notify = self.notify
+        if notify is not None and directory is not None:
+            job_id = int(directory.name) if directory.name.isdecimal() else None
+            options["log_changed"] = lambda: notify("job.log.changed", job_id)
         return options
 
     def issue(self, workdir: Path, context: dict, directory: Path, config: dict) -> dict:
@@ -82,14 +93,14 @@ class LocalExecutor:
             raise RuntimeError("Unrestricted Codex execution requires explicit opt-in in service init")
         try:
             return self.redactor.value(run_codex(workdir, context, directory, config["manager"],
-                **self.options(config)))
+                **self.options(config, directory)))
         finally:
             self.clean_output(directory)
 
     def review(self, workdir: Path, context: dict, directory: Path, config: dict) -> dict:
         try:
             return self.redactor.value(github_review.run_review(workdir, context, directory,
-                **self.options(config)))
+                **self.options(config, directory)))
         finally:
             self.clean_output(directory)
 

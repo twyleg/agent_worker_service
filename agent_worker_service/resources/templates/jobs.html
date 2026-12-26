@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Job history · Agent Worker Service{% endblock %}
 {% block content %}
-<div class="page-heading"><div><h1>Job history</h1><p>{{ history.total }} jobs</p></div></div>
+<div class="page-heading"><div><h1>Job history</h1></div></div>
 <form class="filter panel" method="get" action="/jobs">
   <label>Repository<input name="repo" value="{{ filters.repo }}" placeholder="owner/repo"></label>
   <label>State<select name="state">
@@ -11,9 +11,5 @@
     {% endfor %}
   </select></label><button>Filter</button>
 </form>
-<section class="panel">{% include "job_table.html" %}
-<div class="pagination">
-  {% if history.offset > 0 %}<a href="/jobs?offset={{ [0,history.offset-history.limit]|max }}&amp;state={{ filters.state|urlencode }}&amp;repo={{ filters.repo|urlencode }}">Previous</a>{% endif %}
-  {% if history.offset + history.limit < history.total %}<a href="/jobs?offset={{ history.offset+history.limit }}&amp;state={{ filters.state|urlencode }}&amp;repo={{ filters.repo|urlencode }}">Next</a>{% endif %}
-</div></section>
+{% include "history-table.html" %}
 {% endblock %}

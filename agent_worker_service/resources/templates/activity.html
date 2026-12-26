@@ -1,0 +1,47 @@
+<div data-live="activity" data-topics="worker.changed jobs.changed repositories.changed">
+<div class="page-heading">
+  <div><h1>Dashboard</h1><p>Worker activity and repository discovery</p></div>
+  <div class="actions">
+    <form method="post" action="/actions/poll">
+      <input type="hidden" name="token" value="{{ csrf }}"><button>Poll now</button>
+    </form>
+    <form method="post" action="/actions/pause">
+      <input type="hidden" name="token" value="{{ csrf }}">
+      <input type="hidden" name="paused" value="{{ 'false' if status.paused or status.pause_pending else 'true' }}">
+      <button class="secondary">{{ 'Resume' if status.paused or status.pause_pending else 'Pause' }}</button>
+    </form>
+    <a class="button secondary" href="/">Refresh</a>
+  </div>
+</div>
+{% if status.pause_pending %}<p class="notice">Pause pending. The active job will finish before the worker pauses.</p>{% endif %}
+{% if status.poll_requested %}<p class="notice">A poll is queued.</p>{% endif %}
+<section class="cards">
+  <article><span>Worker</span><strong>{{ 'Paused' if status.paused else status.phase|capitalize }}</strong><small>{{ 'Running' if status.running else 'Unavailable' }}</small></article>
+  <article><span>Queued jobs</span><strong>{{ status.queue.get('queued', 0) }}</strong><small>{{ status.queue.get('failed', 0) }} failed</small></article>
+  <article><span>Registered repositories</span><strong>{{ repos|length }}</strong><small>{{ repos|selectattr('state','equalto','ready')|list|length }} ready</small></article>
+</section>
+<section class="panel">
+  <h2>Current activity</h2>
+  <dl>
+    <dt>Active job</dt><dd>{% if status.active_job %}<a href="/jobs/{{ status.active_job }}">{{ status.active }}</a>{% else %}None{% endif %}</dd>
+    <dt>Heartbeat</dt><dd data-heartbeat="{{ status.heartbeat or '' }}">{{ status.heartbeat|timestamp }}</dd>
+    <dt>Last poll</dt><dd>{{ status.last_poll|timestamp }}</dd>
+    <dt>Next scheduled poll</dt><dd>{{ status.next_poll|timestamp }}</dd>
+    <dt>Next responsibility check</dt><dd>{{ status.next_responsibility|timestamp }}</dd>
+    <dt>Next notification check</dt><dd>{{ status.next_notification|timestamp }}</dd>
+    <dt>Last reconciliation</dt><dd>{{ status.last_reconciliation|timestamp }}</dd>
+    <dt>Next reconciliation</dt><dd>{{ status.next_reconciliation|timestamp }}</dd>
+    <dt>Rate-limit cooldown until</dt><dd>{{ status.rate_limited_until|timestamp }}</dd>
+  </dl>
+</section>
+<section class="panel">
+  <h2>Recent errors</h2>
+  {% if status.errors or status.recent_errors or repos|selectattr('error')|list %}
+    <ul class="errors">
+      {% for job in status.recent_errors %}<li><a href="/jobs/{{ job.id }}">Job #{{ job.id }}</a> {{ job.error }}</li>{% endfor %}
+      {% for scope, error in status.errors.items() %}<li><strong>{{ scope }}</strong> {{ error }}</li>{% endfor %}
+      {% for repo in repos if repo.error %}<li><strong>{{ repo.name }}</strong> {{ repo.error }}</li>{% endfor %}
+    </ul>
+  {% else %}<p class="muted">No current errors.</p>{% endif %}
+</section>
+</div>
