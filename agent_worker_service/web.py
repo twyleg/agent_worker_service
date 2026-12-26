@@ -348,7 +348,7 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     app.include_router(api)
 
     fragments = {
-        "dashboard.html": {"activity", "recent-jobs", "codex-usage"},
+        "dashboard.html": {"worker-summary", "activity", "recent-errors", "recent-jobs", "codex-usage"},
         "jobs.html": {"history-table"},
         "job.html": {"job-state", "job-transitions", "job-context"},
         "repositories.html": {"repository-table"},

@@ -1,0 +1,10 @@
+<section class="panel" data-live="recent-errors" data-topics="worker.changed jobs.changed repositories.changed">
+  <h2>Recent errors</h2>
+  {% if status.errors or status.recent_errors or repos|selectattr('error')|list %}
+    <ul class="errors">
+      {% for job in status.recent_errors %}<li><a href="/jobs/{{ job.id }}">Job #{{ job.id }}</a> {{ job.error }}</li>{% endfor %}
+      {% for scope, error in status.errors.items() %}<li><strong>{{ scope }}</strong> {{ error }}</li>{% endfor %}
+      {% for repo in repos if repo.error %}<li><strong>{{ repo.name }}</strong> {{ repo.error }}</li>{% endfor %}
+    </ul>
+  {% else %}<p class="muted">No current errors.</p>{% endif %}
+</section>

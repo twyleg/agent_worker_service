@@ -201,8 +201,12 @@ blocked for manual resolution to protect existing work.
 ## Management API and browser
 
 The five browser pages are Dashboard, Job history, Job details, Repositories
-and Settings. The dashboard shows worker state, active job, last/next poll,
-rate-limit cooldown, pending pause, job counts, repository status and errors.
+and Settings. The dashboard highlights the current worker state in green among
+fixed state icons, with labels on hover. The Active jobs card links to the
+currently executing job when present. The dashboard also shows pending pause,
+job counts, repository status and errors. The last/next poll, heartbeat and
+rate-limit cooldown appear in the collapsed-by-default Current activity panel
+below Recent jobs.
 It also retrieves the Codex service account's 5-hour and weekly usage limits
 on load and every minute, showing used percentages and reset times in the
 browser's local time zone. Unreported limits are marked unavailable.
