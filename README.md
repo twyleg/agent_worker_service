@@ -66,9 +66,12 @@ ssh -N -L 8765:127.0.0.1:8765 user@service-machine
 Use the same address for trusted verification and HTTP management. To expose
 the service on a network, use an authenticated TLS reverse proxy and restrict
 network access. Basic and bearer tokens need encrypted transport outside the
-machine. A browser session can manage runtime state and remove repositories.
-The separate registration credential is only valid for repository registration
-through the API. Browser forms require a CSRF token. API bearer clients send the
+machine. A browser session can manage runtime state, add repositories directly
+and remove repositories. Direct registration skips trusted manager-side
+verification, so grant management access only to trusted operators who can
+approve repositories themselves. The separate registration credential is only
+valid for the trusted verification registration endpoint. Browser forms require
+a CSRF token. API bearer clients send the
 credential explicitly on each request. Job data and logs are escaped in HTML
 and known credentials are redacted before display.
 
@@ -126,7 +129,14 @@ the manager token to the service. Omit `--service-url` to verify without
 registration. HTTP connections to non-loopback hosts are rejected by the
 verification command. For remote services use HTTPS or SSH forwarding.
 
-Registration is queued and dynamically picked up by the running service.
+Alternatively, open **Repositories** in the web UI, enter `OWNER/REPO` under
+**Add a repository directly** and submit the form. This requires the management
+credential and skips the manager identity and permission checks, detailed branch
+protection verification and CODEOWNERS verification. Use trusted verification
+to confirm those policies. HTTP clients can use `POST /api/v1/repositories/direct`
+with the management credential and a JSON body containing `repository`.
+
+Both registration methods queue admission for the running service.
 The worker independently verifies its machine identity, accepts matching
 invitations only for approved repositories, then checks write permission,
 absence of admin permission, repository state and visible protection on the
@@ -140,8 +150,8 @@ Remove a repository through the UI or API. Removal revokes eligibility and
 cancels its pending job states. A running Codex process is allowed to finish
 locally, but the worker will refuse further publication. A removal racing with
 an already initiated Git push or GitHub mutation takes effect after that
-operation returns. Checkouts and job history are retained. Re-register via
-the trusted verifier to resume work.
+operation returns. Checkouts and job history are retained. Re-register the
+repository to resume work.
 
 ## Work through issues and review requests
 
@@ -212,6 +222,7 @@ management bearer credential (or HTTP Basic with a CSRF header for mutation).
 | POST | /jobs/{id}/retries | Queue eligible failed job |
 | GET | /repositories | Repository admission states |
 | POST | /repositories | Approve repository with separate registration credential |
+| POST | /repositories/direct | Register directly with management authentication |
 | DELETE | /repositories/{owner}/{repo} | Revoke approval |
 | GET | /config | Identity and desired/effective runtime settings |
 | PATCH | /config | Validated partial runtime configuration |
@@ -241,6 +252,7 @@ management -X PATCH -H 'Content-Type: application/json' -d '{"paused":false}' "$
 management "$base/jobs/1/logs?limit=8192"
 management -X POST "$base/jobs/1/retries"
 management "$base/repositories"
+management -X POST -H 'Content-Type: application/json' -d '{"repository":"OWNER/REPO"}' "$base/repositories/direct"
 management -X DELETE "$base/repositories/OWNER/REPO"
 ```
 

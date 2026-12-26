@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Body, Depends, FastAPI, Form, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -37,6 +37,11 @@ class Registration(BaseModel):
     repository: str
     manager: str
     developer: str
+
+
+class DirectRegistration(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    repository: str
 
 
 class SettingsPatch(BaseModel):
@@ -202,6 +207,12 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         result = service.register(repo)
         return public({key: value for key, value in result.items() if key != "generation"})
 
+    @api.post("/repositories/direct", status_code=202, dependencies=[Depends(mutation)])
+    def add_repository_directly(body: DirectRegistration) -> dict:
+        """Register a repository without trusted manager-side verification."""
+        result = service.register(body.repository)
+        return public({key: value for key, value in result.items() if key != "generation"})
+
     @api.delete("/repositories/{owner}/{repo}", status_code=204, dependencies=[Depends(mutation)])
     def remove_repository(owner: str, repo: str):
         service.remove(f"{owner}/{repo}")
@@ -283,6 +294,17 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     def browser_retry(job_id: int):
         service.retry(job_id)
         return redirect(f"/jobs/{job_id}")
+
+    @app.post("/actions/add-repository", response_class=HTMLResponse, dependencies=[Depends(browser_mutation)])
+    def browser_add_repository(request: Request, repository: Annotated[str, Form()] = "") -> Response:
+        try:
+            service.register(repository)
+        except ValueError as error:
+            response = render(request, "repositories.html", repos=repositories(), config=configuration(),
+                              error=service.redactor.text(str(error)))
+            response.status_code = 422
+            return response
+        return redirect("/repositories")
 
     @app.post("/actions/remove/{owner}/{repo}", dependencies=[Depends(browser_mutation)])
     def browser_remove(owner: str, repo: str):

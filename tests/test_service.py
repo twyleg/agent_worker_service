@@ -268,6 +268,83 @@ def test_authentication_validation_csrf_and_assets(service_paths, monkeypatch):
             assert all(secret not in response.text for secret in (MANAGEMENT, REGISTRATION, MACHINE))
 
 
+def test_direct_browser_registration(service_paths: Paths) -> None:
+    github = FakeGitHub()
+    github.protection["required_pull_request_reviews"]["require_code_owner_reviews"] = False
+    github.api = Mock(wraps=github.api)
+    browser_auth = ("admin", MANAGEMENT)
+    action = "/actions/add-repository"
+    with connect(service_paths, github) as client:
+        client.patch("/api/v1/worker", headers=AUTH, json={"paused": True})
+        page = client.get("/repositories", auth=browser_auth)
+        assert page.status_code == 200
+        assert f'action="{action}"' in page.text
+        csrf = re.search(r'name="token" value="([^"]+)"', page.text)[1]
+        form = {"repository": "Owner/Project", "token": csrf}
+        assert client.post(action, data=form).status_code == 401
+        assert client.post(action, headers=REGISTER, data=form).status_code == 401
+        assert client.post(action, auth=browser_auth, data={"repository": REPO}).status_code == 422
+        assert client.post(action, auth=browser_auth, data=dict(form, token="wrong")).status_code == 403
+        invalid = client.post(action, auth=browser_auth, data=dict(form, repository="../bad"))
+        assert invalid.status_code == 422
+        assert "Pass a GitHub repository as OWNER/REPO" in invalid.text
+        assert client.get("/api/v1/repositories", headers=AUTH).json() == []
+
+        response = client.post(action, auth=browser_auth, data=form, follow_redirects=False)
+        assert response.status_code == 303
+        assert response.headers["location"] == "/repositories"
+        wait_for(lambda: state(client, "queued"))
+        registered = client.get("/api/v1/repositories", headers=AUTH).json()
+        assert len(registered) == 1
+        assert registered[0]["name"] == REPO
+        assert registered[0]["state"] == "ready"
+        # Manager-side verification would reject this policy, while the machine
+        # account can still confirm the branch is protected.
+        assert all(not call.args[0].endswith(("/permission", "/protection"))
+                   and "/contents/" not in call.args[0] for call in github.api.call_args_list)
+        assert client.post(action, auth=browser_auth, data=form, follow_redirects=False).status_code == 303
+        assert client.get("/api/v1/repositories", headers=AUTH).json() == registered
+        page = client.get("/repositories", auth=browser_auth)
+        assert REPO in page.text
+        assert all(secret not in page.text for secret in (MANAGEMENT, REGISTRATION, MACHINE))
+
+    with connect(service_paths, github) as client:
+        wait_for(lambda: client.get("/api/v1/repositories", headers=AUTH).json()[0]["state"] == "ready")
+        assert client.get("/api/v1/repositories", headers=AUTH).json() == registered
+        assert state(client, "queued")
+        assert not github.posts
+
+
+def test_direct_api_registration_still_requires_machine_checks(service_paths: Paths) -> None:
+    github = FakeGitHub()
+    github.protected = False
+    route = "/api/v1/repositories/direct"
+    body = {"repository": REPO}
+    browser_auth = ("admin", MANAGEMENT)
+    with connect(service_paths, github) as client:
+        assert client.post(route, json=body).status_code == 401
+        assert client.post(route, headers=REGISTER, json=body).status_code == 401
+        assert client.post(route, auth=browser_auth, json=body).status_code == 403
+        assert client.post(route, headers=AUTH, json={"repository": "../bad"}).status_code == 422
+        assert client.post(route, headers=AUTH, json=REGISTRATION_BODY).status_code == 422
+        assert client.get("/api/v1/repositories", headers=AUTH).json() == []
+
+        response = client.post(route, headers=AUTH, json=body)
+        assert response.status_code == 202
+        assert response.json()["name"] == REPO
+        assert response.json()["state"] == "pending"
+        assert "generation" not in response.json()
+        wait_for(lambda: client.get("/api/v1/repositories", headers=AUTH).json()[0]["state"] == "blocked")
+        registered = client.get("/api/v1/repositories", headers=AUTH).json()
+        assert "unprotected" in registered[0]["error"]
+        page = client.get("/repositories", auth=browser_auth)
+        csrf = re.search(r'name="token" value="([^"]+)"', page.text)[1]
+        assert client.post(route, auth=browser_auth, headers={"X-CSRF-Token": csrf}, json=body).status_code == 202
+        assert client.get("/api/v1/repositories", headers=AUTH).json() == registered
+        assert client.get("/api/v1/jobs", headers=AUTH).json()["total"] == 0
+        assert not github.posts
+
+
 def test_duplicate_worker_prevention(service_paths):
     with connect(service_paths, FakeGitHub()):
         with pytest.raises(RuntimeError, match="already owns"):
