@@ -85,11 +85,20 @@ class FakeGitHub(workflow.GitHub):
                     if not any(user["login"] == login for user in assignees):
                         assignees.append({"login": login})
                 return {}
+            if method == "PATCH" and "/comments/" in path:
+                identifier = int(path.rsplit("/", 1)[1])
+                for comments in self.comments.values():
+                    for comment in comments:
+                        if comment["id"] == identifier:
+                            comment["body"] = body["body"]
+                            return copy.deepcopy(comment)
+                raise AssertionError(path)
             if path.endswith("/comments"):
                 number = int(path.split("/")[-2])
                 self.comments[number].append(
                     {"id": len(self.posts), "body": body["body"], "user": {"login": "developer"}, "created_at": "2026-12-24T21:00:00Z"}
                 )
+                return copy.deepcopy(self.comments[number][-1])
             return {}
         if path == "user":
             return {"login": self.login, "id": 42}
@@ -373,7 +382,8 @@ def test_new_manager_feedback_during_turn_defers_publication(environment: Any, l
     worker.execute(job)
     assert queue.db.execute("SELECT state FROM jobs WHERE id=?", (job["id"],)).fetchone()[0] == "superseded"
     assert queue.next() is not None
-    assert github.posts == []
+    assert len(github.comments[1]) == 2 and "Superseded" in github.comments[1][0]["body"]
+    assert len(github.posts) == 2
 
 
 def test_protection_removed_during_turn_blocks_publication(environment: Any, local_remote: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -388,7 +398,7 @@ def test_protection_removed_during_turn_blocks_publication(environment: Any, loc
     reconcile_poll(worker)
     with pytest.raises(RuntimeError, match="unprotected"):
         worker.execute(queue.next())
-    assert github.posts == []
+    assert len(github.posts) == 1 and github.posts[0][0].endswith("/issues/1/comments")
 
 
 
@@ -396,13 +406,14 @@ def test_protection_removed_during_turn_blocks_publication(environment: Any, loc
 def test_codex_runs_with_structured_output_and_logs(environment: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def execute(args: list[str], **kwargs: Any) -> int:
         assert args[:6] == ["codex", "--sandbox", "danger-full-access", "--ask-for-approval", "never", "exec"]
-        assert "--output-schema" in args and args[-1] == "-"
+        assert "--json" in args and "--output-schema" in args and args[-1] == "-"
         assert "Do not use GitHub" in kwargs["input"]
         assert kwargs["timeout"] == 7200
         answer = Path(args[args.index("--output-last-message") + 1])
         answer.write_text(json.dumps({"status": "waiting", "title": "Question", "message": "Please clarify"}))
         return 0
 
+    monkeypatch.setattr(executor, "account_snapshot", lambda: None)
     monkeypatch.setattr(executor, "run_process", execute)
     result = executor.run_codex(tmp_path, {"issue": "Test"}, tmp_path / "run", "manager")
     assert result["status"] == "waiting"

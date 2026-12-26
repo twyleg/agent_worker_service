@@ -136,7 +136,8 @@ def test_live_codex_log_is_redacted_and_completion_updates_job(service_paths, fa
                 finished = wait_for(lambda: state(client, "review"))
                 assert finished["pull_url"]
                 delta = client.get(path, headers=AUTH, params={"cursor": log["cursor"]}).json()
-                assert delta["log"] == "Final [redacted]"
+                assert delta["log"].endswith("Final [redacted]")
+                assert '"type": "turn.completed"' in delta["log"]
         finally:
             gate.touch()
 

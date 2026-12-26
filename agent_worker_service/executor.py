@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
@@ -10,6 +11,8 @@ from agent_worker_service import github_review
 from agent_worker_service.changes import Notify
 from agent_worker_service.codex_process import run_process
 from agent_worker_service.redaction import Redactor
+from agent_worker_service.execution_stats import TokenUsage, account_snapshot, account_changes, utc_now
+from agent_worker_service.git_operations import atomic_json
 
 RESULT_SCHEMA = {
     "type": "object",
@@ -43,12 +46,36 @@ def run_codex(
     (directory / "prompt.txt").write_text(prompt)
     log_path = directory / "codex.log"
     log_path.touch(mode=0o600)
-    code = run_process(
-        ["codex", "--sandbox", "danger-full-access", "--ask-for-approval", "never", "exec",
-         *codex_options(model, reasoning_effort), "--output-schema", str(schema),
-         "--output-last-message", str(answer), "-"],
-        cwd=workdir, input=prompt, log_path=log_path, timeout=7200, redactor=redactor, log_changed=log_changed,
-    )
+    telemetry = directory / "telemetry.json"
+    telemetry_redactor = redactor or Redactor()
+    tokens = TokenUsage()
+    before = account_snapshot()
+    measurement = {"started_at": utc_now(), "account_before": before, "usage_state": "unknown"}
+    atomic_json(telemetry, telemetry_redactor.value(measurement))
+    started = time.monotonic()
+
+    def event(line: str) -> None:
+        tokens.event(line)
+        if tokens.usage is not None and measurement.get("usage") != tokens.usage:
+            measurement.update(usage=tokens.usage, usage_state="partial")
+            atomic_json(telemetry, telemetry_redactor.value(measurement))
+
+    code = None
+    try:
+        code = run_process(
+            ["codex", "--sandbox", "danger-full-access", "--ask-for-approval", "never", "exec",
+             "--json", *codex_options(model, reasoning_effort), "--output-schema", str(schema),
+             "--output-last-message", str(answer), "-"],
+            cwd=workdir, input=prompt, log_path=log_path, timeout=7200, redactor=redactor,
+            log_changed=log_changed, stdout_line=event,
+        )
+    finally:
+        measurement.update(finished_at=utc_now(), duration_seconds=time.monotonic() - started,
+                           usage=tokens.usage, usage_state="complete" if code == 0 and tokens.complete else
+                           "partial" if tokens.usage else "unknown")
+        after = account_snapshot()
+        measurement.update(account_after=after, account_changes=account_changes(before, after))
+        atomic_json(telemetry, telemetry_redactor.value(measurement))
     if code:
         raise RuntimeError(f"Codex exited {code}; see {log_path}")
     result = json.loads(answer.read_text())

@@ -5,8 +5,10 @@ import contextlib
 import json
 import logging
 import sqlite3
+import subprocess
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -22,6 +24,7 @@ from .protection import authenticate, check_repository
 from .queue import Queue
 from .redaction import Redactor
 from . import github_review
+from agent_worker_service.execution_stats import merge_measurement, statistics, utc_now
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
 
@@ -182,11 +185,98 @@ class Worker(Discovery):
             if any(parse_issue_marker(item.get("body") or "") in (legacy, current) for item in by_manager(comments, self.config["developer"])):
                 LOGGER.info("Reply already published: %s#%s; skipping duplicate", repo, number)
                 return True
+        if number == job["issue"]:
+            data = self.queue.execution(job["id"])
+            if data.get("marker"):
+                heading = {"waiting": "Waiting for clarification", "review": "Ready for review", "done": "Completed without a PR"}[state]
+                return self.lifecycle(job, f"**{heading}**\n\n{text}\n\nJob #{job['id']}\n\n" + statistics(data), state, marker)
         LOGGER.info("Posting workflow reply to %s#%s", repo, number)
-        self.write(repo, f"repos/{repo}/issues/{number}/comments", "POST", {"body": text + "\n\n" + marker})
+        self.write(repo, f"repos/{repo}/issues/{number}/comments", "POST", {"body": self.redactor.text(text) + "\n\n" + marker})
+        return True
+
+    def lifecycle(self, job: sqlite3.Row, body: str, state: str, final_marker: str = "") -> bool:
+        repo, number = job["repo"], job["issue"]
+        data = self.queue.execution(job["id"])
+        if not data.get("marker"):
+            data["marker"] = f"<!-- agent-worker-lifecycle:{uuid.uuid4().hex} -->"
+        data["publication_state"] = "pending"
+        self.queue.save_execution(job["id"], data)
+        comments = self.github.items(f"repos/{repo}/issues/{number}/comments")
+        marker = data["marker"]
+        matches = [comment for comment in by_manager(comments, self.config["developer"])
+                   if marker in (comment.get("body") or "").splitlines()]
+        if len(matches) > 1:
+            raise RuntimeError("Multiple matching lifecycle comments")
+        if data.get("comment_id") and (not matches or matches[0]["id"] != data["comment_id"]):
+            raise RuntimeError("Lifecycle comment identity could not be verified")
+        if not self.confirm_issue_eligibility(job):
+            return False
+        body = self.redactor.text(body) + "\n\n" + marker
+        if final_marker:
+            body += "\n\n" + final_marker
+        if matches:
+            existing_final = parse_issue_marker(matches[0].get("body") or "")
+            if existing_final and not final_marker:
+                data.update(comment_id=matches[0]["id"], publication_state=existing_final.get("state"))
+                self.queue.save_execution(job["id"], data)
+                return True
+            identifier = matches[0]["id"]
+            if matches[0]["body"] != body:
+                self.write(repo, f"repos/{repo}/issues/{number}/comments/{identifier}", "PATCH", {"body": body})
+        else:
+            comment = self.write(repo, f"repos/{repo}/issues/{number}/comments", "POST", {"body": body})
+            identifier = comment["id"]
+        data.update(comment_id=identifier, publication_state=state)
+        self.queue.save_execution(job["id"], data)
         return True
 
     def execute(self, job: sqlite3.Row) -> None:
+        try:
+            self.execute_issue(job)
+        except RateLimitError:
+            raise
+        except subprocess.TimeoutExpired:
+            self.finish_incomplete_lifecycle(job, "interrupted")
+            raise
+        except RepositoryRemoved:
+            self.finish_incomplete_lifecycle(job, "cancelled")
+            raise
+        except Exception:
+            self.finish_incomplete_lifecycle(job, "failed")
+            raise
+        state = self.queue.db.execute("SELECT state FROM jobs WHERE id=?", (job["id"],)).fetchone()[0]
+        if state in ("cancelled", "superseded"):
+            self.finish_incomplete_lifecycle(job, state)
+        elif state in ("done", "review", "waiting"):
+            data = self.queue.execution(job["id"])
+            if data.get("comment_id") and data.get("publication_state") not in ("done", "review", "waiting"):
+                self.finish_incomplete_lifecycle(job, "superseded")
+
+    def finish_incomplete_lifecycle(self, job: sqlite3.Row, state: str) -> None:
+        data = self.queue.execution(job["id"])
+        if not data.get("comment_id"):
+            return
+        saved = self.state / "runs" / str(job["id"]) / "result.json"
+        if state == "failed" and saved.exists():
+            label = "Execution completed; publication pending"
+            state = "publication pending"
+        elif state == "failed":
+            label = "Execution failed"
+        else:
+            label = state.capitalize()
+        try:
+            if not self.repository_allowed(job["repo"]) or not self.confirm_issue_eligibility(job):
+                raise RepositoryRemoved(job["repo"])
+            authenticate(self.github, self.config)
+            check_repository(self.github, job["repo"])
+            self.lifecycle(job, f"**{label}**\n\nJob #{job['id']}\n\n" + statistics(data), state)
+        except Exception:
+            data = self.queue.execution(job["id"])
+            data["publication_state"] = "update pending"
+            self.queue.save_execution(job["id"], data)
+            LOGGER.warning("Job=%s lifecycle update unavailable; local state retained", job["id"])
+
+    def execute_issue(self, job: sqlite3.Row) -> None:
         repo, number = job["repo"], job["issue"]
         started = time.monotonic()
         LOGGER.info("Starting job=%s issue=%s#%s: validating identity, assignment and protection", job["id"], repo, number)
@@ -220,9 +310,17 @@ class Worker(Discovery):
         self.git("git", "config", "user.email", f"{user['id']}+{user['login']}@users.noreply.github.com", cwd=path)
         directory = self.state / "runs" / str(job["id"])
         saved_result = directory / "result.json"
+        telemetry = directory / "telemetry.json"
+        data = self.queue.execution(job["id"])
+        attempts = data.get("attempts", [])
+        if attempts and attempts[-1]["state"] in ("running", "interrupted"):
+            attempt = attempts[-1]
+            attempt["state"] = "completed" if saved_result.exists() else "interrupted"
+            merge_measurement(attempt, telemetry)
+            self.queue.save_execution(job["id"], self.redactor.value(data))
         if saved_result.exists():
             LOGGER.info("Job=%s reusing completed Codex result from %s", job["id"], saved_result)
-            result = json.loads(saved_result.read_text())
+            result = self.redactor.value(json.loads(saved_result.read_text()))
         else:
             if not self.confirm_issue_eligibility(job):
                 return
@@ -234,9 +332,42 @@ class Worker(Discovery):
             authenticate(self.github, self.config)
             check_repository(self.github, repo)
             LOGGER.info("Job=%s starting Codex; output=%s", job["id"], directory / "codex.log")
-            result = self.executor.issue(path, context, directory, self.config)
+            config = dict(self.config)
+            data = self.queue.execution(job["id"])
+            attempt = {"model": config.get("model") or "Codex default",
+                       "reasoning_effort": config.get("reasoning_effort") or "Codex default",
+                       "started_at": utc_now(), "state": "running", "usage_state": "unknown"}
+            start_text = (f"🚧 **Working on it!**\n\n- Job: #{job['id']}\n"
+                          f"- Model: `{attempt['model']}`\n- Reasoning effort: `{attempt['reasoning_effort']}`\n"
+                          f"- Started: {attempt['started_at']}")
+            if any(previous["state"] == "interrupted" for previous in data.get("attempts", [])):
+                start_text += "\n\nResuming after an interrupted execution attempt."
+            if not self.lifecycle(job, start_text, "running"):
+                return
+            context = self.refresh_issue(job)
+            if context is None:
+                return
+            data = self.queue.execution(job["id"])
+            telemetry.unlink(missing_ok=True)
+            data.setdefault("attempts", []).append(attempt)
+            self.queue.save_execution(job["id"], self.redactor.value(data))
+            execution_started = time.monotonic()
+            try:
+                result = self.redactor.value(self.executor.issue(path, context, directory, config))
+                atomic_json(saved_result, result)
+                attempt["state"] = "completed"
+                data["publication_state"] = "publication pending"
+            except subprocess.TimeoutExpired:
+                attempt["state"] = "interrupted"
+                raise
+            except Exception:
+                attempt["state"] = "failed"
+                raise
+            finally:
+                attempt.update(finished_at=utc_now(), duration_seconds=time.monotonic() - execution_started)
+                merge_measurement(attempt, telemetry)
+                self.queue.save_execution(job["id"], self.redactor.value(data))
             LOGGER.info("Job=%s Codex finished: result=%s elapsed=%.1fs", job["id"], result["status"], time.monotonic() - started)
-            atomic_json(saved_result, result)
         # Revalidate assignment, PR lifecycle and protections after a long run.
         LOGGER.info("Job=%s rechecking assignment, feedback and branch protection before publication", job["id"])
         if not self.repository_allowed(repo):

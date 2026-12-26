@@ -246,7 +246,7 @@ def test_prepublication_recovers_an_intervening_publication(environment: Any, lo
     queue.update(job, "running")
     worker.execute(job)
     assert queue.summary()[0]["state"] == "done" and queue.next() is None
-    assert github.posts == []
+    assert len(github.posts) == 2
     assert not any(call.args[:2] in (("git", "commit"), ("git", "push")) for call in command.call_args_list)
     assert (worker.checkouts / REPO / "issue-1/feature.txt").read_text() == "Local implementation\n"
 
@@ -364,8 +364,8 @@ def test_new_final_marker_encodes_processed_context(environment: Any, local_remo
     assert job is not None
     worker.execute(job)
     body = github.comments[1][0]["body"]
-    assert "Human response mentioning `<!--`\n\n<!-- agent-worker:" in body
-    assert body.count("<!-- agent-worker:") == body.count("-->") == 1
+    assert "Human response mentioning `<!--`" in body
+    assert body.count("<!-- agent-worker:") == 1 and body.count("-->") == 2
     assert workflow.parse_issue_marker(body) == {
         "version": 2,
         "job_id": job["id"],
@@ -434,7 +434,7 @@ def test_lost_final_response_recovers_without_repeating_publication(environment:
 
     def lost_response(path: str, *args: Any, **kwargs: Any) -> Any:
         result = original_api(path, *args, **kwargs)
-        if path.endswith("/issues/1/comments") and args and args[0] == "POST":
+        if "/comments/" in path and args and args[0] == "PATCH":
             raise RuntimeError("lost response")
         return result
 
@@ -448,5 +448,52 @@ def test_lost_final_response_recovers_without_repeating_publication(environment:
     monkeypatch.setattr(github, "api", original_api)
     reconcile_poll(worker)
     assert queue.summary()[0]["state"] == "waiting"
-    assert queue.next() is None and len(github.posts) == 1
+    assert queue.next() is None and len(github.posts) == 2
     codex.assert_called_once()
+
+
+def test_lost_start_response_reconciles_marker_before_execution(environment, local_remote, monkeypatch):
+    github, worker, queue = environment
+    codex = Mock(return_value={"status": "waiting", "title": "Question", "message": "Which format?"})
+    monkeypatch.setattr(executor, "run_codex", codex)
+    original_api = github.api
+
+    def lost_response(path, *args, **kwargs):
+        result = original_api(path, *args, **kwargs)
+        if path.endswith("/issues/1/comments") and args and args[0] == "POST":
+            raise RuntimeError("lost response")
+        return result
+
+    worker.poll()
+    job = queue.next()
+    assert not github.comments[1]
+    monkeypatch.setattr(github, "api", lost_response)
+    with pytest.raises(RuntimeError, match="lost response"):
+        worker.execute(job)
+    codex.assert_not_called()
+    assert len(github.comments[1]) == 1
+    assert queue.execution(job["id"])["marker"] in github.comments[1][0]["body"]
+    monkeypatch.setattr(github, "api", original_api)
+    restarted_queue = workflow.Queue(queue.path)
+    try:
+        restarted = workflow.Worker(worker.config.copy(), github, restarted_queue)
+        restarted.execute(restarted_queue.next())
+    finally:
+        restarted_queue.db.close()
+    codex.assert_called_once()
+    assert len(github.comments[1]) == 1
+    assert queue.execution(job["id"])["comment_id"] == github.comments[1][0]["id"]
+    assert queue.summary()[0]["state"] == "waiting"
+
+
+def test_execution_failure_edits_start_comment(environment, local_remote, monkeypatch):
+    github, worker, queue = environment
+    monkeypatch.setattr(executor, "run_codex", Mock(side_effect=RuntimeError("failure")))
+    worker.poll()
+    job = queue.next()
+    with pytest.raises(RuntimeError, match="failure"):
+        worker.execute(job)
+    assert len(github.comments[1]) == 1
+    assert "Execution failed" in github.comments[1][0]["body"]
+    assert workflow.parse_issue_marker(github.comments[1][0]["body"]) is None
+    assert queue.execution(job["id"])["attempts"][0]["state"] == "failed"

@@ -214,7 +214,7 @@ class Runtime:
         try:
             github = self.github if self.github is not None else GitHub(self.machine_token)
             github.retry_at = max(getattr(github, "retry_at", 0), queue.setting("rate_retry_at", 0))
-            queue.recover_running()
+            queue.recover_running(self.redactor)
             settings = self.store.settings().model_dump()
             executor = self.executor or LocalExecutor(self.redactor, self.notify)
             worker = Worker({**self.identity.model_dump(), **settings, "repositories": []}, github, queue,
@@ -286,7 +286,9 @@ class Runtime:
                         queue.update(job, "queued")
                         worker.errors["poll"] = self.redactor.text(str(error))
                     except Exception as error:
-                        queue.update(job, "failed", self.redactor.text(str(error)))
+                        current = queue.db.execute("SELECT state FROM jobs WHERE id=?", (job["id"],)).fetchone()
+                        if current["state"] not in ("cancelled", "superseded"):
+                            queue.update(job, "failed", self.redactor.text(str(error)))
                     finally:
                         if not self.allowed(job["repo"]):
                             queue.update(job, "cancelled")

@@ -33,6 +33,13 @@ FAKE_CODEX = """#!/usr/bin/env python3
 import json, os, sys, time
 from pathlib import Path
 args = sys.argv[1:]
+if args == ["app-server"]:
+    for line in sys.stdin:
+        request = json.loads(line)
+        if "id" in request:
+            result = {"rateLimits": {"limitId": "codex", "primary": {"usedPercent": 10, "windowDurationMins": 300, "resetsAt": 2000000000}}}
+            print(json.dumps({"id": request["id"], "result": result}), flush=True)
+    sys.exit(0)
 prompt = sys.stdin.read()
 trace = Path(os.environ["CODEX_TRACE"])
 with trace.open("a") as out:
@@ -47,6 +54,8 @@ if "danger-full-access" in args:
     result = {"title": "Implement feature", "message": "Implemented and tested.", "status": "ready"}
 else:
     result = {"summary": "Reviewed", "findings": []}
+if "--json" in args:
+    print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 80, "output_tokens": 20}}), flush=True)
 print("Final test-registration-secret", end="", flush=True)
 Path(args[args.index("--output-last-message") + 1]).write_text(json.dumps(result))
 """
@@ -150,6 +159,10 @@ def test_registration_run_restart_recover_followup_and_browser(service_paths, fa
         wait_for(lambda: client.get("/api/v1/status", headers=AUTH).json()["paused"])
         details = client.get(f"/api/v1/jobs/{done['id']}", headers=AUTH).json()
         assert details["pull_url"].endswith("/pull/2")
+        attempt = details["execution"]["attempts"][0]
+        assert attempt["model"] == "Codex default"
+        assert attempt["usage"]["total_tokens"] == 120
+        assert attempt["account_changes"]["codex"]["300"] == 0
         assert [event["state"] for event in details["transitions"]] == ["queued", "running", "review"]
         assert git("show", "refs/heads/agent-worker/issue-1:feature.txt", cwd=local_remote) == "feature"
         assert len(trace.read_text().splitlines()) == 1
@@ -210,7 +223,7 @@ def test_removal_during_codex_prevents_all_publication(service_paths, fake_codex
             gate.touch()
         wait_for(lambda: not client.get("/api/v1/status", headers=AUTH).json().get("active_job"))
         assert state(client, "cancelled")
-        assert not github.posts
+        assert len(github.posts) == 1 and github.posts[0][0].endswith("/issues/1/comments")
         assert git("branch", "--list", cwd=local_remote) == "* main"
 
 

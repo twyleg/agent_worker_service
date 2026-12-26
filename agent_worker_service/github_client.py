@@ -291,6 +291,10 @@ class GitHub:
         if tail[:1] == ["issues"]:
             if len(tail) == 1 and pages and method == "GET":
                 return [snapshot(issue) for issue in repo.get_issues(state=query["state"], assignee=query["assignee"])]
+            if len(tail) == 4 and tail[2] == "comments" and method == "PATCH":
+                comment = repo.get_issue(int(tail[1])).get_comment(int(tail[3]))
+                comment.edit(body["body"])
+                return None
             issue = repo.get_issue(int(tail[1]))
             if len(tail) == 2 and method == "GET":
                 return snapshot(issue)

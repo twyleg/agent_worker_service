@@ -11,6 +11,8 @@ from typing import Any
 
 from agent_worker_service.changes import Notify, ignore_change
 from agent_worker_service.context import fingerprint
+from agent_worker_service.redaction import Redactor
+from agent_worker_service.execution_stats import merge_measurement
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
 
@@ -45,6 +47,8 @@ class Queue:
                     "SELECT id, repo, issue, fingerprint, context, state, error, kind FROM previous_jobs"
                 )
                 self.db.execute("DROP TABLE previous_jobs")
+        if "execution" not in {row["name"] for row in self.db.execute("PRAGMA table_info(jobs)")}:
+            self.db.execute("ALTER TABLE jobs ADD COLUMN execution TEXT DEFAULT NULL")
         self.db.executescript(
             """
             CREATE INDEX IF NOT EXISTS jobs_resource ON jobs(repo, issue, kind, id);
@@ -70,8 +74,27 @@ class Queue:
         if self.db.total_changes != before:
             self.notify("jobs.changed", job_id)
 
-    def recover_running(self) -> int:
+    def execution(self, job_id: int) -> dict[str, Any]:
+        row = self.db.execute("SELECT execution FROM jobs WHERE id=?", (job_id,)).fetchone()
+        return json.loads(row[0]) if row[0] else {}
+
+    def save_execution(self, job_id: int, data: dict[str, Any]) -> None:
+        with self.job_changes(job_id):
+            self.db.execute("UPDATE jobs SET execution=? WHERE id=?", (json.dumps(data), job_id))
+
+    def recover_running(self, redactor: Redactor | None = None) -> int:
         with self.job_changes():
+            for row in self.db.execute("SELECT id, execution FROM jobs WHERE state='running' AND execution IS NOT NULL"):
+                data = json.loads(row["execution"])
+                attempts = data.get("attempts", [])
+                if attempts and attempts[-1]["state"] == "running":
+                    attempt = attempts[-1]
+                    directory = self.path.parent / "runs" / str(row["id"])
+                    attempt["state"] = "completed" if (directory / "result.json").exists() else "interrupted"
+                    merge_measurement(attempt, directory / "telemetry.json")
+                    data["publication_state"] = "interrupted" if attempt["state"] == "interrupted" else "publication pending"
+                data = (redactor or Redactor()).value(data)
+                self.db.execute("UPDATE jobs SET execution=? WHERE id=?", (json.dumps(data), row["id"]))
             return self.db.execute("UPDATE jobs SET state='queued' WHERE state='running'").rowcount
 
     def setting(self, key: str, default: Any = None) -> Any:
@@ -143,6 +166,10 @@ class Queue:
                     return False
                 if same_context:
                     self.db.execute("UPDATE jobs SET state=?, error='', context=? WHERE id=?", (state, json.dumps(context), exists["id"]))
+                    data = self.execution(exists["id"])
+                    if data.get("comment_id") and data["comment_id"] == publication.get("comment_id"):
+                        data["publication_state"] = state
+                        self.db.execute("UPDATE jobs SET execution=? WHERE id=?", (json.dumps(data), exists["id"]))
                 else:
                     self.db.execute(
                         "INSERT INTO jobs(repo, issue, fingerprint, context, state, kind) VALUES(?,?,?,?,?,?)",
