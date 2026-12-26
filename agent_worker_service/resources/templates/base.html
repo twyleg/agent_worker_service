@@ -17,6 +17,7 @@
     <a href="/settings">Settings</a>
   </nav>
   <span class="connection muted" data-connection role="status">Live updates unavailable · <a href="{{ request.url.path }}{% if request.url.query %}?{{ request.url.query }}{% endif %}">Refresh</a></span>
+  <label class="theme-control" hidden>Theme<select data-theme-select><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
   <span class="version">v{{ version }}</span>
 </header>
 <main><p class="error" role="alert" data-action-error hidden></p>{% block content %}{% endblock %}</main>

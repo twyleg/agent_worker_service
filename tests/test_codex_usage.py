@@ -22,6 +22,15 @@ for line in sys.stdin:
         print(json.dumps({"id": request["id"], "result": {}}), flush=True)
     elif method == "initialized":
         initialized = True
+    elif method == "model/list" and initialized:
+        assert request["params"]["includeHidden"] is False
+        cursor = request["params"].get("cursor")
+        if cursor is None:
+            result = {"data": [{"model": "model-a", "id": "different-id"}, {"model": "hidden", "hidden": True}], "nextCursor": "page2"}
+        else:
+            assert cursor == "page2"
+            result = {"data": [{"model": "model-b"}, {"model": "model-a"}], "nextCursor": None}
+        print(json.dumps({"id": request["id"], "result": result}), flush=True)
     elif method == "account/rateLimits/read" and initialized:
         if os.environ.get("MOCK_EXIT"):
             sys.exit(1)
@@ -60,6 +69,16 @@ class UsageTests(unittest.TestCase):
             capture_output=True,
             timeout=10,
         )
+
+    def test_model_catalog_pagination_without_inference(self) -> None:
+        response = subprocess.run(
+            [sys.executable, "-c", "from agent_worker_service.codex_usage import read_models; print(read_models())"],
+            env=self.env, text=True, capture_output=True, timeout=10, check=False,
+        )
+        self.assertEqual(response.returncode, 0, response.stderr)
+        self.assertEqual(response.stdout.strip(), "['model-a', 'model-b']")
+        self.assertEqual((self.directory / "rpc.log").read_text().splitlines(),
+                         ["initialize", "initialized", "model/list", "model/list"])
 
     def test_usage_and_handshake_without_inference(self) -> None:
         result = {

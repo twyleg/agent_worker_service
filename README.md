@@ -203,6 +203,14 @@ blocked for manual resolution to protect existing work.
 The five browser pages are Dashboard, Job history, Job details, Repositories
 and Settings. The dashboard shows worker state, active job, last/next poll,
 rate-limit cooldown, pending pause, job counts, repository status and errors.
+It also retrieves the Codex service account's 5-hour and weekly usage limits
+on load and every minute, showing used percentages and reset times in the
+browser's local time zone. Unreported limits are marked unavailable.
+The model selector retrieves available models from the local Codex app-server
+and saves the desired model for future jobs using the existing runtime settings.
+Choose CLI default to clear the override. Changes take effect between jobs.
+The header's theme selector supports light, dark and system appearance and
+remembers the preference in the browser.
 All five pages update automatically while connected. The header indicates
 connection status and provides a manual refresh link when necessary. Job
 history retains filters and pagination, and job details show state transitions,

@@ -1,3 +1,36 @@
+// Follow the system theme until the user chooses a preference.
+const theme = document.querySelector('[data-theme-select]');
+if (theme) {
+    try {
+        const saved = localStorage.getItem('agent-worker-theme');
+        if (['system', 'light', 'dark'].includes(saved)) theme.value = saved;
+    } catch (error) {
+        // Storage may be disabled by the browser.
+    }
+    function applyTheme() {
+        document.documentElement.dataset.theme = theme.value;
+    }
+    applyTheme();
+    theme.closest('label').hidden = false;
+    theme.addEventListener('change', () => {
+        applyTheme();
+        try {
+            localStorage.setItem('agent-worker-theme', theme.value);
+        } catch (error) {
+            // The preference still applies to this page.
+        }
+    });
+}
+
+function localizeResetTimes(region) {
+    region.querySelectorAll('time[data-local-time]').forEach(time => {
+        time.textContent = new Date(time.dateTime).toLocaleString(undefined, {
+            year: 'numeric', month: 'short', day: 'numeric',
+            hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short',
+        });
+    });
+}
+
 // Each page subscribes to small invalidations and reads current state over HTTP.
 const connection = document.querySelector('[data-connection]');
 const actionError = document.querySelector('[data-action-error]');
@@ -114,6 +147,7 @@ function replaceRegion(current, next) {
 
 const regions = [...document.querySelectorAll('[data-live]')].map(region => {
     const name = region.dataset.live;
+    const dashboardQuery = region.hasAttribute('data-dashboard-query');
     const selector = `[data-live="${name}"]`;
     const refresh = new Refresh(async (generation) => {
         const response = await fetch(location.pathname + location.search, {
@@ -121,7 +155,7 @@ const regions = [...document.querySelectorAll('[data-live]')].map(region => {
         });
         if (!response.ok) throw new Error('Page update failed');
         const html = await response.text();
-        if (generation !== epoch) return;
+        if (stopped || (generation !== epoch && !dashboardQuery)) return;
         const next = new DOMParser().parseFromString(html, 'text/html').querySelector(selector);
         const current = document.querySelector(selector);
         if (!next || !current) throw new Error('Page fragment missing');
@@ -138,9 +172,22 @@ const regions = [...document.querySelectorAll('[data-live]')].map(region => {
             stale.hidden = true;
             settingsBaseline = desired;
         }
+        localizeResetTimes(next);
+        if (name === 'codex-model') {
+            const previous = current.querySelector('select');
+            const replacement = next.querySelector('select');
+            // Preserve a selection the user has not saved while configuration updates arrive.
+            if (!previous.disabled && !previous.selectedOptions[0]?.defaultSelected &&
+                [...replacement.options].some(option => option.value === previous.value)) {
+                const value = previous.value;
+                replaceRegion(current, next);
+                document.querySelector(selector).querySelector('select').value = value;
+                return;
+            }
+        }
         replaceRegion(current, next);
     });
-    return {name, topics: region.dataset.topics.split(' '), refresh};
+    return {name, topics: region.dataset.topics.split(' '), refresh, dashboardQuery};
 });
 
 stale?.querySelector('[data-load-settings]').addEventListener('click', () => {
@@ -330,3 +377,13 @@ window.addEventListener('pageshow', event => {
     }
 });
 if ('WebSocket' in window) connect();
+
+// Account queries are independent of job activity and should not delay the dashboard.
+const dashboardQueries = regions.filter(region => region.dashboardQuery);
+dashboardQueries.forEach(region => region.refresh.request());
+const usageRegion = dashboardQueries.find(region => region.name === 'codex-usage');
+if (usageRegion) {
+    setInterval(() => {
+        if (!stopped) usageRegion.refresh.request();
+    }, 60000);
+}
