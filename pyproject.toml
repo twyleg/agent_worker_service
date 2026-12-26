@@ -13,6 +13,7 @@ license-files = ["LICENSE", "NOTICE"]
 dependencies = [
   "fastapi>=0.115,<1",
   "uvicorn>=0.30,<1",
+  "websockets>=13,<17",
   "pydantic>=2,<3",
   "jinja2>=3.1,<4",
   "python-multipart>=0.0.18,<1",
@@ -39,7 +40,7 @@ agent-worker-service = "agent_worker_service.cli:main"
 include = ["agent_worker_service*"]
 
 [tool.setuptools.package-data]
-agent_worker_service = ["resources/templates/*.html", "resources/static/*.css", "resources/systemd/*.service"]
+agent_worker_service = ["resources/templates/*.html", "resources/static/*.css", "resources/static/*.js", "resources/systemd/*.service"]
 
 [tool.versioneer]
 VCS = "git"

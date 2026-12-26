@@ -1,0 +1,14 @@
+<div data-live="settings-desired" data-topics="configuration.changed" data-settings>
+<form method="post" action="/actions/settings" class="settings-form">
+<input type="hidden" name="token" value="{{ csrf }}">
+{% for field,label,maximum in [('interval','Responsibility interval (seconds)',86400),('reconciliation_interval','Reconciliation interval (seconds)',604800),('notification_overlap','Notification overlap (seconds)',86400)] %}
+<label>{{ label }}<input type="number" min="1" max="{{ maximum }}" required name="{{ field }}" value="{{ config.desired[field] }}"></label>
+{% endfor %}
+<label>Agent ID<input name="agent_id" value="{{ config.desired.agent_id or '' }}" placeholder="Unlabelled issues"></label>
+<label>Codex model<input name="model" value="{{ config.desired.model or '' }}" placeholder="CLI default"></label>
+<label>Reasoning effort<select name="reasoning_effort">
+<option value="">CLI default</option>{% for effort in ['minimal','low','medium','high','xhigh'] %}<option {% if config.desired.reasoning_effort == effort %}selected{% endif %}>{{ effort }}</option>{% endfor %}
+</select></label>
+<div><button>Save settings</button></div>
+</form>
+</div>

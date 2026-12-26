@@ -9,9 +9,10 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .config import RuntimeSettings
-from .context import validate_repo
-from .queue import Queue
+from agent_worker_service.changes import Notify, ignore_change
+from agent_worker_service.config import RuntimeSettings
+from agent_worker_service.context import validate_repo
+from agent_worker_service.queue import Queue
 
 
 class Conflict(ValueError):
@@ -23,7 +24,8 @@ class Missing(ValueError):
 
 
 class Store:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, notify: Notify = ignore_change) -> None:
+        self.notify = notify
         self.path = path
         queue = Queue(path)
         try:
@@ -77,8 +79,11 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             current = RuntimeSettings.model_validate_json(db.execute("SELECT runtime FROM service_settings").fetchone()[0])
             updated = RuntimeSettings.model_validate({**current.model_dump(), **changes})
-            db.execute("UPDATE service_settings SET runtime=?", (updated.model_dump_json(),))
-            return updated
+            if updated != current:
+                db.execute("UPDATE service_settings SET runtime=?", (updated.model_dump_json(),))
+        if updated != current:
+            self.notify("configuration.changed")
+        return updated
 
     def paused(self) -> bool:
         with self.connection() as db:
@@ -86,7 +91,9 @@ class Store:
 
     def pause(self, paused: bool) -> None:
         with self.connection() as db:
-            db.execute("UPDATE service_settings SET paused=?", (int(paused),))
+            changed = db.execute("UPDATE service_settings SET paused=? WHERE paused!=?", (int(paused), int(paused))).rowcount
+        if changed:
+            self.notify("worker.changed")
 
     def repositories(self) -> list[dict]:
         with self.connection() as db:
@@ -95,8 +102,11 @@ class Store:
     def register(self, repo: str) -> dict:
         repo = validate_repo(repo).lower()
         with self.connection() as db:
-            db.execute("INSERT OR IGNORE INTO repositories VALUES (?, ?, 'pending', '', ?)", (repo, uuid.uuid4().hex, time.time()))
-            return dict(db.execute("SELECT * FROM repositories WHERE name=?", (repo,)).fetchone())
+            changed = db.execute("INSERT OR IGNORE INTO repositories VALUES (?, ?, 'pending', '', ?)", (repo, uuid.uuid4().hex, time.time())).rowcount
+            result = dict(db.execute("SELECT * FROM repositories WHERE name=?", (repo,)).fetchone())
+        if changed:
+            self.notify("repositories.changed")
+        return result
 
     def remove(self, repo: str) -> None:
         repo = validate_repo(repo).lower()
@@ -106,10 +116,17 @@ class Store:
             db.execute("UPDATE jobs SET state='cancelled', error='' WHERE repo=? AND state IN ('queued','running','failed','waiting','review')", (repo,))
             for table in ("responsibilities", "observations", "investigations", "associations"):
                 db.execute(f"DELETE FROM {table} WHERE repo=?", (repo,))
+        self.notify("repositories.changed")
+        self.notify("jobs.changed")
 
     def admission(self, repo: str, generation: str, state: str, error: str = "") -> None:
         with self.connection() as db:
-            db.execute("UPDATE repositories SET state=?, error=? WHERE name=? AND generation=?", (state, error, repo, generation))
+            changed = db.execute(
+                "UPDATE repositories SET state=?, error=? WHERE name=? AND generation=? AND (state!=? OR error!=?)",
+                (state, error, repo, generation, state, error),
+            ).rowcount
+        if changed:
+            self.notify("repositories.changed")
 
     def allowed(self, repo: str, generation: str | None, *, ready: bool = True) -> bool:
         with self.connection() as db:
@@ -127,6 +144,7 @@ class Store:
                 values.append(value)
         where = " WHERE " + " AND ".join(filters) if filters else ""
         with self.connection() as db:
+            db.execute("BEGIN")
             total = db.execute("SELECT count(*) FROM jobs" + where, values).fetchone()[0]
             rows = db.execute(self.job_query + where + " ORDER BY id DESC LIMIT ? OFFSET ?", (*values, limit, offset))
             return {"total": total, "offset": offset, "limit": limit, "items": [self.job_view(row) for row in rows]}
@@ -136,12 +154,22 @@ class Store:
             AND associations.issue=jobs.issue AND jobs.kind='issue') AS associated_pull
         FROM jobs"""
 
+    def require_job(self, job_id: int) -> None:
+        """Check existence without loading context or transitions for log reads."""
+        with self.connection() as db:
+            if db.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone() is None:
+                raise Missing("Job not found")
+
     def job(self, job_id: int) -> dict:
         with self.connection() as db:
+            db.execute("BEGIN")
             row = db.execute(self.job_query + " WHERE id=?", (job_id,)).fetchone()
             if row is None:
                 raise Missing("Job not found")
             result = self.job_view(row, details=True)
+            result["retryable"] = bool(db.execute(
+                f"SELECT 1 FROM jobs WHERE id=? AND {self.retry_condition}", (job_id,)
+            ).fetchone())
             result["transitions"] = [dict(event) for event in db.execute(
                 "SELECT state, error, recorded_at FROM job_events WHERE job_id=? ORDER BY id", (job_id,))]
             return result
@@ -170,18 +198,21 @@ class Store:
                 "SELECT id, repo, issue, error FROM jobs WHERE state='failed' ORDER BY id DESC LIMIT 10"
             )]
 
+    retry_condition = """state='failed'
+        AND repo IN (SELECT name FROM repositories WHERE state='ready')
+        AND id IN (SELECT MAX(id) FROM jobs GROUP BY repo, issue, kind)
+        AND NOT EXISTS (SELECT 1 FROM jobs other WHERE other.repo=jobs.repo
+            AND other.issue=jobs.issue AND other.kind=jobs.kind AND other.state IN ('queued','running'))"""
+
     def retry(self, job_id: int) -> None:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if job is None:
                 raise Missing("Job not found")
-            updated = db.execute("""
-                UPDATE jobs SET state='queued', error='' WHERE id=? AND state='failed'
-                AND repo IN (SELECT name FROM repositories WHERE state='ready')
-                AND id IN (SELECT MAX(id) FROM jobs GROUP BY repo, issue, kind)
-                AND NOT EXISTS (SELECT 1 FROM jobs other WHERE other.repo=jobs.repo
-                    AND other.issue=jobs.issue AND other.kind=jobs.kind AND other.state IN ('queued','running'))
-            """, (job_id,))
+            updated = db.execute(
+                f"UPDATE jobs SET state='queued', error='' WHERE id=? AND {self.retry_condition}", (job_id,)
+            )
             if not updated.rowcount:
                 raise Conflict("Only the latest failed job in a ready repository can be retried")
+        self.notify("jobs.changed", job_id)

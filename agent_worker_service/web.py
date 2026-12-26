@@ -4,27 +4,32 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 import hmac
+import re
 import secrets
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Body, Depends, FastAPI, Form, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, FastAPI, Form, HTTPException, Query, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from . import __version__, API_VERSION
-from .codex_usage import read_usage
-from .config import Paths
-from .context import validate_identity, validate_repo
-from .runtime import Runtime
-from .store import Conflict, Missing
+from agent_worker_service import __version__, API_VERSION
+from agent_worker_service.codex_usage import read_usage
+from agent_worker_service.config import Paths
+from agent_worker_service.context import validate_identity, validate_repo
+from agent_worker_service.live import ChangeHub
+from agent_worker_service.log_stream import read_log
+from agent_worker_service.runtime import Runtime
+from agent_worker_service.store import Conflict, Missing
 
 ASSETS = Path(__file__).parent / "resources"
 
@@ -37,6 +42,11 @@ class Registration(BaseModel):
     repository: str
     manager: str
     developer: str
+
+
+class DirectRegistration(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    repository: str
 
 
 class SettingsPatch(BaseModel):
@@ -54,21 +64,54 @@ class Pause(BaseModel):
     paused: bool
 
 
+def same_origin(socket: WebSocket) -> bool:
+    """Use the public Host and the scheme established by the trusted proxy."""
+    origins = socket.headers.getlist("origin")
+    hosts = socket.headers.getlist("host")
+    if len(origins) != 1 or len(hosts) != 1:
+        return False
+    scheme = "https" if socket.url.scheme == "wss" else "http"
+    default_port = 443 if scheme == "https" else 80
+    try:
+        origin = urlsplit(origins[0])
+        expected = urlsplit(f"{scheme}://{hosts[0]}")
+        for url in (origin, expected):
+            if not url.hostname or url.username is not None or url.path or url.query or url.fragment:
+                return False
+        origin_port = origin.port if origin.port is not None else default_port
+        expected_port = expected.port if expected.port is not None else default_port
+        return origin.scheme == scheme and origin.hostname == expected.hostname and origin_port == expected_port
+    except ValueError:
+        return False
+
+
 def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) -> FastAPI:
     paths = paths or Paths()
     service = runtime or Runtime(paths)
     csrf = secrets.token_urlsafe(32)
+    # The browser may know its management password. Use a service-only key
+    # for cursors so clients cannot forge offsets that bypass line redaction.
+    cursor_key = hmac.digest(service.machine_token.encode(), b"agent-worker-service/log-cursor", "sha256")
+    hub = ChangeHub()
+    service.notify = hub.notify
 
     @contextlib.asynccontextmanager
-    async def lifespan(app):
-        await run_in_threadpool(service.start)
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        hub.start()
+        try:
+            await run_in_threadpool(service.start)
+        except BaseException:
+            hub.close()
+            raise
         try:
             yield
         finally:
+            hub.close()
             await run_in_threadpool(service.close)
 
     app = FastAPI(title="Agent Worker Service", version=__version__, lifespan=lifespan)
     app.state.runtime = service
+    app.state.change_hub = hub
     api = APIRouter(prefix="/api/v1")
     templates = Jinja2Templates(directory=ASSETS / "templates")
     templates.env.filters["timestamp"] = lambda value: (
@@ -85,7 +128,14 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
         if request.url.path not in ("/docs", "/redoc"):
-            response.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'"
+            policy = "default-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'"
+            # Explicitly permit the matching WebSocket origin for browsers
+            # that interpret 'self' as the HTTP(S) scheme only.
+            host = request.headers.get("host", "")
+            if re.fullmatch(r"[A-Za-z0-9._:\[\]-]+", host):
+                scheme = "wss" if request.url.scheme == "https" else "ws"
+                policy += f"; connect-src 'self' {scheme}://{host}"
+            response.headers["Content-Security-Policy"] = policy
         return response
 
     @app.exception_handler(Missing)
@@ -107,12 +157,12 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         # Pydantic's default error details include arbitrary submitted values.
         return JSONResponse({"detail": "Invalid request data"}, status_code=422)
 
-    def credential(request: Request):
+    def credential(request: Request | WebSocket) -> tuple[str, str]:
         authorization = request.headers.get("authorization", "")
         scheme, _, value = authorization.partition(" ")
         return scheme.lower(), value
 
-    def authenticate_management(request: Request):
+    def authenticate_management(request: Request | WebSocket) -> str:
         scheme, value = credential(request)
         if scheme == "bearer" and hmac.compare_digest(value.encode(), service.management_token.encode()):
             return "bearer"
@@ -128,6 +178,22 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     def management(request: Request, _bearer=Depends(bearer)):
         # HTTP Basic is supported for browser access; Bearer is the API credential.
         return authenticate_management(request)
+
+    @api.websocket("/ws")
+    async def websocket(socket: WebSocket) -> None:
+        if not same_origin(socket):
+            await socket.close(code=1008)
+            return
+        try:
+            authenticate_management(socket)
+        except HTTPException:
+            await socket.close(code=1008)
+            return
+        await hub.serve(socket, lambda: service.heartbeat)
+
+    @api.get("/session", dependencies=[Depends(management)])
+    def session() -> dict:
+        return {"csrf": csrf}
 
     def mutation(request: Request, mode=Depends(management)):
         if mode == "basic" and not hmac.compare_digest(request.headers.get("X-CSRF-Token", "").encode(), csrf.encode()):
@@ -181,8 +247,13 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
 
     @api.get("/jobs/{job_id}/logs", dependencies=[Depends(management)])
     def logs(job_id: int, limit: int = Query(65536, ge=1, le=65536)):
-        service.store.job(job_id)
+        service.store.require_job(job_id)
         return {"log": service.redactor.tail(service.paths.state / "runs" / str(job_id) / "codex.log", limit), "limit": limit}
+
+    @api.get("/jobs/{job_id}/logs/stream", dependencies=[Depends(management)])
+    def log_stream(job_id: int, cursor: str = Query("", max_length=512)) -> dict:
+        service.store.require_job(job_id)
+        return read_log(service.paths.state / "runs" / str(job_id) / "codex.log", service.redactor, cursor_key, cursor)
 
     @api.post("/jobs/{job_id}/retries", status_code=202, dependencies=[Depends(mutation)])
     def retry(job_id: int):
@@ -200,6 +271,12 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
                 or validate_identity(body.developer).lower() != service.identity.developer.lower()):
             raise HTTPException(409, "Verified identities must match the service configuration")
         result = service.register(repo)
+        return public({key: value for key, value in result.items() if key != "generation"})
+
+    @api.post("/repositories/direct", status_code=202, dependencies=[Depends(mutation)])
+    def add_repository_directly(body: DirectRegistration) -> dict:
+        """Register a repository without trusted manager-side verification."""
+        result = service.register(body.repository)
         return public({key: value for key, value in result.items() if key != "generation"})
 
     @api.delete("/repositories/{owner}/{repo}", status_code=204, dependencies=[Depends(mutation)])
@@ -238,19 +315,39 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
 
     app.include_router(api)
 
-    def render(request, template, **data):
+    fragments = {
+        "dashboard.html": {"activity", "recent-jobs"},
+        "jobs.html": {"history-table"},
+        "job.html": {"job-state", "job-transitions", "job-context"},
+        "repositories.html": {"repository-table"},
+        "settings.html": {"settings-desired", "settings-effective"},
+    }
+
+    def render(request: Request, template: str, **data) -> Response:
+        fragment = request.headers.get("X-Live-Fragment")
+        if fragment:
+            if fragment not in fragments.get(template, set()):
+                raise HTTPException(404, "Unknown page fragment")
+            template = f"{fragment}.html"
         response = templates.TemplateResponse(request, template, {
             "version": __version__, "csrf": csrf, **data,
         })
         response.headers["Cache-Control"] = "no-store"
         return response
 
-    def redirect(path):
+    def redirect(request: Request, path: str) -> Response:
+        if request.headers.get("X-Live-Action") == "1":
+            return Response(status_code=204)
         return RedirectResponse(path, status_code=303)
 
     @app.get("/", response_class=HTMLResponse, dependencies=[Depends(browser)])
-    def dashboard(request: Request):
-        return render(request, "dashboard.html", status=service.status(), history=jobs(offset=0, limit=8), repos=repositories())
+    def dashboard(request: Request) -> Response:
+        if request.headers.get("X-Live-Fragment") == "recent-jobs":
+            return render(request, "dashboard.html", history=jobs(offset=0, limit=8))
+        data = {"status": service.status(), "repos": repositories()}
+        if not request.headers.get("X-Live-Fragment"):
+            data["history"] = jobs(offset=0, limit=8)
+        return render(request, "dashboard.html", **data)
 
     @app.get("/jobs", response_class=HTMLResponse, dependencies=[Depends(browser)])
     def history(request: Request, state: str | None = None, repo: str | None = None, offset: int = Query(0, ge=0)):
@@ -258,43 +355,62 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
                       filters={"state": state or "", "repo": repo or ""})
 
     @app.get("/jobs/{job_id}", response_class=HTMLResponse, dependencies=[Depends(browser)])
-    def job_details(request: Request, job_id: int):
-        return render(request, "job.html", job=job(job_id), log=logs(job_id, 65536)["log"])
+    def job_details(request: Request, job_id: int) -> Response:
+        data = {"job": job(job_id)}
+        if not request.headers.get("X-Live-Fragment"):
+            data["log"] = logs(job_id, 65536)["log"]
+        return render(request, "job.html", **data)
 
     @app.get("/repositories", response_class=HTMLResponse, dependencies=[Depends(browser)])
-    def repo_page(request: Request):
-        return render(request, "repositories.html", repos=repositories(), config=configuration())
+    def repo_page(request: Request) -> Response:
+        data = {"repos": repositories()}
+        if not request.headers.get("X-Live-Fragment"):
+            data["config"] = configuration()
+        return render(request, "repositories.html", **data)
 
     @app.get("/settings", response_class=HTMLResponse, dependencies=[Depends(browser)])
     def settings(request: Request):
         return render(request, "settings.html", config=configuration())
 
     @app.post("/actions/poll", dependencies=[Depends(browser_mutation)])
-    def browser_poll():
+    def browser_poll(request: Request) -> Response:
         service.request_poll()
-        return redirect("/")
+        return redirect(request, "/")
 
     @app.post("/actions/pause", dependencies=[Depends(browser_mutation)])
-    def browser_pause(paused: Annotated[bool, Form()]):
+    def browser_pause(request: Request, paused: Annotated[bool, Form()]) -> Response:
         service.pause(paused)
-        return redirect("/")
+        return redirect(request, "/")
 
     @app.post("/actions/retry/{job_id}", dependencies=[Depends(browser_mutation)])
-    def browser_retry(job_id: int):
+    def browser_retry(request: Request, job_id: int) -> Response:
         service.retry(job_id)
-        return redirect(f"/jobs/{job_id}")
+        return redirect(request, f"/jobs/{job_id}")
+
+    @app.post("/actions/add-repository", response_class=HTMLResponse, dependencies=[Depends(browser_mutation)])
+    def browser_add_repository(request: Request, repository: Annotated[str, Form()] = "") -> Response:
+        try:
+            service.register(repository)
+        except ValueError as error:
+            if request.headers.get("X-Live-Action") == "1":
+                raise
+            response = render(request, "repositories.html", repos=repositories(), config=configuration(),
+                              error=service.redactor.text(str(error)))
+            response.status_code = 422
+            return response
+        return redirect(request, "/repositories")
 
     @app.post("/actions/remove/{owner}/{repo}", dependencies=[Depends(browser_mutation)])
-    def browser_remove(owner: str, repo: str):
+    def browser_remove(request: Request, owner: str, repo: str) -> Response:
         service.remove(f"{owner}/{repo}")
-        return redirect("/repositories")
+        return redirect(request, "/repositories")
 
     @app.post("/actions/settings", dependencies=[Depends(browser_mutation)])
-    def browser_settings(interval: Annotated[int, Form()], reconciliation_interval: Annotated[int, Form()],
+    def browser_settings(request: Request, interval: Annotated[int, Form()], reconciliation_interval: Annotated[int, Form()],
                          notification_overlap: Annotated[int, Form()], agent_id: Annotated[str, Form()] = "",
-                         model: Annotated[str, Form()] = "", reasoning_effort: Annotated[str, Form()] = ""):
+                         model: Annotated[str, Form()] = "", reasoning_effort: Annotated[str, Form()] = "") -> Response:
         service.patch(dict(interval=interval, reconciliation_interval=reconciliation_interval, notification_overlap=notification_overlap,
                            agent_id=agent_id or None, model=model or None, reasoning_effort=reasoning_effort or None))
-        return redirect("/settings")
+        return redirect(request, "/settings")
 
     return app

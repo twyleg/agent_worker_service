@@ -1,18 +1,22 @@
 """Persistent workflow queue and discovery state."""
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import sqlite3
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from .context import fingerprint
+from agent_worker_service.changes import Notify, ignore_change
+from agent_worker_service.context import fingerprint
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
 
 class Queue:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, notify: Notify = ignore_change) -> None:
+        self.notify = notify
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = path
         self.db = sqlite3.connect(path, timeout=5)
@@ -57,8 +61,17 @@ class Queue:
         )
         self.db.commit()
 
-    def recover_running(self) -> int:
+    @contextlib.contextmanager
+    def job_changes(self, job_id: int | None = None) -> Iterator[None]:
+        """Publish invalidations only after a job-writing transaction commits."""
+        before = self.db.total_changes
         with self.db:
+            yield
+        if self.db.total_changes != before:
+            self.notify("jobs.changed", job_id)
+
+    def recover_running(self) -> int:
+        with self.job_changes():
             return self.db.execute("UPDATE jobs SET state='queued' WHERE state='running'").rowcount
 
     def setting(self, key: str, default: Any = None) -> Any:
@@ -86,6 +99,7 @@ class Queue:
         return row[0] if row else None
 
     def remember_association(self, repo: str, issue: dict[str, Any], pull: dict[str, Any] | None, digest: str) -> None:
+        previous = self.associated_pull(repo, issue["number"])
         with self.db:
             self.db.execute(
                 "INSERT INTO associations VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(repo, issue) DO UPDATE SET "
@@ -93,8 +107,11 @@ class Queue:
                 (repo, issue["number"], pull["number"] if pull else None, issue.get("id"), pull.get("id") if pull else None, digest),
             )
 
+        if previous != (pull["number"] if pull else None):
+            self.notify("jobs.changed")
+
     def cancel(self, repo: str, number: int, kind: str, state: str = "cancelled") -> None:
-        with self.db:
+        with self.job_changes():
             self.db.execute(
                 "UPDATE jobs SET state=? WHERE repo=? AND issue=? AND kind=? AND state NOT IN ('superseded', 'cancelled', 'reviewed', 'done')",
                 (state, repo, number, kind),
@@ -102,7 +119,7 @@ class Queue:
 
     def enqueue(self, context: dict[str, Any]) -> bool:
         repo, issue, digest = context["repository"], context["issue"]["number"], fingerprint(context)
-        with self.db:
+        with self.job_changes():
             self.db.execute("BEGIN IMMEDIATE")
             if context.get("kind") == "review":
                 for completed in self.db.execute("SELECT context FROM jobs WHERE repo=? AND issue=? AND kind='review' AND state='reviewed'", (repo, issue)):
@@ -179,8 +196,9 @@ class Queue:
 
     def update(self, job: sqlite3.Row | dict[str, Any], state: str, error: str = "") -> None:
         previous = self.db.execute("SELECT state FROM jobs WHERE id=?", (job["id"],)).fetchone()
-        with self.db:
-            self.db.execute("UPDATE jobs SET state=?, error=? WHERE id=?", (state, error, job["id"]))
+        with self.job_changes(job["id"]):
+            self.db.execute("UPDATE jobs SET state=?, error=? WHERE id=? AND (state IS NOT ? OR error IS NOT ?)",
+                            (state, error, job["id"], state, error))
         LOGGER.log(
             logging.ERROR if state == "failed" else logging.INFO,
             "Job=%s %s=%s#%s state %s -> %s%s",

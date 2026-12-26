@@ -2,7 +2,6 @@
 {% block title %}Settings · Agent Worker Service{% endblock %}
 {% block content %}
 <div class="page-heading"><div><h1>Settings</h1><p>Changes apply at the next worker cycle.</p></div></div>
-{% if config.pending %}<p class="notice">Changes pending. Current execution uses the effective configuration shown below.</p>{% endif %}
 <section class="panel"><h2>Identity</h2><dl>
 <dt>Manager</dt><dd>@{{ config.identity.manager }}</dd>
 <dt>Machine account</dt><dd>@{{ config.identity.developer }}</dd>
@@ -10,18 +9,8 @@
 </dl></section>
 <section class="panel">
 <h2>Runtime configuration</h2>
-<form method="post" action="/actions/settings" class="settings-form">
-<input type="hidden" name="token" value="{{ csrf }}">
-{% for field,label,maximum in [('interval','Responsibility interval (seconds)',86400),('reconciliation_interval','Reconciliation interval (seconds)',604800),('notification_overlap','Notification overlap (seconds)',86400)] %}
-<label>{{ label }}<input type="number" min="1" max="{{ maximum }}" required name="{{ field }}" value="{{ config.desired[field] }}"></label>
-{% endfor %}
-<label>Agent ID<input name="agent_id" value="{{ config.desired.agent_id or '' }}" placeholder="Unlabelled issues"></label>
-<label>Codex model<input name="model" value="{{ config.desired.model or '' }}" placeholder="CLI default"></label>
-<label>Reasoning effort<select name="reasoning_effort">
-<option value="">CLI default</option>{% for effort in ['minimal','low','medium','high','xhigh'] %}<option {% if config.desired.reasoning_effort == effort %}selected{% endif %}>{{ effort }}</option>{% endfor %}
-</select></label>
-<div><button>Save settings</button></div>
-</form>
-{% if config.pending %}<h3>Effective settings</h3><pre>{{ config.effective|tojson(indent=2) }}</pre>{% endif %}
+<p class="notice" data-settings-stale hidden>Newer settings are available. Your edits have been preserved. <button type="button" class="secondary" data-load-settings>Load latest settings</button></p>
+{% include "settings-desired.html" %}
+{% include "settings-effective.html" %}
 </section>
 {% endblock %}

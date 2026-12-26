@@ -1,0 +1,4 @@
+<div data-live="settings-effective" data-topics="configuration.changed">
+{% if config.pending %}<p class="notice">Changes pending. Current execution uses the effective configuration shown below.</p>{% endif %}
+<h3>Effective settings</h3><pre>{{ config.effective|tojson(indent=2) }}</pre>
+</div>

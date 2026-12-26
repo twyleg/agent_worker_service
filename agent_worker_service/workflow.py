@@ -69,6 +69,7 @@ class Worker(Discovery):
         next_reconciliation = now + max(0, self.next_reconciliation - monotonic)
         next_poll = max(getattr(self.github, "retry_at", 0), min(next_responsibility, next_notification, next_reconciliation))
         with self.snapshot_lock:
+            previous = self.snapshot
             self.snapshot = self.redactor.value({
                 "active": self.active,
                 "active_job": self.active_job,
@@ -89,6 +90,11 @@ class Worker(Discovery):
                 "next_reconciliation": next_reconciliation if self.config["repositories"] else None,
                 "effective_config": {key: self.config.get(key) for key in ("interval", "reconciliation_interval", "notification_overlap", "agent_id", "model", "reasoning_effort")},
             })
+
+        if self.snapshot != previous:
+            self.queue.notify("worker.changed")
+        if self.snapshot.get("effective_config") != previous.get("effective_config"):
+            self.queue.notify("configuration.changed")
 
     def repository_allowed(self, repo: str) -> bool:
         return repo in self.config["repositories"] and self.allowed(repo)
@@ -290,7 +296,7 @@ class Worker(Discovery):
                 marker = parse_issue_marker(existing_pull.get("body") or "")
                 if not (marker and marker["fingerprint"] == job["fingerprint"] and marker["job_id"] == job["id"]) and not self.reply(job, pull["number"], result["message"], "review", latest):
                     return
-            with self.queue.db:
+            with self.queue.job_changes(job["id"]):
                 self.queue.db.execute("UPDATE jobs SET context=? WHERE id=?", (
                     json.dumps(dict(latest, pull_request={key: pull.get(key) for key in ("number", "state", "html_url", "merged_at")})), job["id"]
                 ))

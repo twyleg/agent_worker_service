@@ -2,16 +2,20 @@
 {% block title %}Repositories · Agent Worker Service{% endblock %}
 {% block content %}
 <div class="page-heading"><div><h1>Repositories</h1><p>Approved repositories and machine access checks</p></div></div>
+{% include "repository-table.html" %}
 <section class="panel">
-  <div class="table-wrap"><table><thead><tr><th>Repository</th><th>Admission</th><th>Details</th><th></th></tr></thead><tbody>
-  {% for repo in repos %}
-  <tr><td><a href="https://github.com/{{ repo.name }}">{{ repo.name }}</a></td><td><span class="state {{ repo.state }}">{{ repo.state }}</span></td><td>{{ repo.error or '—' }}</td>
-  <td><form method="post" action="/actions/remove/{{ repo.name }}"><input type="hidden" name="token" value="{{ csrf }}"><button class="secondary danger">Remove</button></form></td></tr>
-  {% else %}<tr><td colspan="4">No repositories registered.</td></tr>{% endfor %}
-  </tbody></table></div>
+  <h2>Add a repository directly</h2>
+  <p class="notice">Direct registration skips manager-side verification of access, detailed branch protection and CODEOWNERS. The worker still checks machine-account access and observable branch protection before processing.</p>
+  <p>Invite the machine account as a write collaborator on GitHub. Registering a repository permits the service to accept its invitation and process eligible work once admission checks pass.</p>
+  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+  <form class="filter" method="post" action="/actions/add-repository">
+    <input type="hidden" name="token" value="{{ csrf }}">
+    <label>Repository <input type="text" name="repository" placeholder="OWNER/REPO" required></label>
+    <button type="submit">Add repository</button>
+  </form>
 </section>
 <section class="panel">
-  <h2>Approve a repository</h2>
+  <h2>Approve a repository with trusted verification</h2>
   <p>On a trusted machine, verify the manager's access, branch protection and effective CODEOWNERS. Run the verification command with a manager token and the separate registration credential.</p>
   <pre>agent-worker-service verify OWNER/REPO --manager {{ config.identity.manager }} --developer {{ config.identity.developer }} --service-url http://127.0.0.1:8765</pre>
   <p>Invite the machine account as a write collaborator on GitHub before running the command. The service accepts only invitations to approved repositories.</p>

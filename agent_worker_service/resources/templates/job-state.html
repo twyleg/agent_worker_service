@@ -1,0 +1,11 @@
+<div data-live="job-state" data-topics="jobs.changed repositories.changed" data-job-state="{{ job.state }}">
+<div class="page-heading"><div><h1>Job #{{ job.id }}</h1><p>{{ job.title }}</p></div>
+{% if job.retryable %}<form method="post" action="/actions/retry/{{ job.id }}"><input type="hidden" name="token" value="{{ csrf }}"><button>Retry job</button></form>{% endif %}
+</div>
+<section class="panel"><dl>
+  <dt>Repository</dt><dd>{{ job.repo }}</dd><dt>Kind</dt><dd>{{ job.kind }}</dd>
+  <dt>State</dt><dd><span class="state {{ job.state }}">{{ job.state }}</span></dd>
+  <dt>GitHub</dt><dd><a href="{{ job.issue_url }}">Open {{ job.kind }}</a>{% if job.pull_url and job.pull_url != job.issue_url %} · <a href="{{ job.pull_url }}">Pull request</a>{% endif %}</dd>
+  {% if job.error %}<dt>Error</dt><dd class="error">{{ job.error }}</dd>{% endif %}
+</dl></section>
+</div>

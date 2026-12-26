@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -92,7 +93,11 @@ def published(task: dict[str, Any], reviews: list[dict[str, Any]], developer: st
     )
 
 
-def run_review(workdir: Path, task: dict[str, Any], directory: Path, *, model: str | None = None, reasoning_effort: str | None = None, redactor: Redactor | None = None) -> dict[str, Any]:
+def run_review(
+    workdir: Path, task: dict[str, Any], directory: Path, *,
+    model: str | None = None, reasoning_effort: str | None = None,
+    redactor: Redactor | None = None, log_changed: Callable[[], None] | None = None,
+) -> dict[str, Any]:
     from .executor import codex_options
 
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -117,7 +122,7 @@ def run_review(workdir: Path, task: dict[str, Any], directory: Path, *, model: s
         ["codex", "--sandbox", "read-only", "--ask-for-approval", "never", "exec",
          *codex_options(model, reasoning_effort), "--output-schema", str(schema),
          "--output-last-message", str(answer), "-"],
-        cwd=workdir, input=prompt, log_path=log_path, timeout=7200, redactor=redactor,
+        cwd=workdir, input=prompt, log_path=log_path, timeout=7200, redactor=redactor, log_changed=log_changed,
     )
     if code:
         raise RuntimeError(f"Codex review exited {code}; see {log_path}")

@@ -35,11 +35,16 @@ def main() -> None:
         for asset in (
             "templates/base.html", "templates/dashboard.html", "templates/jobs.html",
             "templates/job.html", "templates/repositories.html", "templates/settings.html",
-            "templates/job_table.html", "static/style.css", "systemd/agent-worker-service.service",
+            "templates/job_table.html", "static/style.css", "static/live.js",
+            "templates/activity.html", "templates/recent-jobs.html",
+            "templates/job-state.html", "templates/job-transitions.html", "templates/job-context.html",
+            "templates/history-table.html", "templates/repository-table.html",
+            "templates/settings-desired.html", "templates/settings-effective.html", "systemd/agent-worker-service.service",
         ):
             assert package.joinpath("resources", asset).is_file(), asset
         for old_path in ("templates", "static", "agent-worker-service.service"):
             assert not package.joinpath(old_path).exists(), old_path
+        assert find_spec("websockets") is not None
         assert find_spec("agent_worker") is None
         assert find_spec("versioneer") is None
         assert __version__ == version("agent-worker-service")

@@ -101,6 +101,8 @@ class Discovery:
                     ).rowcount
             for repo, number in removed:
                 self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind='issue'", (repo, number))
+        if cancelled:
+            self.queue.notify("jobs.changed")
         LOGGER.info(
             "Responsibility discovery in %.3fs: eligible=%s newly_eligible=%s removed=%s changed_issues=%s changed_pulls=%s missing_pulls=%s cancelled_jobs=%s",
             time.monotonic() - started,

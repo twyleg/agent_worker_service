@@ -1,0 +1,10 @@
+<div data-live="repository-table" data-topics="repositories.changed">
+<section class="panel">
+  <div class="table-wrap"><table><thead><tr><th>Repository</th><th>Admission</th><th>Details</th><th></th></tr></thead><tbody>
+  {% for repo in repos %}
+  <tr><td><a href="https://github.com/{{ repo.name }}">{{ repo.name }}</a></td><td><span class="state {{ repo.state }}">{{ repo.state }}</span></td><td>{{ repo.error or '—' }}</td>
+  <td><form method="post" action="/actions/remove/{{ repo.name }}"><input type="hidden" name="token" value="{{ csrf }}"><button class="secondary danger">Remove</button></form></td></tr>
+  {% else %}<tr><td colspan="4">No repositories registered.</td></tr>{% endfor %}
+  </tbody></table></div>
+</section>
+</div>

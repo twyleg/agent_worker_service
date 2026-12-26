@@ -7,16 +7,16 @@ import signal
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
-from .redaction import Redactor
-
-# A single pathological output line must not exhaust the worker's memory.
-MAX_LINE = 1024 * 1024
+from agent_worker_service.log_stream import LOG_WRITE_LOCK, MAX_LINE
+from agent_worker_service.redaction import Redactor
 
 
 def run_process(args: list[str], *, cwd: Path, input: str, log_path: Path,
-                timeout: int, redactor: Redactor | None = None) -> int:
+                timeout: int, redactor: Redactor | None = None,
+                log_changed: Callable[[], None] | None = None) -> int:
     redactor = redactor or Redactor()
     environment = os.environ.copy()
     for name in ("GH_TOKEN", "GITHUB_TOKEN", "AGENT_WORKER_GITHUB_TOKEN",
@@ -52,19 +52,24 @@ def run_process(args: list[str], *, cwd: Path, input: str, log_path: Path,
                             continue
                         dropping = False
                     pending += data
-                    while b"\n" in pending:
-                        line, pending = pending.split(b"\n", 1)
-                        if len(line) > MAX_LINE:
+                    with LOG_WRITE_LOCK:
+                        changed = False
+                        while b"\n" in pending:
+                            line, pending = pending.split(b"\n", 1)
+                            changed = True
+                            if len(line) > MAX_LINE:
+                                log.write("[Oversized log line omitted]\n")
+                            else:
+                                log.write(redactor.text(line.decode("utf-8", errors="replace")) + "\n")
+                        if len(pending) > MAX_LINE:
                             log.write("[Oversized log line omitted]\n")
-                        else:
-                            log.write(redactor.text(line.decode("utf-8", errors="replace")) + "\n")
-                    if len(pending) > MAX_LINE:
-                        log.write("[Oversized log line omitted]\n")
-                        pending = b""
-                        dropping = True
-                    log.flush()
-                if pending:
-                    log.write(redactor.text(pending.decode("utf-8", errors="replace")))
+                            pending = b""
+                            dropping = True
+                            changed = True
+                        if changed:
+                            log.flush()
+                    if changed and log_changed:
+                        log_changed()
                 return process.wait(timeout=max(0.1, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 try:
@@ -81,3 +86,9 @@ def run_process(args: list[str], *, cwd: Path, input: str, log_path: Path,
                         pass
                     process.wait()
                 process.stdout.close()
+                if pending:
+                    with LOG_WRITE_LOCK:
+                        log.write(redactor.text(pending.decode("utf-8", errors="replace")))
+                        log.flush()
+                    if log_changed:
+                        log_changed()
