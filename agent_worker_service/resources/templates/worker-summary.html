@@ -1,0 +1,43 @@
+<div data-live="worker-summary" data-topics="worker.changed jobs.changed repositories.changed">
+<div class="page-heading">
+  <div><h1>Dashboard</h1><p>Worker activity and repository discovery</p></div>
+  <div class="actions">
+    <form method="post" action="/actions/poll">
+      <input type="hidden" name="token" value="{{ csrf }}"><button>Poll now</button>
+    </form>
+    <form method="post" action="/actions/pause">
+      <input type="hidden" name="token" value="{{ csrf }}">
+      <input type="hidden" name="paused" value="{{ 'false' if status.paused or status.pause_pending else 'true' }}">
+      <button class="secondary">{{ 'Resume' if status.paused or status.pause_pending else 'Pause' }}</button>
+    </form>
+    <a class="button secondary" href="/">Refresh</a>
+  </div>
+</div>
+{% if status.pause_pending %}<p class="notice">Pause pending. The active job will finish before the worker pauses.</p>{% endif %}
+{% if status.poll_requested %}<p class="notice">A poll is queued.</p>{% endif %}
+<section class="cards">
+  <article>
+    <span>Worker</span>
+    {% set current_phase = 'paused' if status.paused else status.phase %}
+    {% set phases = [
+      ('starting', '▶'), ('idle', '○'), ('lightweight polling', '↻'),
+      ('targeted context', '⊙'), ('reconciliation', '⇄'), ('job execution', '⚙︎'),
+      ('rate-limit cooldown', '◷'), ('paused', 'Ⅱ'), ('failed', '!'),
+      ('stopping', '▷'), ('stopped', '■')
+    ] %}
+    <div class="worker-phases" role="img" aria-label="Worker state: {{ current_phase|capitalize }}">
+      {% for phase, icon in phases %}
+      <span class="worker-phase{% if phase == current_phase %} active{% endif %}" title="{{ phase|capitalize }}" aria-hidden="true">{{ icon }}</span>
+      {% endfor %}
+    </div>
+    <small>{{ 'Running' if status.running else 'Unavailable' }}</small>
+  </article>
+  <article>
+    <span>Active jobs</span>
+    <strong>{{ 1 if status.active_job else 0 }}</strong>
+    <small>{% if status.active_job %}<a href="/jobs/{{ status.active_job }}">{{ status.active }}</a>{% else %}None{% endif %}</small>
+  </article>
+  <article><span>Queued jobs</span><strong>{{ status.queue.get('queued', 0) }}</strong><small>{{ status.queue.get('failed', 0) }} failed</small></article>
+  <article><span>Registered repositories</span><strong>{{ repos|length }}</strong><small>{{ repos|selectattr('state','equalto','ready')|list|length }} ready</small></article>
+</section>
+</div>

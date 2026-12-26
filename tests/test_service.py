@@ -134,6 +134,8 @@ def test_registration_run_restart_recover_followup_and_browser(service_paths, fa
             dashboard = client.get("/", auth=("admin", MANAGEMENT))
             detail = client.get(f"/jobs/{job['id']}", auth=("admin", MANAGEMENT))
             assert dashboard.status_code == detail.status_code == 200
+            assert f'<strong>1</strong>\n    <small><a href="/jobs/{job["id"]}">{REPO}#{job["issue"]}</a></small>' in dashboard.text
+            assert 'class="worker-phase active" title="Job execution"' in dashboard.text
             assert "unsafe</script>" not in detail.text
             assert "&lt;script&gt;" in detail.text
             wait_for(lambda: "[redacted]" in client.get(f"/api/v1/jobs/{job['id']}/logs", headers=AUTH).json()["log"])
@@ -595,6 +597,40 @@ def test_lost_review_response_recovers_consumed_request(service_paths, fake_code
         attempts = trace.read_text().splitlines()
         assert len(attempts) == 1
         assert "read-only" in json.loads(attempts[0])["args"]
+
+def test_dashboard_layout_and_worker_phase_fragments(service_paths: Paths, monkeypatch: pytest.MonkeyPatch) -> None:
+    with connect(service_paths, FakeGitHub()) as client:
+        runtime = client.app.state.runtime
+        status = runtime.status()
+        monkeypatch.setattr(runtime, "status", lambda: status)
+        page = client.get("/", headers=AUTH).text
+        assert page.count("<article>") == 4
+        headings = ["Worker</span>", "Active jobs</span>", "Queued jobs</span>",
+                    "Registered repositories</span>", "Codex usage</h2>",
+                    "Recent errors</h2>", "Recent jobs</h2>", "Current activity</summary>"]
+        positions = [page.index(heading) for heading in headings]
+        assert positions == sorted(positions)
+        assert '<strong>0</strong>\n    <small>None</small>' in page
+        assert '<details class="panel activity-details">' in page
+
+        summary_headers = AUTH | {"X-Live-Fragment": "worker-summary"}
+        phases = ("starting", "idle", "lightweight polling", "targeted context", "reconciliation",
+                  "job execution", "rate-limit cooldown", "failed", "stopping", "stopped", "paused")
+        for phase in phases:
+            status.update(phase="idle" if phase == "paused" else phase, paused=phase == "paused")
+            response = client.get("/", headers=summary_headers)
+            assert response.status_code == 200
+            assert response.text.count('class="worker-phase active"') == 1
+            assert f'class="worker-phase active" title="{phase.capitalize()}"' in response.text
+            assert f'aria-label="Worker state: {phase.capitalize()}"' in response.text
+            assert response.text.count('class="worker-phase') == len(phases) + 1  # Includes the container.
+        for name, content in (("activity", '<details class="panel activity-details">'),
+                              ("recent-errors", "Recent errors</h2>")):
+            response = client.get("/", headers=AUTH | {"X-Live-Fragment": name})
+            assert response.status_code == 200
+            assert f'data-live="{name}"' in response.text
+            assert content in response.text and "<html" not in response.text
+
 
 def test_dashboard_usage_and_settings_model_update(service_paths: Paths, monkeypatch: pytest.MonkeyPatch) -> None:
     usage = Mock(return_value={"rateLimits": {
