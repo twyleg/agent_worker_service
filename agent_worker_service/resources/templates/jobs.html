@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Job history · Agent Worker Service{% endblock %}
+{% block content %}
+<div class="page-heading"><div><h1>Job history</h1></div></div>
+<form class="filter panel" method="get" action="/jobs">
+  <label>Repository<input name="repo" value="{{ filters.repo }}" placeholder="owner/repo"></label>
+  <label>State<select name="state">
+    <option value="">All states</option>
+    {% for state in ['queued','running','failed','waiting','review','reviewed','done','recovered','cancelled','superseded'] %}
+    <option {% if filters.state == state %}selected{% endif %}>{{ state }}</option>
+    {% endfor %}
+  </select></label><button>Filter</button>
+</form>
+{% include "history-table.html" %}
+{% endblock %}

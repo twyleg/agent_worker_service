@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Job #{{ job.id }} · Agent Worker Service{% endblock %}
+{% block content %}
+<a href="/jobs">← Job history</a>
+{% include "job-state.html" %}
+<section class="panel">
+  <div class="section-heading"><h2>Codex log</h2><div><button type="button" class="secondary" data-log-follow hidden>Jump to latest</button> <a href="/jobs/{{ job.id }}">Refresh</a></div></div>
+  <pre class="log" data-log-job="{{ job.id }}" tabindex="0">{{ log or 'No output captured yet.' }}</pre>
+</section>
+{% include "job-transitions.html" %}
+{% include "job-context.html" %}
+{% endblock %}

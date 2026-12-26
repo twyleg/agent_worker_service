@@ -1,0 +1,332 @@
+// Each page subscribes to small invalidations and reads current state over HTTP.
+const connection = document.querySelector('[data-connection]');
+const actionError = document.querySelector('[data-action-error]');
+let csrf = null;
+let epoch = 0;
+let socket;
+let reconnectTimer;
+let stopped = false;
+let attempts = 0;
+let latestHeartbeat = 0;
+
+function connectionStatus(state, label) {
+    connection.dataset.state = state;
+    connection.firstChild.textContent = `${label} · `;
+}
+
+function updateTokens() {
+    if (csrf !== null) {
+        document.querySelectorAll('input[name="token"]').forEach(input => {
+            input.value = csrf;
+            input.defaultValue = csrf;
+        });
+    }
+}
+
+async function refreshSession(generation = epoch) {
+    const response = await fetch('/api/v1/session');
+    if (!response.ok) throw new Error('Management session is unavailable');
+    const session = await response.json();
+    if (generation === epoch) {
+        csrf = session.csrf;
+        updateTokens();
+    }
+}
+
+// One in-flight request per component. Changes during a request cause another
+// read, so a delayed response cannot overwrite a more recent response.
+class Refresh {
+    constructor(read) {
+        this.read = read;
+        this.pending = false;
+        this.busy = false;
+    }
+
+    async request() {
+        this.pending = true;
+        if (this.busy) return;
+        this.busy = true;
+        try {
+            while (this.pending && !stopped) {
+                this.pending = false;
+                await this.read(epoch);
+            }
+        } catch (error) {
+            if (!stopped) socket?.close();
+            if (!stopped) connectionStatus('disconnected', 'Update failed; information may be outdated');
+        } finally {
+            this.busy = false;
+        }
+    }
+}
+
+function formValues(form) {
+    return JSON.stringify([...new FormData(form)].filter(([name]) => name !== 'token'));
+}
+
+let settingsBaseline = document.querySelector('[data-settings] form');
+settingsBaseline = settingsBaseline ? formValues(settingsBaseline) : null;
+const stale = document.querySelector('[data-settings-stale]');
+let discardSettings = null;
+
+function showHeartbeat() {
+    const heartbeat = document.querySelector('[data-heartbeat]');
+    if (heartbeat && latestHeartbeat > Number(heartbeat.dataset.heartbeat)) {
+        heartbeat.dataset.heartbeat = latestHeartbeat;
+        heartbeat.textContent = new Date(latestHeartbeat * 1000).toISOString().slice(0, 19).replace('T', ' ') + ' UTC';
+    }
+}
+
+function replaceRegion(current, next) {
+    // Keep details open and restore table scrolling and keyboard focus.
+    const active = document.activeElement;
+    const focusable = 'a, button, input, select, summary, [tabindex]';
+    let focusTarget = null;
+    if (current.contains(active)) {
+        const peers = [...current.querySelectorAll(focusable)];
+        const replacements = [...next.querySelectorAll(focusable)];
+        const formAction = active.closest('form')?.getAttribute('action');
+        const href = active.getAttribute('href');
+        focusTarget = replacements.find(node => node.tagName === active.tagName &&
+            (active.name ? node.name === active.name : href ? node.getAttribute('href') === href :
+                formAction && node.closest('form')?.getAttribute('action') === formAction));
+        focusTarget ||= replacements[peers.indexOf(active)];
+    }
+    current.querySelectorAll('details').forEach((detail, index) => {
+        const replacement = next.querySelectorAll('details')[index];
+        if (replacement) replacement.open = detail.open;
+    });
+    const scrolls = [...current.querySelectorAll('.table-wrap')].map(node => [node.scrollLeft, node.scrollTop]);
+    if (current.outerHTML === next.outerHTML) return;
+    const [x, y] = [window.scrollX, window.scrollY];
+    current.replaceWith(next);
+    next.querySelectorAll('.table-wrap').forEach((node, index) => {
+        if (scrolls[index]) [node.scrollLeft, node.scrollTop] = scrolls[index];
+    });
+    focusTarget?.focus({preventScroll: true});
+    if (focusTarget instanceof HTMLInputElement && active instanceof HTMLInputElement && active.selectionStart !== null) {
+        focusTarget.setSelectionRange(active.selectionStart, active.selectionEnd);
+    }
+    window.scrollTo(x, y);
+    updateTokens();
+    showHeartbeat();
+}
+
+const regions = [...document.querySelectorAll('[data-live]')].map(region => {
+    const name = region.dataset.live;
+    const selector = `[data-live="${name}"]`;
+    const refresh = new Refresh(async (generation) => {
+        const response = await fetch(location.pathname + location.search, {
+            headers: {'X-Live-Fragment': name},
+        });
+        if (!response.ok) throw new Error('Page update failed');
+        const html = await response.text();
+        if (generation !== epoch) return;
+        const next = new DOMParser().parseFromString(html, 'text/html').querySelector(selector);
+        const current = document.querySelector(selector);
+        if (!next || !current) throw new Error('Page fragment missing');
+        if (current.hasAttribute('data-settings')) {
+            const desired = formValues(next.querySelector('form'));
+            const values = formValues(current.querySelector('form'));
+            const editing = values !== settingsBaseline;
+            if (editing && discardSettings !== values) {
+                discardSettings = null;
+                stale.hidden = desired === settingsBaseline;
+                return;
+            }
+            discardSettings = null;
+            stale.hidden = true;
+            settingsBaseline = desired;
+        }
+        replaceRegion(current, next);
+    });
+    return {name, topics: region.dataset.topics.split(' '), refresh};
+});
+
+stale?.querySelector('[data-load-settings]').addEventListener('click', () => {
+    discardSettings = formValues(document.querySelector('[data-settings] form'));
+    regions.find(region => region.name === 'settings-desired').refresh.request();
+});
+
+const log = document.querySelector('[data-log-job]');
+const followButton = document.querySelector('[data-log-follow]');
+const maxLogChars = 262144;
+let cursor = '';
+let logInitialized = false;
+let placeholder = true;
+let following = true;
+
+function jumpToLatest() {
+    log.scrollTop = log.scrollHeight;
+    following = true;
+}
+
+if (log) {
+    followButton.hidden = false;
+    followButton.addEventListener('click', jumpToLatest);
+    log.addEventListener('scroll', () => {
+        following = log.scrollHeight - log.scrollTop - log.clientHeight <= 8;
+    });
+    jumpToLatest();
+}
+
+const logRefresh = new Refresh(async (generation) => {
+    if (!log) return;
+    let more;
+    do {
+        const response = await fetch(`/api/v1/jobs/${log.dataset.logJob}/logs/stream?cursor=${encodeURIComponent(cursor)}`);
+        if (!response.ok) throw new Error('Log update failed');
+        const data = await response.json();
+        if (generation !== epoch) return;
+        const follow = following;
+        if (data.reset || !logInitialized) {
+            log.textContent = '';
+            logInitialized = true;
+            placeholder = true;
+        }
+        const existing = placeholder ? '' : log.textContent;
+        const incoming = data.log.slice(-maxLogChars);
+        const trim = Math.max(0, existing.length + incoming.length - maxLogChars);
+        if (trim) {
+            const previousHeight = log.scrollHeight;
+            const previousTop = log.scrollTop;
+            log.textContent = existing.slice(trim);
+            log.scrollTop = Math.max(0, previousTop - (previousHeight - log.scrollHeight));
+        } else if (!existing) {
+            log.textContent = '';
+        }
+        log.append(document.createTextNode(incoming));
+        // Keep a single text node so frequent small writes cannot grow the DOM.
+        log.normalize();
+        placeholder = !log.textContent;
+        if (placeholder) log.textContent = 'No output captured yet.';
+        if (follow) jumpToLatest();
+        cursor = data.cursor;
+        more = data.more;
+    } while (more && !stopped);
+});
+
+function refreshTopics(types, event = {}) {
+    const jobId = log ? Number(log.dataset.logJob) : null;
+    const jobChanged = types.includes('jobs.changed') &&
+        (!event.job_ids || event.job_ids.includes(jobId));
+    for (const region of regions) {
+        const interested = region.topics.some(topic => types.includes(topic) &&
+            (topic !== 'jobs.changed' || !jobId || jobChanged ||
+                (region.name === 'job-state' && document.querySelector('[data-job-state]')?.dataset.jobState === 'failed')));
+        if (types.includes('sync') || interested) region.refresh.request();
+    }
+    if (log && (types.includes('sync') || jobChanged ||
+        (types.includes('job.log.changed') && (!event.log_job_ids || event.log_job_ids.includes(jobId))))) {
+        logRefresh.request();
+    }
+}
+
+function scheduleReconnect() {
+    if (stopped) return;
+    epoch++;
+    connectionStatus('disconnected', 'Disconnected; information may be outdated');
+    const delay = Math.min(30000, 500 * 2 ** Math.min(attempts++, 6));
+    clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(connect, delay * (0.5 + Math.random() * 0.5));
+}
+
+async function connect() {
+    if (stopped) return;
+    connectionStatus(attempts ? 'reconnecting' : 'connecting', attempts ? 'Reconnecting; information may be outdated' : 'Connecting');
+    const generation = ++epoch;
+    try {
+        // Basic authentication is cached by URL prefix in browsers. A direct
+        // visit to /jobs/42 may not yet authenticate the /api/v1/ prefix.
+        await refreshSession(generation);
+    } catch (error) {
+        if (generation === epoch) scheduleReconnect();
+        return;
+    }
+    if (stopped || generation !== epoch) return;
+    const url = new URL('/api/v1/ws', location.href);
+    url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const current = new WebSocket(url);
+    socket = current;
+    current.addEventListener('message', async event => {
+        if (socket !== current) return;
+        const data = JSON.parse(event.data);
+        if (data.types.includes('sync')) {
+            try {
+                // The service could have restarted between the HTTP request
+                // and the handshake. Refresh CSRF from the connected instance.
+                await refreshSession(generation);
+                if (generation !== epoch || current.readyState !== WebSocket.OPEN) return;
+                attempts = 0;
+                connectionStatus('connected', 'Connected');
+                refreshTopics(['sync']);
+            } catch (error) {
+                current.close();
+            }
+            return;
+        }
+        if (data.types.includes('heartbeat.changed') && data.heartbeat) {
+            latestHeartbeat = Math.max(latestHeartbeat, data.heartbeat);
+            showHeartbeat();
+        }
+        refreshTopics(data.types, data);
+    });
+    current.addEventListener('close', () => {
+        if (socket === current) scheduleReconnect();
+    });
+    current.addEventListener('error', () => current.close());
+}
+
+// Keep ordinary forms usable without JavaScript. With a live connection,
+// submit through the same HTTP handlers and let invalidations refresh the UI.
+document.addEventListener('submit', async event => {
+    const form = event.target;
+    if (form.method !== 'post' || socket?.readyState !== WebSocket.OPEN) return;
+    event.preventDefault();
+    if (form.dataset.submitting) return;
+    form.dataset.submitting = 'true';
+    const values = formValues(form);
+    const send = () => fetch(form.action, {method: 'POST', body: new FormData(form), headers: {'X-Live-Action': '1'}});
+    try {
+        actionError.hidden = true;
+        let response = await send();
+        if (response.status === 403) {
+            await refreshSession();
+            // A stale CSRF token is possible when a request crosses a restart.
+            if (form.elements.token) form.elements.token.value = csrf;
+            response = await send();
+        }
+        if (!response.ok) {
+            const data = await response.json();
+            throw new Error(data.detail || 'Action failed');
+        }
+        if (form.isConnected && formValues(form) === values) {
+            if (form.closest('[data-settings]')) settingsBaseline = values;
+            if (form.elements.repository) form.elements.repository.value = '';
+        }
+        const path = new URL(form.action).pathname;
+        const topics = path.includes('/settings') ? ['configuration.changed'] :
+            path.includes('/retry/') ? ['jobs.changed'] :
+            path.includes('/repository') || path.includes('/remove/') ? ['repositories.changed'] : ['worker.changed'];
+        refreshTopics(topics);
+    } catch (error) {
+        actionError.textContent = error.message;
+        actionError.hidden = false;
+    } finally {
+        delete form.dataset.submitting;
+    }
+});
+
+window.addEventListener('pagehide', () => {
+    stopped = true;
+    epoch++;
+    clearTimeout(reconnectTimer);
+    socket?.close();
+});
+window.addEventListener('pageshow', event => {
+    if (event.persisted) {
+        stopped = false;
+        connect();
+    }
+});
+if ('WebSocket' in window) connect();

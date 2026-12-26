@@ -1,0 +1,222 @@
+"""Persistent workflow queue and discovery state."""
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import sqlite3
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+from agent_worker_service.changes import Notify, ignore_change
+from agent_worker_service.context import fingerprint
+
+LOGGER = logging.getLogger("agent_worker_service.workflow")
+
+class Queue:
+    def __init__(self, path: Path, notify: Notify = ignore_change) -> None:
+        self.notify = notify
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.path = path
+        self.db = sqlite3.connect(path, timeout=5)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.row_factory = sqlite3.Row
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, repo TEXT, issue INTEGER, fingerprint TEXT, "
+            "context TEXT, state TEXT, error TEXT DEFAULT '', kind TEXT NOT NULL DEFAULT 'issue')"
+        )
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(jobs)")}
+        if "kind" not in columns:
+            self.db.execute("ALTER TABLE jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'issue'")
+        # A manager can delete feedback and return to an earlier fingerprint.
+        # Preserve historical job IDs while allowing a new turn for that change.
+        if any(row["unique"] for row in self.db.execute("PRAGMA index_list(jobs)")):
+            self.db.commit()
+            with self.db:
+                self.db.execute("BEGIN")
+                self.db.execute("ALTER TABLE jobs RENAME TO previous_jobs")
+                self.db.execute(
+                    "CREATE TABLE jobs (id INTEGER PRIMARY KEY, repo TEXT, issue INTEGER, fingerprint TEXT, "
+                    "context TEXT, state TEXT, error TEXT DEFAULT '', kind TEXT NOT NULL DEFAULT 'issue')"
+                )
+                self.db.execute(
+                    "INSERT INTO jobs(id, repo, issue, fingerprint, context, state, error, kind) "
+                    "SELECT id, repo, issue, fingerprint, context, state, error, kind FROM previous_jobs"
+                )
+                self.db.execute("DROP TABLE previous_jobs")
+        self.db.executescript(
+            """
+            CREATE INDEX IF NOT EXISTS jobs_resource ON jobs(repo, issue, kind, id);
+            CREATE TABLE IF NOT EXISTS responsibilities (repo TEXT, issue INTEGER, PRIMARY KEY(repo, issue));
+            CREATE TABLE IF NOT EXISTS observations (repo TEXT, kind TEXT, number INTEGER, updated_at TEXT, comments INTEGER,
+                PRIMARY KEY(repo, kind, number));
+            CREATE TABLE IF NOT EXISTS investigations (repo TEXT, number INTEGER, kind TEXT, PRIMARY KEY(repo, number, kind));
+            CREATE TABLE IF NOT EXISTS notifications (thread TEXT PRIMARY KEY, updated TEXT, comment_url TEXT, seen_versions TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS polling_state (key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS associations (repo TEXT, issue INTEGER, pull INTEGER, issue_id TEXT, pull_id TEXT,
+                fingerprint TEXT, PRIMARY KEY(repo, issue));
+            CREATE INDEX IF NOT EXISTS associations_pull ON associations(repo, pull);
+        """
+        )
+        self.db.commit()
+
+    @contextlib.contextmanager
+    def job_changes(self, job_id: int | None = None) -> Iterator[None]:
+        """Publish invalidations only after a job-writing transaction commits."""
+        before = self.db.total_changes
+        with self.db:
+            yield
+        if self.db.total_changes != before:
+            self.notify("jobs.changed", job_id)
+
+    def recover_running(self) -> int:
+        with self.job_changes():
+            return self.db.execute("UPDATE jobs SET state='queued' WHERE state='running'").rowcount
+
+    def setting(self, key: str, default: Any = None) -> Any:
+        row = self.db.execute("SELECT value FROM polling_state WHERE key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def set_setting(self, key: str, value: Any) -> None:
+        self.db.execute("REPLACE INTO polling_state VALUES (?, ?)", (key, json.dumps(value)))
+
+    def responsibilities(self) -> set[tuple[str, int]]:
+        return {(row[0], row[1]) for row in self.db.execute("SELECT repo, issue FROM responsibilities")}
+
+    def observations(self) -> dict[tuple[str, str, int], tuple[str, int]]:
+        return {(row[0], row[1], row[2]): (row[3], row[4]) for row in self.db.execute("SELECT * FROM observations")}
+
+    def investigate(self, repo: str, number: int, kind: str) -> None:
+        self.db.execute("INSERT OR IGNORE INTO investigations VALUES (?, ?, ?)", (repo, number, kind))
+
+    def associated_pull(self, repo: str, issue: int) -> int | None:
+        row = self.db.execute("SELECT pull FROM associations WHERE repo=? AND issue=?", (repo, issue)).fetchone()
+        return row[0] if row else None
+
+    def associated_issue(self, repo: str, pull: int) -> int | None:
+        row = self.db.execute("SELECT issue FROM associations WHERE repo=? AND pull=?", (repo, pull)).fetchone()
+        return row[0] if row else None
+
+    def remember_association(self, repo: str, issue: dict[str, Any], pull: dict[str, Any] | None, digest: str) -> None:
+        previous = self.associated_pull(repo, issue["number"])
+        with self.db:
+            self.db.execute(
+                "INSERT INTO associations VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(repo, issue) DO UPDATE SET "
+                "pull=excluded.pull, issue_id=COALESCE(excluded.issue_id, associations.issue_id), pull_id=excluded.pull_id, fingerprint=excluded.fingerprint",
+                (repo, issue["number"], pull["number"] if pull else None, issue.get("id"), pull.get("id") if pull else None, digest),
+            )
+
+        if previous != (pull["number"] if pull else None):
+            self.notify("jobs.changed")
+
+    def cancel(self, repo: str, number: int, kind: str, state: str = "cancelled") -> None:
+        with self.job_changes():
+            self.db.execute(
+                "UPDATE jobs SET state=? WHERE repo=? AND issue=? AND kind=? AND state NOT IN ('superseded', 'cancelled', 'reviewed', 'done')",
+                (state, repo, number, kind),
+            )
+
+    def enqueue(self, context: dict[str, Any]) -> bool:
+        repo, issue, digest = context["repository"], context["issue"]["number"], fingerprint(context)
+        with self.job_changes():
+            self.db.execute("BEGIN IMMEDIATE")
+            if context.get("kind") == "review":
+                for completed in self.db.execute("SELECT context FROM jobs WHERE repo=? AND issue=? AND kind='review' AND state='reviewed'", (repo, issue)):
+                    previous = json.loads(completed["context"])
+                    if previous["request_id"] == context["request_id"] and previous["head_sha"] == context["head_sha"]:
+                        return False  # Moving the base alone does not request another review.
+            kind = context.get("kind", "issue")
+            exists = self.db.execute(
+                "SELECT id, state, fingerprint, context FROM jobs WHERE repo=? AND issue=? AND kind=? ORDER BY id DESC LIMIT 1", (repo, issue, kind)
+            ).fetchone()
+            previous = json.loads(exists["context"]) if exists else {}
+            publication = context.get("publication") if kind == "issue" else None
+            same_context = exists and exists["fingerprint"] == digest
+            if publication and publication["fingerprint"] == digest:
+                state = publication["state"]
+                self.db.execute(
+                    "UPDATE jobs SET state='superseded' WHERE repo=? AND issue=? AND kind=? AND state IN ('queued', 'running')",
+                    (repo, issue, kind),
+                )
+                if same_context and exists["state"] == state and previous.get("publication") == publication:
+                    return False
+                if same_context:
+                    self.db.execute("UPDATE jobs SET state=?, error='', context=? WHERE id=?", (state, json.dumps(context), exists["id"]))
+                else:
+                    self.db.execute(
+                        "INSERT INTO jobs(repo, issue, fingerprint, context, state, kind) VALUES(?,?,?,?,?,?)",
+                        (repo, issue, digest, json.dumps(context), state, kind),
+                    )
+                LOGGER.info("Recovered published issue=%s#%s marker_version=%s state=%s", repo, issue, publication["version"], state)
+                return False
+            # A different final reply can have been published on another worker
+            # since this instance last saw the issue. Even if feedback returns
+            # to our old digest, the latest publication is the comparison point.
+            changed_publication = publication and publication != previous.get("publication")
+            if same_context and exists["state"] in ("queued", "running") and previous.get("publication") != publication:
+                # The pending job already processes the current fingerprint.
+                # Retain its local result and refresh the publication baseline.
+                self.db.execute("UPDATE jobs SET context=? WHERE id=?", (json.dumps(context), exists["id"]))
+                return False
+            if same_context and changed_publication and "publication" not in previous and exists["state"] == "failed":
+                # A failed job from before the upgrade is still eligible for
+                # its original saved-result retry.
+                self.db.execute("UPDATE jobs SET context=? WHERE id=?", (json.dumps(context), exists["id"]))
+                return False
+            if same_context and not changed_publication:
+                if exists["state"] in ("cancelled", "superseded"):
+                    if (previous.get("publication") or {}).get("fingerprint") != digest:
+                        self.db.execute("UPDATE jobs SET state='queued', error='', context=? WHERE id=?", (json.dumps(context), exists["id"]))
+                        LOGGER.info("Requeued job=%s issue=%s#%s after reassignment/reopening", exists["id"], repo, issue)
+                        return True
+                else:
+                    return False
+            self.db.execute(
+                "UPDATE jobs SET state='superseded' WHERE repo=? AND issue=? AND kind=? AND (state='queued' OR (kind='issue' AND state='running'))",
+                (repo, issue, kind),
+            )
+            inserted = self.db.execute(
+                "INSERT INTO jobs(repo, issue, fingerprint, context, state, kind) VALUES(?,?,?,?, 'queued', ?)",
+                (repo, issue, digest, json.dumps(context), context.get("kind", "issue")),
+            )
+            LOGGER.info(
+                "Queued job=%s %s=%s#%s kind=%s: %s",
+                inserted.lastrowid,
+                "PR" if kind == "review" else "issue",
+                repo,
+                issue,
+                kind,
+                "new review request or changed commits" if kind == "review" else "new issue or updated manager feedback",
+            )
+            return True
+
+    def next(self, blocked: set[str] | None = None) -> sqlite3.Row | None:
+        return next((row for row in self.db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY id") if row["repo"] not in (blocked or set())), None)
+
+    def update(self, job: sqlite3.Row | dict[str, Any], state: str, error: str = "") -> None:
+        previous = self.db.execute("SELECT state FROM jobs WHERE id=?", (job["id"],)).fetchone()
+        with self.job_changes(job["id"]):
+            self.db.execute("UPDATE jobs SET state=?, error=? WHERE id=? AND (state IS NOT ? OR error IS NOT ?)",
+                            (state, error, job["id"], state, error))
+        LOGGER.log(
+            logging.ERROR if state == "failed" else logging.INFO,
+            "Job=%s %s=%s#%s state %s -> %s%s",
+            job["id"],
+            "PR" if job["kind"] == "review" else "issue",
+            job["repo"],
+            job["issue"],
+            previous["state"] if previous else "unknown",
+            state,
+            f": {error}" if error else "",
+        )
+
+    def summary(self) -> list[dict[str, Any]]:
+        return [
+            dict(row)
+            for row in self.db.execute(
+                "SELECT id, repo, issue, state, error, kind FROM jobs WHERE id IN (SELECT MAX(id) FROM jobs GROUP BY repo, issue, kind) ORDER BY id"
+            )
+        ]
+
+

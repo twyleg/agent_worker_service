@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Agent Worker Service{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', path='/style.css') }}">
+  <script type="module" src="{{ url_for('static', path='/live.js') }}"></script>
+</head>
+<body>
+<header>
+  <a class="brand" href="/">Agent Worker <span>Service</span></a>
+  <nav aria-label="Main navigation">
+    <a href="/">Dashboard</a>
+    <a href="/jobs">Job history</a>
+    <a href="/repositories">Repositories</a>
+    <a href="/settings">Settings</a>
+  </nav>
+  <span class="connection muted" data-connection role="status">Live updates unavailable · <a href="{{ request.url.path }}{% if request.url.query %}?{{ request.url.query }}{% endif %}">Refresh</a></span>
+  <span class="version">v{{ version }}</span>
+</header>
+<main><p class="error" role="alert" data-action-error hidden></p>{% block content %}{% endblock %}</main>
+<footer><a href="/docs">API documentation</a> · Agent Worker Service {{ version }}</footer>
+</body>
+</html>

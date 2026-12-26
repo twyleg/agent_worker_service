@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Settings · Agent Worker Service{% endblock %}
+{% block content %}
+<div class="page-heading"><div><h1>Settings</h1><p>Changes apply at the next worker cycle.</p></div></div>
+<section class="panel"><h2>Identity</h2><dl>
+<dt>Manager</dt><dd>@{{ config.identity.manager }}</dd>
+<dt>Machine account</dt><dd>@{{ config.identity.developer }}</dd>
+<dt>Unrestricted issue execution</dt><dd>{{ 'Enabled' if config.identity.allow_unrestricted else 'Disabled' }}</dd>
+</dl></section>
+<section class="panel">
+<h2>Runtime configuration</h2>
+<p class="notice" data-settings-stale hidden>Newer settings are available. Your edits have been preserved. <button type="button" class="secondary" data-load-settings>Load latest settings</button></p>
+{% include "settings-desired.html" %}
+{% include "settings-effective.html" %}
+</section>
+{% endblock %}

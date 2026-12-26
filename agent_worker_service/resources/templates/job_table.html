@@ -1,0 +1,10 @@
+<div class="table-wrap">
+<table>
+<thead><tr><th>Job</th><th>Repository / issue</th><th>Kind</th><th>State</th></tr></thead>
+<tbody>
+{% for item in history["items"] %}
+<tr><td><a href="/jobs/{{ item.id }}">#{{ item.id }}</a></td><td><a href="/jobs/{{ item.id }}">{{ item.repo }} #{{ item.issue }}</a><small>{{ item.title }}</small></td><td>{{ item.kind }}</td><td><span class="state {{ item.state }}">{{ item.state }}</span></td></tr>
+{% else %}<tr><td colspan="4" class="muted">No jobs yet.</td></tr>{% endfor %}
+</tbody>
+</table>
+</div>
