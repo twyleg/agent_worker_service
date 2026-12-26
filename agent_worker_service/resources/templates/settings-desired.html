@@ -5,7 +5,7 @@
 <label>{{ label }}<input type="number" min="1" max="{{ maximum }}" required name="{{ field }}" value="{{ config.desired[field] }}"></label>
 {% endfor %}
 <label>Agent ID<input name="agent_id" value="{{ config.desired.agent_id or '' }}" placeholder="Unlabelled issues"></label>
-<label>Codex model<input name="model" value="{{ config.desired.model or '' }}" placeholder="CLI default"></label>
+{% include "codex-model.html" %}
 <label>Reasoning effort<select name="reasoning_effort">
 <option value="">CLI default</option>{% for effort in ['minimal','low','medium','high','xhigh'] %}<option {% if config.desired.reasoning_effort == effort %}selected{% endif %}>{{ effort }}</option>{% endfor %}
 </select></label>

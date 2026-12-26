@@ -37,6 +37,7 @@ def main() -> None:
             "templates/job.html", "templates/repositories.html", "templates/settings.html",
             "templates/job_table.html", "static/style.css", "static/live.js",
             "templates/activity.html", "templates/recent-jobs.html",
+            "templates/codex-usage.html", "templates/codex-model.html",
             "templates/job-state.html", "templates/job-transitions.html", "templates/job-context.html",
             "templates/history-table.html", "templates/repository-table.html",
             "templates/settings-desired.html", "templates/settings-effective.html", "systemd/agent-worker-service.service",

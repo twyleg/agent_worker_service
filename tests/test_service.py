@@ -109,7 +109,8 @@ def admit(client):
     assert response.status_code == 202, response.text
 
 
-def test_registration_run_restart_recover_followup_and_browser(service_paths, fake_codex, local_remote, tmp_path):
+def test_registration_run_restart_recover_followup_and_browser(service_paths, fake_codex, local_remote, tmp_path, monkeypatch):
+    monkeypatch.setattr(web, "read_models", Mock(return_value=["next-model"]))
     trace, gate = fake_codex
     github = FakeGitHub()
     github.issue["title"] = "<script>unsafe</script>"
@@ -581,3 +582,65 @@ def test_lost_review_response_recovers_consumed_request(service_paths, fake_code
         attempts = trace.read_text().splitlines()
         assert len(attempts) == 1
         assert "read-only" in json.loads(attempts[0])["args"]
+
+def test_dashboard_usage_and_settings_model_update(service_paths: Paths, monkeypatch: pytest.MonkeyPatch) -> None:
+    usage = Mock(return_value={"rateLimits": {
+        "primary": {"usedPercent": 61.5, "windowDurationMins": 10080, "resetsAt": 1800600000},
+        "secondary": {"usedPercent": 25, "windowDurationMins": 300, "resetsAt": 1800000000},
+    }})
+    models = Mock(return_value=["model-a", "model-b"])
+    monkeypatch.setattr(web, "read_usage", usage)
+    monkeypatch.setattr(web, "read_models", models)
+    with connect(service_paths, FakeGitHub()) as client:
+        dashboard = client.get("/", headers=AUTH)
+        assert dashboard.status_code == 200
+        assert 'data-theme-select' in dashboard.text
+        assert 'Loading Codex usage' in dashboard.text
+        assert 'name="model"' not in dashboard.text
+        usage.assert_not_called()
+        models.assert_not_called()
+        usage_headers = AUTH | {"X-Live-Fragment": "codex-usage"}
+        model_headers = AUTH | {"X-Live-Fragment": "settings-desired"}
+        assert client.get("/", headers={"X-Live-Fragment": "codex-usage"}).status_code == 401
+        result = client.get("/", headers=usage_headers)
+        assert result.status_code == 200
+        assert 'value="25" max="100"' in result.text
+        assert 'value="61.5" max="100"' in result.text
+        assert result.text.count("data-local-time") == 2
+        assert "5-hour limit" in result.text and "Weekly limit" in result.text
+        models.assert_not_called()
+        assert client.get("/settings", headers={"X-Live-Fragment": "settings-desired"}).status_code == 401
+        settings = client.get("/settings", headers=AUTH)
+        assert settings.status_code == 200
+        assert '<select name="model">' in settings.text
+        assert settings.text.count('name="model"') == 1
+        assert 'value="model-a"' in settings.text and 'value="model-b"' in settings.text
+        result = client.get("/settings", headers=model_headers)
+        assert result.status_code == 200
+        assert 'value="model-a"' in result.text and 'value="model-b"' in result.text
+        csrf = client.get("/api/v1/session", headers=AUTH).json()["csrf"]
+        assert client.post("/actions/settings/model", headers=AUTH, data={"token": "wrong", "model": "model-b"}).status_code == 403
+        before = client.get("/api/v1/config", headers=AUTH).json()["desired"]
+        form = {key: value for key, value in before.items() if value is not None}
+        result = client.post("/actions/settings", headers=AUTH | {"X-Live-Action": "1"},
+                             data=form | {"token": csrf, "model": "model-b"})
+        assert result.status_code == 204
+        assert client.get("/api/v1/config", headers=AUTH).json()["desired"] == before | {"model": "model-b"}
+        assert 'value="model-b" selected' in client.get("/settings", headers=model_headers).text
+        models.return_value = ["model-a"]
+        assert 'value="model-b" selected' in client.get("/settings", headers=model_headers).text
+        assert client.post("/actions/settings", headers=AUTH | {"X-Live-Action": "1"},
+                           data=form | {"token": csrf, "model": ""}).status_code == 204
+        assert client.get("/api/v1/config", headers=AUTH).json()["desired"]["model"] is None
+        usage.return_value = {"rateLimits": {"primary": {"usedPercent": 8, "windowDurationMins": 300}}}
+        result = client.get("/", headers=usage_headers)
+        assert "Usage unavailable" in result.text
+        assert result.text.count("<progress") == 1
+        usage.side_effect = RuntimeError(MACHINE)
+        models.side_effect = RuntimeError(MACHINE)
+        for path, headers in (("/", usage_headers), ("/settings", model_headers)):
+            result = client.get(path, headers=headers)
+            assert result.status_code == 200
+            assert "[redacted]" in result.text
+            assert MACHINE not in result.text
+        assert '<input name="model"' in client.get("/settings", headers=model_headers).text

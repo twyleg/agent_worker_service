@@ -1,4 +1,4 @@
-"""Only query the Codex app-server rate limits."""
+"""Read account information from the Codex app-server without inference."""
 
 from __future__ import annotations
 
@@ -10,10 +10,13 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 
-def read_usage(timeout: float = 30) -> dict[str, Any]:
+@contextmanager
+def app_server(timeout: float, purpose: str) -> Iterator[Callable[..., dict[str, Any]]]:
     if not shutil.which("codex"):
         raise RuntimeError("Codex is not installed on the service machine.")
     process = subprocess.Popen(
@@ -47,14 +50,14 @@ def read_usage(timeout: float = 30) -> dict[str, Any]:
                 if "error" in message:
                     error = message["error"]
                     detail = error.get("message", "request failed") if isinstance(error, dict) else str(error)
-                    raise RuntimeError(f"Codex rejected the usage query: {detail}. " "This requires a ChatGPT login on the service machine (codex login).")
+                    raise RuntimeError(f"Codex rejected the {purpose} query: {detail}. " "Check the service machine login (codex login).")
                 return message["result"]
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not selector.select(remaining):
-                raise RuntimeError(f"Timed out after {timeout:g} seconds querying Codex usage.")
+                raise RuntimeError(f"Timed out after {timeout:g} seconds querying Codex {purpose}.")
             chunk = os.read(stdout.fileno(), 65536)
             if not chunk:
-                raise RuntimeError("Codex app-server exited before returning usage.")
+                raise RuntimeError(f"Codex app-server exited before returning {purpose}.")
             pending += chunk
 
     try:
@@ -65,7 +68,7 @@ def read_usage(timeout: float = 30) -> dict[str, Any]:
                 "params": {
                     "clientInfo": {
                         "name": "agent-worker-service",
-                        "title": "Agent Worker Codex Usage",
+                        "title": "Agent Worker Service",
                         "version": "1.0.0",
                     }
                 },
@@ -73,8 +76,20 @@ def read_usage(timeout: float = 30) -> dict[str, Any]:
         )
         response(1)
         send({"method": "initialized", "params": {}})
-        send({"id": 2, "method": "account/rateLimits/read"})
-        return response(2)
+        request_id = 1
+
+        def query(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            nonlocal request_id
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Timed out after {timeout:g} seconds querying Codex {purpose}.")
+            request_id += 1
+            message: dict[str, Any] = {"id": request_id, "method": method}
+            if params is not None:
+                message["params"] = params
+            send(message)
+            return response(request_id)
+
+        yield query
     finally:
         selector.close()
         process.stdin.close()
@@ -88,11 +103,44 @@ def read_usage(timeout: float = 30) -> dict[str, Any]:
         process.stdout.close()
 
 
-def print_usage(result: dict[str, Any]) -> None:
+def read_usage(timeout: float = 30) -> dict[str, Any]:
+    with app_server(timeout, "usage") as query:
+        return query("account/rateLimits/read")
+
+
+def read_models(timeout: float = 10) -> list[str]:
+    """Return CLI model names from every visible page of the catalog."""
+    models: list[str] = []
+    cursors: set[str] = set()
+    params: dict[str, Any] = {"includeHidden": False}
+    with app_server(timeout, "models") as query:
+        while True:
+            result = query("model/list", params)
+            for item in result["data"]:
+                name = item["model"]
+                if item.get("hidden") or not isinstance(name, str) or name in models:
+                    continue
+                if name.strip() and name.isprintable() and not name.startswith("-") and len(name) <= 200:
+                    models.append(name)
+            cursor = result.get("nextCursor")
+            if cursor is None:
+                return models
+            if not isinstance(cursor, str) or cursor in cursors:
+                raise RuntimeError("Codex returned an invalid model catalog cursor.")
+            cursors.add(cursor)
+            params["cursor"] = cursor
+
+
+def usage_buckets(result: dict[str, Any]) -> dict[str, Any]:
     buckets = result.get("rateLimitsByLimitId") or {}
     if not buckets and result.get("rateLimits"):
         snapshot = result["rateLimits"]
         buckets = {snapshot.get("limitId") or "codex": snapshot}
+    return buckets
+
+
+def print_usage(result: dict[str, Any]) -> None:
+    buckets = usage_buckets(result)
     if not buckets:
         raise RuntimeError("The account did not report rate limits; no usage percentages are available.")
     for bucket_id, snapshot in buckets.items():

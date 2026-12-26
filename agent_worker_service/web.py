@@ -4,11 +4,12 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
-from collections.abc import AsyncIterator
-from datetime import datetime, timezone
 import hmac
+import math
 import re
 import secrets
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -23,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from agent_worker_service import __version__, API_VERSION
-from agent_worker_service.codex_usage import read_usage
+from agent_worker_service.codex_usage import read_models, read_usage, usage_buckets
 from agent_worker_service.config import Paths
 from agent_worker_service.context import validate_identity, validate_repo
 from agent_worker_service.live import ChangeHub
@@ -115,7 +116,7 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     api = APIRouter(prefix="/api/v1")
     templates = Jinja2Templates(directory=ASSETS / "templates")
     templates.env.filters["timestamp"] = lambda value: (
-        datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        datetime.fromtimestamp(value, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
         if isinstance(value, (int, float)) and value > 0 else "—"
     )
     app.mount("/static", StaticFiles(directory=ASSETS / "static"), name="static")
@@ -309,14 +310,45 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
             limits = {key: data[key] for key in ("rateLimits", "rateLimitsByLimitId") if data.get(key)}
             if limits:
                 return {"available": True, "usage": public(limits)}
-        except (RuntimeError, ValueError, OSError, TypeError, KeyError) as error:
+        except (RuntimeError, ValueError, OSError, TypeError, KeyError, AttributeError) as error:
             return {"available": False, "error": service.redactor.text(str(error))}
         return {"available": False, "error": "Codex did not report usage limits"}
+
+    def dashboard_usage() -> dict:
+        result = usage()
+        if not result["available"]:
+            return {"usage_error": result["error"]}
+        try:
+            buckets = []
+            for bucket_id, snapshot in usage_buckets(result["usage"]).items():
+                if not snapshot:
+                    continue
+                windows = []
+                for duration, label in ((300, "5-hour"), (10080, "Weekly")):
+                    window = next((w for w in (snapshot.get("primary"), snapshot.get("secondary"))
+                                   if w and w.get("windowDurationMins") == duration), {})
+                    percent = window.get("usedPercent")
+                    if not isinstance(percent, (int, float)) or not math.isfinite(percent):
+                        percent = None
+                    reset = window.get("resetsAt")
+                    reset_time = datetime.fromtimestamp(reset, UTC) if isinstance(reset, (int, float)) else None
+                    windows.append({"label": label, "percent": percent, "reset": reset_time})
+                buckets.append({"name": snapshot.get("limitName") or bucket_id, "windows": windows})
+            return {"buckets": buckets, "usage_error": None if buckets else "Codex did not report usage limits"}
+        except (AttributeError, ValueError, TypeError, OverflowError, OSError):
+            return {"usage_error": "Codex returned invalid usage limits"}
+
+    def settings_models() -> dict:
+        try:
+            models = [name for name in read_models(timeout=10) if public(name) == name]
+            return {"models": models, "model_error": None if models else "Codex did not report available models"}
+        except (RuntimeError, ValueError, OSError, TypeError, KeyError, AttributeError) as error:
+            return {"model_error": service.redactor.text(str(error))}
 
     app.include_router(api)
 
     fragments = {
-        "dashboard.html": {"activity", "recent-jobs"},
+        "dashboard.html": {"activity", "recent-jobs", "codex-usage"},
         "jobs.html": {"history-table"},
         "job.html": {"job-state", "job-transitions", "job-context"},
         "repositories.html": {"repository-table"},
@@ -342,7 +374,10 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
 
     @app.get("/", response_class=HTMLResponse, dependencies=[Depends(browser)])
     def dashboard(request: Request) -> Response:
-        if request.headers.get("X-Live-Fragment") == "recent-jobs":
+        fragment = request.headers.get("X-Live-Fragment")
+        if fragment == "codex-usage":
+            return render(request, "dashboard.html", **dashboard_usage())
+        if fragment == "recent-jobs":
             return render(request, "dashboard.html", history=jobs(offset=0, limit=8))
         data = {"status": service.status(), "repos": repositories()}
         if not request.headers.get("X-Live-Fragment"):
@@ -369,8 +404,10 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         return render(request, "repositories.html", **data)
 
     @app.get("/settings", response_class=HTMLResponse, dependencies=[Depends(browser)])
-    def settings(request: Request):
-        return render(request, "settings.html", config=configuration())
+    def settings(request: Request) -> Response:
+        fragment = request.headers.get("X-Live-Fragment")
+        catalog = settings_models() if fragment in (None, "settings-desired") else {}
+        return render(request, "settings.html", config=configuration(), **catalog)
 
     @app.post("/actions/poll", dependencies=[Depends(browser_mutation)])
     def browser_poll(request: Request) -> Response:
@@ -404,6 +441,11 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     def browser_remove(request: Request, owner: str, repo: str) -> Response:
         service.remove(f"{owner}/{repo}")
         return redirect(request, "/repositories")
+
+    @app.post("/actions/settings/model", dependencies=[Depends(browser_mutation)])
+    def browser_model(request: Request, model: Annotated[str, Form(max_length=200)] = "") -> Response:
+        service.patch({"model": model or None})
+        return redirect(request, "/settings")
 
     @app.post("/actions/settings", dependencies=[Depends(browser_mutation)])
     def browser_settings(request: Request, interval: Annotated[int, Form()], reconciliation_interval: Annotated[int, Form()],
