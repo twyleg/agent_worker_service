@@ -78,6 +78,8 @@ def api_server() -> Iterator[tuple[str, list[tuple[str, str, Any, str | None]]]]
             elif path == "/repos/owner/project/issues/1/comments":
                 comment = {"id": 5, "body": "Question", "url": repo_url + "/issues/comments/5"}
                 result = [comment] if self.command == "GET" else dict(comment, body=data["body"])
+            elif path == "/repos/owner/project/issues/comments/5":
+                result = {"id": 5, "body": data["body"] if data else "Question", "url": repo_url + "/issues/comments/5"}
             elif path == "/repos/owner/project/pulls":
                 if self.command == "GET":
                     result = [{"number": 2, "url": repo_url + "/pulls/2"}]
@@ -150,6 +152,9 @@ def test_real_pygithub_pagination_and_workflow_operations(api_server: Any) -> No
         assert github.items("repos/owner/project/issues/1/comments")[0]["id"] == 5
         message = "Markdown\n`literal` $value"
         assert github.api("repos/owner/project/issues/1/comments", "POST", {"body": message})["body"] == message
+        github.api("repos/owner/project/issues/1/comments/5", "PATCH", {"body": "Updated"})
+        assert any(method == "PATCH" and path.endswith("/issues/comments/5") and body == {"body": "Updated"}
+                   for method, path, body, _ in requests)
         assert github.items("repos/owner/project/issues?state=open&assignee=developer")[0]["number"] == 1
         assert github.items("repos/owner/project/pulls?state=all&head=owner%3Aagent-worker%2Fissue-1")[0]["number"] == 2
         assert github.items("repos/owner/project/pulls/2/reviews")[0]["state"] == "CHANGES_REQUESTED"

@@ -16,7 +16,8 @@ from agent_worker_service.redaction import Redactor
 
 def run_process(args: list[str], *, cwd: Path, input: str, log_path: Path,
                 timeout: int, redactor: Redactor | None = None,
-                log_changed: Callable[[], None] | None = None) -> int:
+                log_changed: Callable[[], None] | None = None,
+                stdout_line: Callable[[str], None] | None = None) -> int:
     redactor = redactor or Redactor()
     environment = os.environ.copy()
     for name in ("GH_TOKEN", "GITHUB_TOKEN", "AGENT_WORKER_GITHUB_TOKEN",
@@ -29,66 +30,72 @@ def run_process(args: list[str], *, cwd: Path, input: str, log_path: Path,
         prompt.write(input.encode("utf-8"))
         prompt.seek(0)
         process = subprocess.Popen(
-            args, cwd=cwd, stdin=prompt, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            args, cwd=cwd, stdin=prompt, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=environment, start_new_session=True,
         )
-        assert process.stdout is not None
+        assert process.stdout is not None and process.stderr is not None
         deadline = time.monotonic() + timeout
-        pending = b""
-        dropping = False
+        pending = {process.stdout: b"", process.stderr: b""}
+        dropping = set()
+
+        def emit(stream, line: bytes, newline: bool = True) -> None:
+            text = line.decode("utf-8", errors="replace")
+            if stream == process.stdout and stdout_line:
+                stdout_line(text)
+            with LOG_WRITE_LOCK:
+                log.write(redactor.text(text) + ("\n" if newline else ""))
+                log.flush()
+            if log_changed:
+                log_changed()
+
         with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
+            for stream in pending:
+                selector.register(stream, selectors.EVENT_READ)
             try:
-                while True:
+                while selector.get_map():
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not selector.select(remaining):
+                    ready = selector.select(max(0, remaining))
+                    if remaining <= 0 or not ready:
                         raise subprocess.TimeoutExpired(args, timeout)
-                    data = os.read(process.stdout.fileno(), 65536)
-                    if not data:
-                        break
-                    if dropping:
-                        _, separator, data = data.partition(b"\n")
-                        if not separator:
+                    for key, _ in ready:
+                        stream = key.fileobj
+                        data = os.read(stream.fileno(), 65536)
+                        if not data:
+                            selector.unregister(stream)
+                            if pending[stream]:
+                                emit(stream, pending[stream], newline=False)
+                                pending[stream] = b""
                             continue
-                        dropping = False
-                    pending += data
-                    with LOG_WRITE_LOCK:
-                        changed = False
-                        while b"\n" in pending:
-                            line, pending = pending.split(b"\n", 1)
-                            changed = True
-                            if len(line) > MAX_LINE:
-                                log.write("[Oversized log line omitted]\n")
-                            else:
-                                log.write(redactor.text(line.decode("utf-8", errors="replace")) + "\n")
-                        if len(pending) > MAX_LINE:
-                            log.write("[Oversized log line omitted]\n")
-                            pending = b""
-                            dropping = True
-                            changed = True
-                        if changed:
-                            log.flush()
-                    if changed and log_changed:
-                        log_changed()
+                        if stream in dropping:
+                            _, separator, data = data.partition(b"\n")
+                            if not separator:
+                                continue
+                            dropping.remove(stream)
+                        pending[stream] += data
+                        while b"\n" in pending[stream]:
+                            line, pending[stream] = pending[stream].split(b"\n", 1)
+                            emit(stream, line if len(line) <= MAX_LINE else b"[Oversized log line omitted]")
+                        if len(pending[stream]) > MAX_LINE:
+                            emit(stream, b"[Oversized log line omitted]")
+                            pending[stream] = b""
+                            dropping.add(stream)
                 return process.wait(timeout=max(0.1, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
+                # The child may have exited while descendants still hold its
+                # output pipes. Kill the group even if the leader is gone.
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 raise
             finally:
-                # The process group includes any inherited stdout holders.
                 if process.poll() is None:
                     try:
                         os.killpg(process.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
                     process.wait()
-                process.stdout.close()
-                if pending:
-                    with LOG_WRITE_LOCK:
-                        log.write(redactor.text(pending.decode("utf-8", errors="replace")))
-                        log.flush()
-                    if log_changed:
-                        log_changed()
+                for stream, line in pending.items():
+                    if line:
+                        emit(stream, line, newline=False)
+                    stream.close()

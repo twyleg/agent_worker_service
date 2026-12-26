@@ -370,7 +370,7 @@ def test_issue_label_transfer_blocks_execution_and_publication(
         github.issue["labels"] = labels("assigned_agent:stable")
     worker.execute(queue.next())
     assert run.call_count == int(not before_execution)
-    assert queue.summary()[0]["state"] == "cancelled" and github.posts == []
+    assert queue.summary()[0]["state"] == "cancelled" and len(github.posts) == int(not before_execution)
 
 
 @pytest.mark.parametrize("stage", ["commit", "push"])
@@ -395,7 +395,7 @@ def test_transfer_during_publication_stops_remaining_writes(environment: Any, lo
     monkeypatch.setattr(executor, "run_codex", codex)
     monkeypatch.setattr(workflow, "command", command)
     worker.execute(queue.next())
-    assert queue.summary()[0]["state"] == "cancelled" and github.posts == []
+    assert queue.summary()[0]["state"] == "cancelled" and len(github.posts) == 1
     # Transfer after a local commit must also prevent the branch push.
     branch = original_command("git", "branch", "--list", workflow.branch_name(1), cwd=local_remote)
     assert bool(branch) == (stage == "push")

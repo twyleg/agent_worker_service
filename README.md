@@ -220,6 +220,38 @@ when scrolled to the bottom. Scroll up to inspect earlier lines, or use
 **Jump to latest** to resume following. Settings retain unsaved edits and offer
 to load the latest desired configuration if another session changes it.
 
+### Issue execution comments and statistics
+
+An executing issue job posts a progress comment after repository and assignment
+checks. The same comment is edited with the outcome, result and PR link when
+applicable. A manager's new feedback creates a new job and comment. GitHub may
+not notify subscribers about edits, so normal PR review requests remain in place.
+Standalone PR reviews retain their existing workflow.
+
+The authenticated job API includes an optional `execution` object containing
+the lifecycle marker, comment ID, publication state and individual execution
+attempts and aggregate totals. Historical jobs have a null execution object. Model and reasoning
+effort are captured at invocation time. Unspecified options are shown as
+Codex defaults. Elapsed time measures the Codex process, excluding queue time,
+account queries and publication retries. Missing measurements are unknown,
+and interrupted or incompletely measured attempts may have partial statistics.
+
+Token totals come from Codex JSON turn events. Cached input and reasoning output
+are subsets of input and output respectively. Account usage snapshots are
+best-effort observations before and after the invocation. Only matching quota
+windows with identical reset timestamps can be compared. The changes are
+account-wide percentage points and may include other sessions or reporting
+delays. They cannot establish exact job consumption.
+
+Retries reconcile the persisted lifecycle marker with GitHub before writing.
+A saved result can be published again without invoking Codex. An interrupted
+attempt is retained when the job resumes. If eligibility or repository
+admission is revoked, the local state records the outcome and the progress
+comment may remain stale. The job API indicates when a publication update is
+unavailable. Publication failures can be retried through the
+existing job retry operation.
+
+
 The REST API is versioned under `/api/v1`. Interactive OpenAPI docs are at
 `/docs`, and the schema is at `/openapi.json`. Health and version are public
 and contain minimal service metadata. Management operations require a
@@ -231,7 +263,7 @@ management bearer credential (or HTTP Basic with a CSRF header for mutation).
 | GET | /version | Package and API versions |
 | GET | /status | Phase, heartbeat, job, queue, poll schedule, settings, errors |
 | GET | /jobs | Paginated history, optional state, repo, kind, offset and limit |
-| GET | /jobs/{id} | Context, GitHub links, state transitions and retry availability |
+| GET | /jobs/{id} | Context, GitHub links, state transitions, execution statistics and retry availability |
 | GET | /jobs/{id}/logs | Redacted Codex log tail, limit 1–65536 characters |
 | GET | /jobs/{id}/logs/stream | Incremental redacted log, optional opaque cursor |
 | GET | /session | Current CSRF token for authenticated browser actions |

@@ -13,6 +13,7 @@ from agent_worker_service.changes import Notify, ignore_change
 from agent_worker_service.config import RuntimeSettings
 from agent_worker_service.context import validate_repo
 from agent_worker_service.queue import Queue
+from agent_worker_service.execution_stats import aggregate
 
 
 class Conflict(ValueError):
@@ -178,6 +179,13 @@ class Store:
     def job_view(row: sqlite3.Row, details: bool = False) -> dict:
         job = dict(row)
         context = json.loads(job.pop("context"))
+        job["execution"] = json.loads(job["execution"]) if job["execution"] else None
+        if job["execution"] is not None:
+            job["execution"]["totals"] = aggregate(job["execution"].get("attempts", []))
+            if job["state"] in ("cancelled", "superseded") and job["execution"].get("publication_state") not in (
+                "cancelled", "superseded", "done", "review", "waiting"
+            ):
+                job["execution"]["publication_update_unavailable"] = True
         job["title"] = context["issue"].get("title", "")
         job["issue_url"] = f"https://github.com/{job['repo']}/{'pull' if job['kind'] == 'review' else 'issues'}/{job['issue']}"
         pull = context.get("pull_request")
