@@ -173,18 +173,6 @@ const regions = [...document.querySelectorAll('[data-live]')].map(region => {
             settingsBaseline = desired;
         }
         localizeResetTimes(next);
-        if (name === 'codex-model') {
-            const previous = current.querySelector('select');
-            const replacement = next.querySelector('select');
-            // Preserve a selection the user has not saved while configuration updates arrive.
-            if (!previous.disabled && !previous.selectedOptions[0]?.defaultSelected &&
-                [...replacement.options].some(option => option.value === previous.value)) {
-                const value = previous.value;
-                replaceRegion(current, next);
-                document.querySelector(selector).querySelector('select').value = value;
-                return;
-            }
-        }
         replaceRegion(current, next);
     });
     return {name, topics: region.dataset.topics.split(' '), refresh, dashboardQuery};

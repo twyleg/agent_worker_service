@@ -338,7 +338,7 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         except (AttributeError, ValueError, TypeError, OverflowError, OSError):
             return {"usage_error": "Codex returned invalid usage limits"}
 
-    def dashboard_models() -> dict:
+    def settings_models() -> dict:
         try:
             models = [name for name in read_models(timeout=10) if public(name) == name]
             return {"models": models, "model_error": None if models else "Codex did not report available models"}
@@ -348,7 +348,7 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     app.include_router(api)
 
     fragments = {
-        "dashboard.html": {"activity", "recent-jobs", "codex-usage", "codex-model"},
+        "dashboard.html": {"activity", "recent-jobs", "codex-usage"},
         "jobs.html": {"history-table"},
         "job.html": {"job-state", "job-transitions", "job-context"},
         "repositories.html": {"repository-table"},
@@ -377,15 +377,11 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         fragment = request.headers.get("X-Live-Fragment")
         if fragment == "codex-usage":
             return render(request, "dashboard.html", **dashboard_usage())
-        if fragment == "codex-model":
-            catalog = dashboard_models()
-            return render(request, "dashboard.html", config=configuration(), **catalog)
         if fragment == "recent-jobs":
             return render(request, "dashboard.html", history=jobs(offset=0, limit=8))
         data = {"status": service.status(), "repos": repositories()}
         if not request.headers.get("X-Live-Fragment"):
             data["history"] = jobs(offset=0, limit=8)
-            data["config"] = configuration()
         return render(request, "dashboard.html", **data)
 
     @app.get("/jobs", response_class=HTMLResponse, dependencies=[Depends(browser)])
@@ -408,8 +404,10 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         return render(request, "repositories.html", **data)
 
     @app.get("/settings", response_class=HTMLResponse, dependencies=[Depends(browser)])
-    def settings(request: Request):
-        return render(request, "settings.html", config=configuration())
+    def settings(request: Request) -> Response:
+        fragment = request.headers.get("X-Live-Fragment")
+        catalog = settings_models() if fragment in (None, "settings-desired") else {}
+        return render(request, "settings.html", config=configuration(), **catalog)
 
     @app.post("/actions/poll", dependencies=[Depends(browser_mutation)])
     def browser_poll(request: Request) -> Response:
@@ -447,7 +445,7 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     @app.post("/actions/settings/model", dependencies=[Depends(browser_mutation)])
     def browser_model(request: Request, model: Annotated[str, Form(max_length=200)] = "") -> Response:
         service.patch({"model": model or None})
-        return redirect(request, "/")
+        return redirect(request, "/settings")
 
     @app.post("/actions/settings", dependencies=[Depends(browser_mutation)])
     def browser_settings(request: Request, interval: Annotated[int, Form()], reconciliation_interval: Annotated[int, Form()],

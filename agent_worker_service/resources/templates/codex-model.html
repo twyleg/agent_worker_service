@@ -1,28 +1,17 @@
-<section class="panel" data-live="codex-model" data-topics="configuration.changed" data-dashboard-query>
-  <h2>Codex model</h2>
-  {% set selected = config.desired.model or '' %}
-  <form method="post" action="/actions/settings/model" class="filter">
-    <input type="hidden" name="token" value="{{ csrf }}">
-    <label>Model for future jobs
-      <select name="model" {% if not models %}disabled{% endif %}>
-        <option value="" {% if not selected %}selected{% endif %}>CLI default</option>
-        {% if selected and selected not in (models or []) %}
-        <option value="{{ selected }}" selected>{{ selected }} (configured)</option>
-        {% endif %}
-        {% for model in models or [] %}
-        <option value="{{ model }}" {% if model == selected %}selected{% endif %}>{{ model }}</option>
-        {% endfor %}
-      </select>
-    </label>
-    <button {% if not models %}disabled{% endif %}>Save model</button>
-  </form>
-  {% if config.effective and config.desired.model != config.effective.model %}
-  <p class="notice">Model change pending. Effective model: {{ config.effective.model or 'CLI default' }}.</p>
+{% set selected = config.desired.model or '' %}
+<label>Codex model
+  {% if models %}
+  <select name="model">
+    <option value="" {% if not selected %}selected{% endif %}>CLI default</option>
+    {% if selected and selected not in models %}
+    <option value="{{ selected }}" selected>{{ selected }} (configured)</option>
+    {% endif %}
+    {% for model in models %}
+    <option value="{{ model }}" {% if model == selected %}selected{% endif %}>{{ model }}</option>
+    {% endfor %}
+  </select>
+  {% else %}
+  <input name="model" value="{{ selected }}" placeholder="CLI default" maxlength="200">
+  <span class="muted">{{ model_error }}</span>
   {% endif %}
-  {% if model_error %}
-  <p class="notice">{{ model_error }}</p>
-  {% elif models is not defined %}
-  <p class="muted">Loading available models…</p>
-  {% endif %}
-  <noscript><p class="muted">Enable JavaScript to retrieve available models, or use <a href="/settings">Settings</a>.</p></noscript>
-</section>
+</label>

@@ -206,9 +206,10 @@ rate-limit cooldown, pending pause, job counts, repository status and errors.
 It also retrieves the Codex service account's 5-hour and weekly usage limits
 on load and every minute, showing used percentages and reset times in the
 browser's local time zone. Unreported limits are marked unavailable.
-The model selector retrieves available models from the local Codex app-server
-and saves the desired model for future jobs using the existing runtime settings.
-Choose CLI default to clear the override. Changes take effect between jobs.
+In Settings, the model selector retrieves available models from the local Codex
+app-server. Choose a model or CLI default and select Save settings to apply the
+configuration between jobs. If model discovery is unavailable, the model can
+still be entered manually.
 The header's theme selector supports light, dark and system appearance and
 remembers the preference in the browser.
 All five pages update automatically while connected. The header indicates
