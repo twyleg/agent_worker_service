@@ -63,6 +63,15 @@ class Store:
                     ("original_name", "TEXT"), ("original_url_name", "TEXT"),
                     ("last_name", "TEXT"), ("checkout_namespace", "TEXT"),
                     ("unrestricted", "INTEGER NOT NULL DEFAULT 0"),
+                    ("last_reconciliation", "REAL"),
+                    ("reconciliation_status", "TEXT NOT NULL DEFAULT 'never'"),
+                    ("reconciliation_error", "TEXT NOT NULL DEFAULT ''"),
+                    ("reconciliation_requested", "REAL"),
+                    ("reconciliation_started", "REAL"),
+                    ("reconciliation_finished", "REAL"),
+                    ("reconciliation_result", "TEXT"),
+                    ("reconciliation_result_error", "TEXT NOT NULL DEFAULT ''"),
+                    ("reconciliation_retry_at", "REAL NOT NULL DEFAULT 0"),
                 ):
                     if name not in columns:
                         queue.db.execute(f"ALTER TABLE repositories ADD COLUMN {name} {definition}")
@@ -70,6 +79,11 @@ class Store:
                             queue.db.execute("UPDATE repositories SET unrestricted=1")
                 queue.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS repositories_github_id ON repositories(github_id)")
                 queue.db.execute("INSERT OR IGNORE INTO service_settings VALUES (1, ?, 0)", (RuntimeSettings().model_dump_json(),))
+                runtime = json.loads(queue.db.execute("SELECT runtime FROM service_settings").fetchone()[0])
+                if "reconciliation_interval" in runtime:
+                    del runtime["reconciliation_interval"]
+                    validated = RuntimeSettings.model_validate(runtime)
+                    queue.db.execute("UPDATE service_settings SET runtime=?", (validated.model_dump_json(),))
         finally:
             queue.db.close()
         path.chmod(0o600)
@@ -113,6 +127,64 @@ class Store:
         with self.connection() as db:
             return [dict(row) for row in db.execute("SELECT * FROM repositories ORDER BY name")]
 
+    def recover_reconciliations(self) -> None:
+        with self.connection() as db:
+            changed = db.execute("UPDATE repositories SET reconciliation_status='queued' WHERE reconciliation_status='running'").rowcount
+        if changed:
+            self.notify("repositories.changed")
+            self.notify("worker.changed")
+
+    def request_reconciliation(self, identifier: int) -> None:
+        if type(identifier) is not int or not 0 < identifier <= 2**63 - 1:
+            raise ValueError("Invalid GitHub repository identity")
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            record = db.execute("SELECT * FROM repositories WHERE github_id=?", (identifier,)).fetchone()
+            if record is None:
+                raise Missing("Repository is unknown")
+            if record["state"] != "ready" or record["blacklisted"]:
+                raise Conflict("Repository is not monitored or accessible")
+            if record["reconciliation_status"] in ("queued", "running"):
+                return
+            db.execute(
+                "UPDATE repositories SET reconciliation_status='queued', reconciliation_requested=?, "
+                "reconciliation_started=NULL, reconciliation_error='', reconciliation_retry_at=0 WHERE github_id=?",
+                (time.time(), identifier),
+            )
+        self.notify("repositories.changed")
+        self.notify("worker.changed")
+
+    def claim_reconciliation(self) -> dict | None:
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            record = db.execute(
+                "SELECT * FROM repositories WHERE reconciliation_status='queued' AND state='ready' "
+                "AND blacklisted=0 AND github_id IS NOT NULL AND reconciliation_retry_at<=? "
+                "AND NOT EXISTS (SELECT 1 FROM repositories WHERE reconciliation_status='running') "
+                "ORDER BY reconciliation_requested, github_id LIMIT 1", (time.time(),),
+            ).fetchone()
+            if record is None:
+                return None
+            db.execute("UPDATE repositories SET reconciliation_status='running', reconciliation_started=?, "
+                       "reconciliation_error='' WHERE github_id=?", (time.time(), record["github_id"]))
+        self.notify("repositories.changed")
+        self.notify("worker.changed")
+        return dict(record)
+
+    def finish_reconciliation(self, identifier: int, error: str = "", retry_at: float = 0) -> None:
+        now = time.time()
+        status = "queued" if retry_at else "failed" if error else "succeeded"
+        with self.connection() as db:
+            db.execute(
+                "UPDATE repositories SET reconciliation_status=?, reconciliation_error=?, reconciliation_retry_at=?, "
+                "reconciliation_finished=?, reconciliation_result=?, reconciliation_result_error=?, "
+                "last_reconciliation=CASE WHEN ?='succeeded' THEN ? ELSE last_reconciliation END "
+                "WHERE github_id=? AND reconciliation_status='running'",
+                (status, error, retry_at, now, "retry pending" if retry_at else status, error, status, now, identifier),
+            )
+        self.notify("repositories.changed")
+        self.notify("worker.changed")
+
     def register(self, repo: str) -> dict:
         repo = validate_repo(repo).lower()
         with self.connection() as db:
@@ -137,7 +209,13 @@ class Store:
                 # even if the repository is enabled again before Codex returns.
                 db.execute(f"UPDATE repositories SET blacklisted=?, generation=? WHERE {field}=?",
                            (int(not enabled), uuid.uuid4().hex, value))
+            if not enabled:
+                db.execute(f"UPDATE repositories SET reconciliation_status='failed', reconciliation_error='Monitoring disabled', "
+                           f"reconciliation_finished=?, reconciliation_result='failed', reconciliation_result_error='Monitoring disabled' "
+                           f"WHERE {field}=? AND reconciliation_status IN ('queued','running')",
+                           (time.time(), value))
         self.notify("repositories.changed")
+        self.notify("worker.changed")
         self.notify("jobs.changed")
 
     def set_unrestricted(self, repo: str | int, enabled: bool) -> None:

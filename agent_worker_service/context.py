@@ -46,7 +46,7 @@ def eligible_issue(config: dict[str, Any], issue: dict[str, Any]) -> bool:
 
 def validate_poll_config(config: dict[str, Any]) -> None:
     validate_agent_id(config.get("agent_id"))
-    for key, default in (("interval", 10), ("reconciliation_interval", 600), ("notification_overlap", 60)):
+    for key, default in (("interval", 10), ("notification_overlap", 60)):
         config.setdefault(key, default)
         if type(config[key]) is not int or config[key] < 1:
             raise ValueError(f"{key} must be a positive number of seconds")

@@ -306,12 +306,11 @@ def test_benchmark_idle_poll_with_eleven_repositories_and_eighteen_issues(
                 assert sum(job["state"] == "queued" for job in queue.summary()) == 18 - handled
                 assert sum(job["state"] in ("waiting", "review", "done") for job in queue.summary()) == handled
                 print(f"Fresh VM: {18 - handled} runnable, {handled} recovered")
-                assert worker.last_reconciliation is None  # Prioritize the newly runnable work.
                 start = time.monotonic()
-                worker.poll()
+                for repo in repositories:
+                    worker.reconcile(repo)
                 assert github.rate_limits is not None
                 reconciliation = (time.monotonic() - start, len(requests) - initial[1], 5000 - github.rate_limits["remaining"] - initial[2])
-                assert worker.last_reconciliation is not None
                 worker.notification_polled_at = time.time()
                 for conditional in (False, True):
                     start_count = len(requests)
@@ -338,7 +337,7 @@ def test_benchmark_idle_poll_with_eleven_repositories_and_eighteen_issues(
             for record in caplog.records:
                 if any(
                     record.message.startswith(prefix)
-                    for prefix in ("Responsibility discovery", "Notification discovery", "targeted context", "Full reconciliation")
+                    for prefix in ("Responsibility discovery", "Notification discovery", "targeted context", "Repository reconciliation")
                 ):
                     print(record.message)
         finally:
@@ -420,7 +419,6 @@ def test_worker_mixed_pages_partial_failure_and_restart(tmp_path: Path, monkeypa
         base_url = github.client.requester.base_url
         worker = workflow.Worker(config, github, queue)
         worker.notification_polled_at = time.time()
-        worker.next_reconciliation = time.monotonic() + 600
         worker.poll()
         collect.assert_called_once()
         job = queue.next()
@@ -464,7 +462,6 @@ def test_worker_mixed_pages_partial_failure_and_restart(tmp_path: Path, monkeypa
         try:
             restarted = workflow.Worker(config, github, restarted_queue)
             restarted.notification_polled_at = time.time()
-            restarted.next_reconciliation = time.monotonic() + 600
             collect.reset_mock()
             restarted.poll()
             collect.assert_called_once()

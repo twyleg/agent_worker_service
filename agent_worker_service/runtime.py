@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -157,6 +158,45 @@ class Runtime:
                 self.wake.set()
                 self.notify("worker.changed")
 
+    def request_reconciliation(self, identifier: int) -> None:
+        with self.admission_lock:
+            self.store.request_reconciliation(identifier)
+        self.wake.set()
+
+    def reconcile_requested(self, worker: Worker, collected: dict[tuple[str, int], bool],
+                            checked: set[str], processed_pulls: set[tuple[str, int]]) -> bool:
+        if worker.errors.get("responsibility") or getattr(worker.github, "retry_at", 0) > time.time():
+            return False
+        with claim_lock(self.paths.root), self.admission_lock:
+            if frozen(self.paths.root) or self.stopping.is_set():
+                return False
+            record = self.store.claim_reconciliation()
+        if record is None:
+            return False
+        repo = record["name"]
+        identifier = record["github_id"]
+        if not worker.repository_allowed(repo):
+            self.store.finish_reconciliation(identifier, "Waiting for refreshed repository admission",
+                                             time.time() + worker.config["interval"])
+            return True
+        try:
+            worker.reconcile(repo, collected, checked, processed_pulls)
+        except RateLimitError as error:
+            worker.errors["poll"] = self.redactor.text(str(error))
+            worker.phase = "rate-limit cooldown"
+            self.store.finish_reconciliation(identifier, self.redactor.text(str(error)),
+                                             max(time.time() + 1, getattr(worker.github, "retry_at", 0)))
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
+            message = self.redactor.text(str(error) or type(error).__name__)
+            retry_at = 0.0
+            if (isinstance(error, OSError) or "connection failed" in message
+                    or re.search(r"HTTP (?:408|5[0-9]{2})\b", message)):
+                retry_at = time.time() + worker.config["interval"]
+            self.store.finish_reconciliation(identifier, message, retry_at)
+        else:
+            self.store.finish_reconciliation(identifier)
+        return True
+
     def pause(self, value: bool):
         with self.lock:
             self.store.pause(value)
@@ -281,6 +321,18 @@ class Runtime:
             desired_config=self.store.settings().model_dump(),
             last_repository_discovery=self.inventory.last_discovery(),
         )
+        records = self.store.repositories()
+        pending = [row for row in records if row["reconciliation_status"] == "queued"]
+        current = next((row for row in records if row["reconciliation_status"] == "running"), None)
+        latest = max((row for row in records if row["reconciliation_finished"] is not None),
+                     key=lambda row: row["reconciliation_finished"], default=None)
+        result["reconciliation"] = {
+            "pending": [row["name"] for row in sorted(pending, key=lambda row: row["reconciliation_requested"])],
+            "current": current["name"] if current else None,
+            "started": current["reconciliation_started"] if current else None,
+            "elapsed": max(0, int(time.time() - current["reconciliation_started"])) if current else None,
+            "latest": {key: latest[key] for key in ("name", "reconciliation_result", "reconciliation_finished", "reconciliation_result_error")} if latest else None,
+        }
         result["errors"] = dict(result.get("errors", {}), **self.access_errors)
         if self.failure:
             result["phase"] = "failed"
@@ -410,6 +462,7 @@ class Runtime:
                         self.update_quiescent.clear()
                         if recover_pending:
                             queue.recover_running(self.redactor)
+                            self.store.recover_reconciliations()
                             recover_pending = False
                 if maintenance:
                     worker.phase = "software update paused"
@@ -421,6 +474,7 @@ class Runtime:
                     continue
                 settings = self.store.settings().model_dump()
                 manual = False
+                reconciled = False
                 try:
                     with self.cycle_lock:
                         if getattr(github, "retry_at", 0) <= time.time():
@@ -437,7 +491,7 @@ class Runtime:
                                                      original_url_names={row["name"]: row["original_url_name"] or row["name"] for row in records},
                                                      checkout_namespaces={row["name"]: row["checkout_namespace"] for row in records},
                                                      repository_aliases=self.inventory.aliases())
-                                worker.next_responsibility = worker.next_reconciliation = 0
+                                worker.next_responsibility = 0
                                 worker.errors = {key: value for key, value in worker.errors.items()
                                                  if key in registered}
                             with self.lock:
@@ -446,14 +500,15 @@ class Runtime:
                                 if manual:
                                     self.notify("worker.changed")
                         if worker.config["repositories"]:
-                            worker.poll(manual=manual)
+                            collected, checked, processed_pulls = worker.poll(manual=manual)
+                            worker.errors.pop("poll", None)
+                            reconciled = self.reconcile_requested(worker, collected, checked, processed_pulls)
                         else:
                             # Access discovery wakes the worker when eligible
                             # repositories become available.
                             worker.phase = "idle"
                             worker.next_responsibility = time.monotonic() + settings["interval"]
-                            worker.next_reconciliation = time.monotonic() + settings["reconciliation_interval"]
-                        worker.errors.pop("poll", None)
+                            worker.errors.pop("poll", None)
                 except Exception as error:
                     worker.errors["poll"] = self.redactor.text(str(error))
                     worker.phase = "rate-limit cooldown" if isinstance(error, RateLimitError) else "idle"
@@ -468,6 +523,7 @@ class Runtime:
                     blocked = set(worker.errors)
                     if (not self.stopping.is_set() and not self.store.paused()
                             and not frozen(self.paths.root)
+                            and getattr(github, "retry_at", 0) <= time.time()
                             and not (blocked & {"poll", "responsibility"})
                             and settings == self.store.settings().model_dump()):
                         blocked.update(row["repo"] for row in queue.summary() if not self.allowed(row["repo"]))
@@ -504,13 +560,11 @@ class Runtime:
                 with queue.db:
                     queue.set_setting("rate_retry_at", getattr(github, "retry_at", 0))
                 worker.publish_status()
-                if job and not worker.errors.get("poll"):
+                if (job or reconciled) and not worker.errors.get("poll") and getattr(github, "retry_at", 0) <= time.time():
                     continue
                 now = time.time()
                 delay = min(max(0, worker.next_responsibility - time.monotonic()),
                             max(0, worker.notification_polled_at + worker.notification_interval - now))
-                if not worker.errors.get("responsibility"):
-                    delay = min(delay, max(0, worker.next_reconciliation - time.monotonic()))
                 # Pending admission/failures are retried at the responsibility interval.
                 if worker.errors.get("poll") or worker.errors.get("responsibility"):
                     delay = max(delay, settings["interval"])

@@ -103,6 +103,11 @@ const stale = document.querySelector('[data-settings-stale]');
 let discardSettings = null;
 
 function showHeartbeat() {
+    const elapsed = document.querySelector('[data-reconciliation-started]');
+    if (elapsed?.dataset.reconciliationStarted) {
+        const seconds = Math.max(0, Math.floor(Date.now() / 1000 - Number(elapsed.dataset.reconciliationStarted)));
+        elapsed.textContent = `${seconds} seconds`;
+    }
     const heartbeat = document.querySelector('[data-heartbeat]');
     if (heartbeat && latestHeartbeat > Number(heartbeat.dataset.heartbeat)) {
         heartbeat.dataset.heartbeat = latestHeartbeat;

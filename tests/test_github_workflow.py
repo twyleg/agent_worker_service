@@ -154,11 +154,12 @@ def environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tup
 
 def reconcile_poll(worker: workflow.Worker) -> None:
     # Existing workflow tests change GitHub fixtures without sending notifications.
-    # Advance discovery/reconciliation schedules to test the reliability fallback.
+    # Poll the feeds and explicitly request the reliability fallback.
     worker.next_responsibility = 0
-    worker.next_reconciliation = 0
     worker.notification_polled_at = 0
-    worker.poll()
+    contexts = worker.poll()
+    for repo in worker.config["repositories"]:
+        worker.reconcile(repo, *contexts)
 
 
 def test_queue_coalesces_and_survives_restart(tmp_path: Path) -> None:
@@ -211,7 +212,7 @@ def test_poll_ignores_own_replies_and_third_party_comments(environment: Any) -> 
 def test_poll_blocks_unsafe_repository_and_wrong_account(environment: Any) -> None:
     github, worker, queue = environment
     github.protected = False
-    reconcile_poll(worker)
+    worker.poll()
     assert worker.errors and queue.next() is None
     github.login = "manager"
     worker.authenticated = False  # A new service authenticates before discovery.
@@ -501,7 +502,7 @@ def test_guest_fails_closed_when_branch_protection_unknown(environment: Any, mon
     github, worker, queue = environment
     original_items = github.items
     monkeypatch.setattr(github, "items", lambda path: [{"name": "main", "protected": protected}] if path.endswith("/branches") else original_items(path))
-    reconcile_poll(worker)
+    worker.poll()
     assert worker.errors and queue.next() is None
 
 
@@ -532,7 +533,7 @@ def test_poll_and_job_failures_are_logged(environment: Any, caplog: pytest.LogCa
     assert "state running -> failed: Codex unavailable" in caplog.text
     github.protected = False
     caplog.clear()
-    with caplog.at_level("INFO", logger=workflow.LOGGER.name):
+    with caplog.at_level("INFO", logger=workflow.LOGGER.name), pytest.raises(RuntimeError, match="unprotected"):
         reconcile_poll(worker)
     assert "poll failed; work blocked" in caplog.text
 

@@ -56,7 +56,6 @@ class DirectRegistration(BaseModel):
 class SettingsPatch(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     interval: int | None = Field(default=None, ge=1, le=86400)
-    reconciliation_interval: int | None = Field(default=None, ge=1, le=604800)
     repository_discovery_interval: int | None = Field(default=None, ge=1, le=86400)
     invitation_poll_interval: int | None = Field(default=None, ge=1, le=86400)
     invitation_manager_enabled: bool | None = None
@@ -417,6 +416,11 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         service.patch(changes.model_dump(exclude_unset=True))
         return configuration()
 
+    @api.post("/repository-identities/{identifier}/reconciliation", status_code=202, dependencies=[Depends(mutation)])
+    def reconcile_repository(identifier: int) -> dict:
+        service.request_reconciliation(identifier)
+        return {"status": "queued"}
+
     @api.post("/polls", status_code=202, dependencies=[Depends(mutation)])
     def poll():
         service.request_poll()
@@ -606,6 +610,11 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         service.remove(f"{owner}/{repo}")
         return redirect(request, "/repositories")
 
+    @app.post("/actions/reconcile/{identifier}", dependencies=[Depends(browser_mutation)])
+    def browser_reconcile(request: Request, identifier: int) -> Response:
+        service.request_reconciliation(identifier)
+        return redirect(request, "/repositories")
+
     @app.post("/actions/repository-refresh", dependencies=[Depends(browser_mutation)])
     def browser_repository_refresh(request: Request) -> Response:
         service.request_repository_refresh()
@@ -658,14 +667,14 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         return redirect(request, "/settings")
 
     @app.post("/actions/settings", dependencies=[Depends(browser_mutation)])
-    def browser_settings(request: Request, interval: Annotated[int, Form()], reconciliation_interval: Annotated[int, Form()],
+    def browser_settings(request: Request, interval: Annotated[int, Form()],
                          notification_overlap: Annotated[int, Form()], agent_id: Annotated[str, Form()] = "",
                          model: Annotated[str, Form()] = "", reasoning_effort: Annotated[str, Form()] = "",
                          repository_discovery_interval: Annotated[int | None, Form()] = None,
                          invitation_poll_interval: Annotated[int | None, Form()] = None,
                          invitation_manager_enabled: Annotated[bool, Form()] = False,
                          auto_accept_enabled: Annotated[bool, Form()] = False) -> Response:
-        changes = dict(interval=interval, reconciliation_interval=reconciliation_interval, notification_overlap=notification_overlap,
+        changes = dict(interval=interval, notification_overlap=notification_overlap,
                        agent_id=agent_id or None, model=model or None, reasoning_effort=reasoning_effort or None)
         if repository_discovery_interval is not None:
             changes["repository_discovery_interval"] = repository_discovery_interval

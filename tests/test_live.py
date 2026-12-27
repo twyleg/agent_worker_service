@@ -4,12 +4,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import threading
 from pathlib import Path
+from typing import Any
 
 import anyio
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
+from agent_worker_service.config import Paths
 from agent_worker_service.live import ChangeHub, MAX_JOB_IDS
 from agent_worker_service.log_stream import read_log
 from agent_worker_service.redaction import Redactor
@@ -276,3 +279,60 @@ def test_long_log_line_is_delivered_whole_for_redaction(tmp_path: Path):
     result = read_log(path, redactor, key, cursor)
     assert result["log"] == redactor.text(line)
     assert not result["more"]
+
+
+def test_reconciliation_queues_during_codex_and_updates_live(
+    service_paths: Paths, fake_codex: tuple[Path, Path], local_remote: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+
+    trace, gate = fake_codex
+    github = FakeGitHub()
+    scan_started = threading.Event()
+    scan_gate = threading.Event()
+    original = github.items
+
+    def items(path: str) -> list[dict[str, Any]]:
+        if path == f"repos/{REPO}/pulls?state=open":
+            scan_started.set()
+            assert scan_gate.wait(5)
+        return original(path)
+
+    monkeypatch.setattr(github, "items", items)
+    with connect(service_paths, github) as client:
+        try:
+            admit(client)
+            wait_for(lambda: trace.exists())
+            with client.websocket_connect("/api/v1/ws", headers=ORIGIN | AUTH) as socket:
+                receive(socket, "sync")
+                csrf = client.get("/api/v1/session", headers=BASIC).json()["csrf"]
+                action = "/actions/reconcile/1"
+                assert client.post(action, headers=BASIC, data={"token": "invalid"}).status_code == 403
+                for _ in range(2):
+                    assert client.post(action, headers=BASIC | {"X-Live-Action": "1"}, data={"token": csrf}).status_code == 204
+                receive(socket, "repositories.changed")
+                status = client.get("/api/v1/status", headers=AUTH).json()
+                assert status["active_job"] and status["reconciliation"]["pending"] == [REPO]
+                assert not scan_started.is_set()
+                assert len(trace.read_text().splitlines()) == 1
+                gate.touch()
+                assert scan_started.wait(5)
+                receive(socket, "worker.changed")
+                status = client.get("/api/v1/status", headers=AUTH).json()
+                assert status["reconciliation"]["current"] == REPO
+                assert status["reconciliation_operation"] == "Scan open pull requests"
+                assert status["reconciliation"]["elapsed"] >= 0
+                assert client.post(action, headers=BASIC | {"X-Live-Action": "1"}, data={"token": csrf}).status_code == 204
+                scan_gate.set()
+
+                def result() -> dict[str, Any] | None:
+                    row = client.get("/api/v1/repositories", headers=AUTH).json()[0]
+                    return row if row["reconciliation_status"] == "succeeded" else None
+                assert wait_for(result)["last_reconciliation"]
+                receive(socket, "repositories.changed")
+                fragment = client.get("/repositories", headers=AUTH | {"X-Live-Fragment": "repository-table"}).text
+                assert "succeeded" in fragment and "Reconcile" in fragment
+                activity = client.get("/", headers=AUTH | {"X-Live-Fragment": "activity"}).text
+                assert "Latest reconciliation result" in activity and "succeeded" in activity
+        finally:
+            gate.touch()
+            scan_gate.set()

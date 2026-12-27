@@ -5,14 +5,15 @@
 <table class="repository-table" data-repository-table>
 <thead>
 <tr>
-{% for heading in ['Repository', 'Visibility', 'Permissions', 'Monitoring status', 'Last seen', 'Disable monitoring', 'Allow unrestricted execution'] %}
+{% for heading in ['Repository', 'Visibility', 'Permissions', 'Monitoring status', 'Last seen', 'Disable monitoring', 'Allow unrestricted execution', 'Last reconciliation', 'Reconciliation status', 'Action'] %}
 <th scope="col">{{ heading }}</th>
 {% endfor %}
 </tr>
 <tr data-repository-filters hidden>
-{% for column, heading in [('name', 'Repository'), ('visibility', 'Visibility'), ('permissions', 'Permissions'), ('status', 'Monitoring status'), ('last-seen', 'Last seen'), ('blacklisted', 'Disable monitoring'), ('unrestricted', 'Allow unrestricted execution')] %}
+{% for column, heading in [('name', 'Repository'), ('visibility', 'Visibility'), ('permissions', 'Permissions'), ('status', 'Monitoring status'), ('last-seen', 'Last seen'), ('blacklisted', 'Disable monitoring'), ('unrestricted', 'Allow unrestricted execution'), ('reconciled', 'Last reconciliation'), ('reconciliation-status', 'Reconciliation status')] %}
 <th><input type="search" name="filter-{{ column }}" aria-label="Filter {{ heading }}" placeholder="{{ 'Yes / No' if column in ('blacklisted', 'unrestricted') else 'Filter…' }}" data-repository-filter></th>
 {% endfor %}
+<th></th>
 </tr>
 </thead>
 <tbody>
@@ -42,9 +43,16 @@
 <noscript><button class="secondary" {% if not allow_unrestricted and not repo.unrestricted %}disabled{% endif %}>{{ 'Revoke unrestricted execution' if repo.unrestricted else 'Allow unrestricted execution' }}</button></noscript>
 </form>
 </td>
+<td>{{ repo.last_reconciliation | timestamp if repo.last_reconciliation else 'Never' }}</td>
+<td>{{ repo.reconciliation_status }}{% if repo.reconciliation_error %}<br>{{ repo.reconciliation_error }}{% endif %}</td>
+<td>{% if repo.github_id and repo.state == 'ready' and not repo.blacklisted %}
+<form method="post" action="/actions/reconcile/{{ repo.github_id }}">
+<input type="hidden" name="token" value="{{ csrf }}">
+<button {% if repo.reconciliation_status in ('queued', 'running') %}disabled{% endif %}>Reconcile</button>
+</form>{% endif %}</td>
 </tr>
 {% endfor %}
-<tr data-repository-empty {% if repos %}hidden{% endif %}><td colspan="7">No matching repositories.</td></tr>
+<tr data-repository-empty {% if repos %}hidden{% endif %}><td colspan="10">No matching repositories.</td></tr>
 </tbody>
 </table>
 </div>

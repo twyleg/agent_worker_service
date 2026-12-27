@@ -127,3 +127,15 @@ environments still exist. Reboot and verify the unrelated user service starts.
 Record each step as passed, failed or unavailable, with the starting and
 selected SHAs, version outputs, transaction outcomes, job transitions and any
 errors. Destroy the disposable VM after collecting redacted evidence.
+
+
+## Manual repository reconciliation
+
+With a monitored repository and a Codex job in progress, open Repositories and
+select **Reconcile**. Verify that the request is queued until the running job
+finishes, repeated requests coalesce, and the dashboard shows the repository,
+operation, elapsed time and result. Verify that only the selected repository
+receives reconciliation requests and its last successful timestamp survives a
+service restart. Normal responsibility, notification and inventory polling
+should continue on their usual schedules. A missed event or inconsistency
+outside normal polling may require this manual action.
