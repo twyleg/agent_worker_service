@@ -8,6 +8,7 @@ import hmac
 import json
 import re
 import secrets
+import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Literal
@@ -23,7 +24,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.convertors import PathConvertor, register_url_convertor
 
 from agent_worker_service import API_VERSION, __version__
-from agent_worker_service.codex_usage import read_models, read_usage
+from agent_worker_service.activity import empty_activity, read_activity, read_job_changes
+from agent_worker_service.codex_usage import read_account, read_models, read_usage
 from agent_worker_service.config import Paths
 from agent_worker_service.context import validate_identity, validate_repo
 from agent_worker_service.live import ChangeHub
@@ -332,6 +334,27 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         service.store.require_job(job_id)
         return read_log(service.paths.state / "runs" / str(job_id) / "codex.log", service.redactor, cursor_key, cursor)
 
+    @api.get("/jobs/{job_id}/activity", dependencies=[Depends(management)])
+    def job_activity(job_id: int, attempt: int | None = Query(None, ge=1, le=2**63 - 1),
+                     cursor: str = Query("", max_length=64),
+                     before: int | None = Query(None, ge=1, le=2**63 - 1),
+                     limit: int = Query(30, ge=0, le=50)):
+        state, attempt_states = service.store.job_activity_state(job_id)
+        try:
+            return public(read_activity(service.paths.state / "runs" / str(job_id),
+                                        running=state == "running", attempt_states=attempt_states, attempt_number=attempt,
+                                        cursor=cursor, before=before, limit=limit))
+        except (OSError, sqlite3.Error, ValueError):
+            return {**empty_activity(), "error": "Structured activity data could not be read."}
+
+    @api.get("/jobs/{job_id}/changes", dependencies=[Depends(management)])
+    def job_changes(job_id: int, attempt: int | None = Query(None, ge=1, le=2**63 - 1)):
+        service.store.require_job(job_id)
+        try:
+            return public(read_job_changes(service.paths.state / "runs" / str(job_id), attempt))
+        except (OSError, sqlite3.Error, ValueError):
+            return {"recorded": False, "files": [], "error": "Captured checkout changes could not be read."}
+
     @api.post("/jobs/{job_id}/retries", status_code=202, dependencies=[Depends(mutation)])
     def retry(job_id: int):
         service.retry(job_id)
@@ -435,7 +458,7 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     @api.get("/usage", dependencies=[Depends(management)])
     def usage():
         try:
-            data = read_usage(timeout=10)
+            data = read_usage(timeout=10, client=service.codex)
             limits = {key: data[key] for key in ("rateLimits", "rateLimitsByLimitId") if data.get(key)}
             if limits:
                 return {"available": True, "usage": public(limits)}
@@ -443,10 +466,17 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
             return {"available": False, "error": service.redactor.text(str(error))}
         return {"available": False, "error": "Codex did not report usage limits"}
 
+    @api.get("/account", dependencies=[Depends(management)])
+    def codex_account() -> dict:
+        try:
+            return public(read_account(client=service.codex))
+        except (RuntimeError, ValueError, OSError, TypeError, KeyError, AttributeError) as error:
+            return {"account": None, "error": service.redactor.text(str(error))}
+
     @api.get("/models", dependencies=[Depends(management)])
     def settings_models() -> dict:
         try:
-            models = [name for name in read_models(timeout=10) if public(name) == name]
+            models = [name for name in read_models(timeout=10, client=service.codex) if public(name) == name]
             return {"models": models, "model_error": None if models else "Codex did not report available models"}
         except (RuntimeError, ValueError, OSError, TypeError, KeyError, AttributeError) as error:
             return {"models": [], "model_error": service.redactor.text(str(error))}

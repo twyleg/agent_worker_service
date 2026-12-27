@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agent_worker_service.codex_app_server import CodexAppServerClient
 from agent_worker_service.codex_usage import read_usage, usage_buckets
 
 
@@ -14,9 +15,9 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def account_snapshot() -> dict[str, Any] | None:
+def account_snapshot(client: CodexAppServerClient | None = None) -> dict[str, Any] | None:
     try:
-        buckets = usage_buckets(read_usage(timeout=5))
+        buckets = usage_buckets(read_usage(timeout=5, **({"client": client} if client else {})))
         result = {}
         for identifier, bucket in buckets.items():
             windows = {}
@@ -62,7 +63,9 @@ def merge_measurement(attempt: dict[str, Any], telemetry: Path) -> None:
         measurement = json.loads(telemetry.read_text())
         if isinstance(measurement, dict):
             for key in ("started_at", "finished_at", "duration_seconds", "usage", "usage_state",
-                        "account_before", "account_after", "account_changes"):
+                        "account_before", "account_after", "account_changes", "thread_id", "turn_id",
+                        "requested_model", "requested_reasoning_effort", "effective_model",
+                        "effective_reasoning_effort", "conversation_recovery"):
                 if key in measurement:
                     attempt[key] = measurement[key]
     except (OSError, ValueError):
@@ -70,44 +73,79 @@ def merge_measurement(attempt: dict[str, Any], telemetry: Path) -> None:
         pass
 
 
-class TokenUsage:
-    """Codex exec reports cumulative usage at turn completion."""
+USAGE_FIELDS = {
+    "inputTokens": "input_tokens",
+    "cachedInputTokens": "cached_input_tokens",
+    "outputTokens": "output_tokens",
+    "reasoningOutputTokens": "reasoning_output_tokens",
+    "totalTokens": "total_tokens",
+    "cacheWriteInputTokens": "cache_write_input_tokens",
+}
 
-    def __init__(self) -> None:
-        self.usage: dict[str, int] | None = None
+
+def token_counts(raw: dict) -> dict[str, int]:
+    return {
+        name: raw[key]
+        for key, name in USAGE_FIELDS.items()
+        if type(raw.get(key)) is int and raw[key] >= 0
+    }
+
+
+class TurnUsage:
+    """Track a turn's delta from cumulative thread counts, including resumed threads."""
+
+    def __init__(self, previous: dict, fresh: bool) -> None:
+        self.previous = previous
+        self.fresh = fresh
+        self.baseline: dict | None = None
+        self.total: dict = {}
+        self.usage: dict | None = None
         self.complete = False
 
-    def event(self, line: str) -> None:
-        try:
-            event = json.loads(line)
-        except (ValueError, RecursionError):
-            return
-        if not isinstance(event, dict):
-            return
-        if event.get("type") in ("turn.started", "turn.failed"):
+    def update(self, payload: dict) -> None:
+        total = token_counts(payload.get("total") or {})
+        last = token_counts(payload.get("last") or {})
+        required = {"input_tokens", "output_tokens", "total_tokens"}
+        if not required <= total.keys() or not required <= last.keys():
             self.complete = False
-        if event.get("type") != "turn.completed":
             return
-        self.complete = False
-        usage = event.get("usage")
-        if not isinstance(usage, dict):
+        for counts in (total, last):
+            if (
+                counts.get("cached_input_tokens", 0) > counts["input_tokens"]
+                or counts.get("reasoning_output_tokens", 0) > counts["output_tokens"]
+            ):
+                self.complete = False
+                return
+        if any(total.get(key, -1) < value for key, value in self.total.items()):
+            self.complete = False
             return
-        fields = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
-        valid = {key: usage[key] for key in fields if type(usage.get(key)) is int and usage[key] >= 0}
-        if not {"input_tokens", "output_tokens"} <= valid.keys():
+        if self.baseline is None:
+            candidate = {
+                key: value - last[key] for key, value in total.items() if key in last
+            }
+            if any(value < 0 for value in candidate.values()):
+                return
+            self.complete = (
+                self.fresh
+                or all(candidate[key] == 0 for key in required)
+                or all(candidate[key] == self.previous.get(key) for key in required)
+            )
+            self.baseline = {key: 0 for key in total} if self.fresh else candidate
+        if any(total.get(key, -1) < value for key, value in self.baseline.items()):
+            self.complete = False
             return
-        if valid.get("cached_input_tokens", 0) > valid["input_tokens"] or valid.get("reasoning_output_tokens", 0) > valid["output_tokens"]:
-            return
-        if self.usage and any(valid[key] < self.usage[key] for key in ("input_tokens", "output_tokens")):
-            return
-        valid["total_tokens"] = valid["input_tokens"] + valid["output_tokens"]
-        self.usage = valid
-        self.complete = True
+        self.total = total
+        self.usage = {
+            key: total[key] - value
+            for key, value in self.baseline.items()
+            if key in total
+        }
 
 
 TOKEN_FIELDS = (
     ("input_tokens", "Input tokens"),
     ("cached_input_tokens", "Cached input tokens"),
+    ("cache_write_input_tokens", "Cache write input tokens"),
     ("output_tokens", "Output tokens"),
     ("reasoning_output_tokens", "Reasoning output tokens"),
     ("total_tokens", "Total tokens"),
@@ -138,6 +176,10 @@ def statistics(data: dict[str, Any]) -> str:
     for field, label in (("model", "Model"), ("reasoning_effort", "Reasoning effort")):
         values = list(dict.fromkeys(attempt[field] for attempt in attempts))
         rows.append(f"| {label} | {', '.join(values) or 'Unknown'} |")
+    for field, label in (("effective_model", "Effective model"), ("effective_reasoning_effort", "Effective reasoning effort")):
+        values = list(dict.fromkeys(attempt[field] for attempt in attempts if attempt.get(field)))
+        if values:
+            rows.append(f"| {label} | {', '.join(values)} |")
     totals = aggregate(attempts)
     duration = f"{totals['duration_seconds']:.1f}s" if totals["duration_seconds"] is not None else "Unknown"
     if totals["duration_state"] == "partial":

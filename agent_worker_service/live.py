@@ -11,7 +11,8 @@ import anyio
 from fastapi import WebSocket, WebSocketDisconnect
 
 TOPICS = frozenset({"worker.changed", "jobs.changed", "repositories.changed",
-                    "configuration.changed", "job.log.changed", "heartbeat.changed", "software.changed"})
+                    "configuration.changed", "job.log.changed", "job.activity.changed", "job.changes.changed",
+                    "heartbeat.changed", "software.changed", "usage.refresh"})
 MAX_JOB_IDS = 64
 
 
@@ -48,7 +49,8 @@ class Batch:
 
     def drain(self) -> dict:
         event = {"types": sorted(self.changes)}
-        for topic, key in (("jobs.changed", "job_ids"), ("job.log.changed", "log_job_ids")):
+        for topic, key in (("jobs.changed", "job_ids"), ("job.log.changed", "log_job_ids"),
+                           ("job.activity.changed", "activity_job_ids"), ("job.changes.changed", "changes_job_ids")):
             ids = self.changes.get(topic)
             if ids is not None:
                 event[key] = sorted(ids)

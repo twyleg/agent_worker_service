@@ -1,14 +1,14 @@
 # Disposable VM acceptance test
 
 Run this test on a throwaway Linux VM with systemd, Python 3.11+, Git, pipx and
-an authenticated Codex CLI. Use disposable GitHub machine credentials and a
+an authenticated Codex CLI 0.180.0 or newer. Use disposable GitHub machine credentials and a
 separate trusted manager account with a test repository configured as described
 in the README. Publish guest TCP port 8765 to a restricted host interface.
 Use HTTPS or a trusted isolated test network for the published port. Keep the
 manager token outside the guest.
 
 The test uses two distinct upstream commits that implement managed-update
-protocol 1 and state generation 1, plus an older incompatible commit available
+protocol 1 and state generation 3, plus an older incompatible commit available
 through an upstream tag or branch. Record the expected full SHAs before the
 test. A suitable base release must contain the new systemd and update code.
 Choose refs that differ from the starting commit. Do not run these operations

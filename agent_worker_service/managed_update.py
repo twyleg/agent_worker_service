@@ -37,7 +37,8 @@ UPSTREAM = "https://github.com/twyleg/agent_worker_service"
 SOURCE = "git+" + UPSTREAM + ".git@"
 # Increment the protocol for changes to startup/gating/verification, and the
 # state generation for changes that cannot be read and written by both slots.
-COMPATIBILITY = {"protocol": 1, "state": 2}
+# Older executors cannot reconcile uncertain App Server turn outcomes.
+COMPATIBILITY = {"protocol": 1, "state": 3}
 TERMINAL = {"succeeded", "failed", "rolled_back"}
 SHA = re.compile(r"[0-9a-f]{40}")
 SLOT_NAMES = {"a", "b"}
@@ -783,6 +784,7 @@ class Managed:
                 or not status.get("running")
                 or not status.get("update_quiescent")
                 or status.get("active_job") is not None
+                or (status.get("app_server") or {}).get("active_turns")
                 or not isinstance(running, dict)
             ):
                 raise UpdateError("Worker is not healthy and quiescent")
@@ -913,6 +915,7 @@ class Managed:
                     status.get("pid") == int(properties["MainPID"])
                     and bool(status.get("update_quiescent"))
                     and status.get("active_job") is None
+                    and not (status.get("app_server") or {}).get("active_turns")
                 )
 
             self.wait_for(

@@ -1,9 +1,12 @@
-import { Fragment } from 'react'
+import { Fragment, useState, type KeyboardEvent } from 'react'
 import { Link, useSearchParams, useParams } from 'react-router-dom'
 import type { History, Details, Job } from '../api/types'
 import { useResource } from '../api/live'
 import { Action, Heading, State, stamp, Feedback } from '../components/Common'
 import { Log } from '../components/Log'
+import { ActivityPanel, ChangesPanel } from '../components/Activity'
+import { Statistics } from '../components/Statistics'
+import { useActivity } from '../api/activity'
 function Github({ job }: { job: Job }) {
   if (!job.issue_url)
     return (
@@ -133,10 +136,10 @@ export function Jobs() {
 }
 function Execution({ job }: { job: Details }) {
   const config = job.execution?.configuration
-  const totals = job.execution?.totals
+  const attempt = job.execution?.attempts?.at(-1)
   return (
     <section className="card">
-      <dl>
+      <dl className="job-information">
         <dt>Repository</dt>
         <dd>{job.repo}</dd>
         <dt>Kind</dt>
@@ -153,19 +156,33 @@ function Execution({ job }: { job: Details }) {
           (['model', 'reasoning_effort'] as const).map((field) => {
             const label = field === 'model' ? 'Model' : 'Reasoning effort'
             const option = config[field]
+            const effective =
+              field === 'model' ? attempt?.effective_model : attempt?.effective_reasoning_effort
             return (
               <Fragment key={field}>
                 <dt>{label}</dt>
                 <dd>
-                  {option.requested?.map((value) => value || '(empty)').join(', ') ||
-                    option.value ||
-                    'Codex default'}
+                  <span>
+                    {option.requested?.map((value) => value || '(empty)').join(', ') ||
+                      option.value ||
+                      'Codex default'}
+                  </span>
+                  <small className="d-block text-body-secondary">{option.source}</small>
+                  {effective && effective !== option.value && (
+                    <small className="d-block text-body-secondary">Effective {effective}</small>
+                  )}
                 </dd>
-                <dt>{label} source</dt>
-                <dd>{option.source}</dd>
               </Fragment>
             )
           })}
+        {attempt && !config && (
+          <>
+            <dt>Effective model</dt>
+            <dd>{attempt.effective_model || 'Unknown'}</dd>
+            <dt>Effective reasoning effort</dt>
+            <dd>{attempt.effective_reasoning_effort || 'Unknown'}</dd>
+          </>
+        )}
         {config?.error && config.error !== job.error && (
           <>
             <dt>Configuration error</dt>
@@ -178,26 +195,106 @@ function Execution({ job }: { job: Details }) {
             <dd className="text-danger-emphasis">{job.error}</dd>
           </>
         )}
-        {totals && (
-          <>
-            <dt>Duration</dt>
-            <dd>
-              {totals.duration_seconds ?? '—'} seconds ({totals.duration_state})
-            </dd>
-            {Object.entries(totals.tokens).map(([key, count]) => (
-              <Fragment key={key}>
-                <dt>{key.replaceAll('_', ' ')}</dt>
-                <dd>
-                  {count.value ?? '—'} ({count.state})
-                </dd>
-              </Fragment>
-            ))}
-          </>
-        )}
       </dl>
     </section>
   )
 }
+const tabs = ['Activity', 'Changes', 'Statistics', 'Raw Logs'] as const
+type JobTab = (typeof tabs)[number]
+
+function JobWorkspace({ job }: { job: Details }) {
+  const [tab, setTab] = useState<JobTab>('Activity')
+  const [visited, setVisited] = useState<JobTab[]>(['Activity'])
+  const [attempt, setAttempt] = useState<number | undefined>()
+  const activity = useActivity(job.id, attempt)
+  const snapshot = activity.data
+  function select(next: JobTab) {
+    setTab(next)
+    setVisited((previous) => (previous.includes(next) ? previous : [...previous, next]))
+  }
+  function keyboard(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    const next =
+      event.key === 'ArrowRight'
+        ? (index + 1) % tabs.length
+        : event.key === 'ArrowLeft'
+          ? (index + tabs.length - 1) % tabs.length
+          : event.key === 'Home'
+            ? 0
+            : event.key === 'End'
+              ? tabs.length - 1
+              : undefined
+    if (next == null) return
+    event.preventDefault()
+    select(tabs[next])
+    document.getElementById(`job-tab-${next}`)?.focus()
+  }
+  return (
+    <>
+      <div className="d-flex flex-wrap justify-content-between gap-2 mb-3 align-items-end">
+        <div className="nav nav-tabs job-tabs" role="tablist" aria-label="Job execution">
+          {tabs.map((name, index) => (
+            <button
+              key={name}
+              className={'nav-link' + (tab === name ? ' active' : '')}
+              id={`job-tab-${index}`}
+              type="button"
+              role="tab"
+              aria-controls={`job-panel-${index}`}
+              aria-selected={tab === name}
+              tabIndex={tab === name ? 0 : -1}
+              onClick={() => select(name)}
+              onKeyDown={(event) => keyboard(event, index)}
+            >
+              {name}
+            </button>
+          ))}
+        </div>
+        {snapshot && snapshot.attempts.length > 1 && (tab === 'Activity' || tab === 'Changes') && (
+          <label className="d-flex align-items-center gap-2">
+            Attempt
+            <select
+              className="form-select form-select-sm w-auto mt-0"
+              value={attempt || ''}
+              onChange={(event) =>
+                setAttempt(event.target.value ? Number(event.target.value) : undefined)
+              }
+            >
+              <option value="">Latest ({snapshot.attempts[0].number})</option>
+              {snapshot.attempts.map((item) => (
+                <option key={item.number} value={item.number}>
+                  {item.number} · {item.status}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>
+      {tabs.map((name, index) => (
+        <div
+          key={name}
+          id={`job-panel-${index}`}
+          role="tabpanel"
+          aria-labelledby={`job-tab-${index}`}
+          hidden={tab !== name}
+        >
+          {name === 'Activity' && (
+            <ActivityPanel id={job.id} job={job} resource={activity} visible={tab === name} />
+          )}
+          {name === 'Changes' && visited.includes(name) && (
+            <ChangesPanel
+              key={attempt || snapshot?.attempt?.number || 'latest'}
+              id={job.id}
+              attempt={attempt || snapshot?.attempt?.number}
+            />
+          )}
+          {name === 'Statistics' && <Statistics job={job} />}
+          {name === 'Raw Logs' && visited.includes(name) && <Log id={job.id} visible={tab === name} />}
+        </div>
+      ))}
+    </>
+  )
+}
+
 export function JobDetails() {
   const id = Number(useParams().id)
   const resource = useResource<Details>(
@@ -221,7 +318,7 @@ export function JobDetails() {
             )}
           </Heading>
           <Execution job={job} />
-          <Log key={id} id={id} />
+          <JobWorkspace key={id} job={job} />
           <section className="card">
             <h2>State transitions</h2>
             <div className="table-responsive">

@@ -1,33 +1,41 @@
-import sys
 from pathlib import Path
 
-from agent_worker_service.execution_stats import TokenUsage, account_changes, account_snapshot
-from agent_worker_service.codex_process import run_process
+from agent_worker_service.execution_stats import (
+    TurnUsage,
+    account_changes,
+    account_snapshot,
+)
 
 
-def test_usage_is_cumulative_and_subsets_are_not_added():
-    usage = TokenUsage()
-    usage.event('{"type":"item.completed","item":{"text":"turn.completed"}}')
-    usage.event('{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5,"cached_input_tokens":9,"reasoning_output_tokens":2}}')
-    usage.event('{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5,"cached_input_tokens":9,"reasoning_output_tokens":2}}')
-    usage.event('{"type":"turn.completed","usage":{"input_tokens":true,"output_tokens":5}}')
-    assert usage.usage == {"input_tokens": 10, "output_tokens": 5, "cached_input_tokens": 9,
-                           "reasoning_output_tokens": 2, "total_tokens": 15}
-    usage.event('{"type":"turn.completed","usage":{"input_tokens":20,"output_tokens":7}}')
-    assert usage.usage == {"input_tokens": 20, "output_tokens": 7, "total_tokens": 27}
+def tokens(input_tokens, output_tokens):
+    return {"inputTokens": input_tokens, "outputTokens": output_tokens,
+            "cachedInputTokens": 0, "reasoningOutputTokens": 0,
+            "totalTokens": input_tokens + output_tokens}
 
 
-def test_only_stdout_is_used_for_telemetry(tmp_path: Path):
-    usage = TokenUsage()
-    log = tmp_path / "log"
-    script = """import sys
-print('{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}')
-print('{"type":"turn.completed","usage":{"input_tokens":500,"output_tokens":200}}', file=sys.stderr)
-"""
-    assert run_process([sys.executable, "-c", script], cwd=tmp_path, input="", log_path=log,
-                       timeout=5, stdout_line=usage.event) == 0
-    assert usage.usage["total_tokens"] == 7
-    assert "500" in log.read_text()
+def test_usage_is_per_turn_and_does_not_double_count_updates():
+    first = TurnUsage({}, True)
+    first.update({"total": tokens(10, 5), "last": tokens(10, 5)})
+    first.update({"total": tokens(20, 7), "last": tokens(10, 2)})
+    first.update({"total": tokens(20, 7), "last": tokens(10, 2)})
+    assert first.usage["total_tokens"] == 27
+    next_turn = TurnUsage(first.total, False)
+    next_turn.update({"total": tokens(25, 10), "last": tokens(5, 3)})
+    next_turn.update({"total": tokens(30, 12), "last": tokens(5, 2)})
+    assert next_turn.usage["total_tokens"] == 15
+    assert next_turn.complete
+
+
+def test_usage_after_reconnect_can_reset_and_unknown_baseline_is_partial():
+    previous = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+    reset = TurnUsage(previous, False)
+    reset.update({"total": tokens(30, 10), "last": tokens(30, 10)})
+    assert reset.usage["total_tokens"] == 40
+    assert reset.complete
+    unknown = TurnUsage(previous, False)
+    unknown.update({"total": tokens(40, 20), "last": tokens(5, 2)})
+    assert unknown.usage["total_tokens"] == 7
+    assert not unknown.complete
 
 
 def test_account_changes_require_same_quota_window():
@@ -62,8 +70,8 @@ def test_historical_schema_upgrade_and_interrupted_recovery(tmp_path: Path):
     import json
     import sqlite3
 
-    from agent_worker_service.queue import Queue
     from agent_worker_service.git_operations import atomic_json
+    from agent_worker_service.queue import Queue
 
     path = tmp_path / "queue.sqlite3"
     with sqlite3.connect(path) as old:

@@ -22,3 +22,19 @@ with one repository and three jobs. Settings opens on General after migration.
 | Job details | ![Original Job details](before-jobs-3-dark.png) | ![React Job details](after-jobs-3-dark.png) |
 | Repositories | ![Original Repositories](before-repositories-dark.png) | ![React Repositories](after-repositories-dark.png) |
 | Settings | ![Original Settings](before-settings-dark.png) | ![React Settings](after-settings-dark.png) |
+
+## Structured Codex activity
+
+Chromium at 1366 × 950, using the synthetic App Server activity fixture in
+`frontend/tests/activity.spec.ts`. The timeline includes an expanded running
+command, the Changes view contains a unified diff, and the dashboard displays
+the active job's current activity. Captures use the packaged React frontend.
+
+| View | Screenshot |
+| --- | --- |
+| Activity (light) | ![Activity overview, plan and timeline](activity-timeline-light.png) |
+| Activity (dark) | ![Activity in dark mode](activity-timeline-dark.png) |
+| Changes | ![File changes and expanded unified diff](activity-changes-light.png) |
+| Statistics | ![Execution statistics and account usage](activity-statistics-light.png) |
+| Raw Logs | ![Redacted diagnostic log](activity-raw-logs-light.png) |
+| Dashboard | ![Dashboard active job summary](activity-dashboard-light.png) |

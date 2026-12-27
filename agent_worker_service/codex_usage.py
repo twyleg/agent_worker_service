@@ -4,10 +4,6 @@ from __future__ import annotations
 
 import datetime
 import json
-import os
-import selectors
-import shutil
-import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
@@ -15,108 +11,55 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from agent_worker_service.codex_app_server import CodexAppServerClient, ConnectionLost, RequestRejected
+
 
 @contextmanager
-def app_server(timeout: float, purpose: str, *, cwd: Path | None = None) -> Iterator[Callable[..., dict[str, Any]]]:
-    if not shutil.which("codex"):
-        raise RuntimeError("Codex is not installed on the service machine.")
-    process = subprocess.Popen(
-        ["codex", "app-server"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        cwd=cwd,
-    )
-    assert process.stdin is not None and process.stdout is not None
-    stdin = process.stdin
-    stdout = process.stdout
-    selector = selectors.DefaultSelector()
-    selector.register(process.stdout, selectors.EVENT_READ)
+def app_server(timeout: float, purpose: str, *, cwd: Path | None = None,
+               client: CodexAppServerClient | None = None) -> Iterator[Callable[..., dict[str, Any]]]:
+    """Standalone CLI queries own a connection; service callers share Runtime's."""
     deadline = time.monotonic() + timeout
-    pending = b""
 
-    def send(message: dict[str, Any]) -> None:
-        stdin.write((json.dumps(message) + "\n").encode())
-        stdin.flush()
-
-    def response(request_id: int) -> dict[str, Any]:
-        nonlocal pending
-        while True:
-            while b"\n" in pending:
-                line, pending = pending.split(b"\n", 1)
-                if not line.strip():
-                    continue
-                message = json.loads(line)
-                if message.get("id") != request_id:
-                    continue
-                if "error" in message:
-                    error = message["error"]
-                    detail = error.get("message", "request failed") if isinstance(error, dict) else str(error)
-                    raise RuntimeError(f"Codex rejected the {purpose} query: {detail}. " "Check the service machine login (codex login).")
-                return message["result"]
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not selector.select(remaining):
-                raise RuntimeError(f"Timed out after {timeout:g} seconds querying Codex {purpose}.")
-            chunk = os.read(stdout.fileno(), 65536)
-            if not chunk:
-                raise RuntimeError(f"Codex app-server exited before returning {purpose}.")
-            pending += chunk
+    def query(connection: CodexAppServerClient, method: str, params: dict | None = None) -> dict:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"Timed out querying Codex {purpose}")
+        return connection.request(method, params, timeout=remaining)
 
     try:
-        send(
-            {
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "clientInfo": {
-                        "name": "agent-worker-service",
-                        "title": "Agent Worker Service",
-                        "version": "1.0.0",
-                    }
-                },
-            }
-        )
-        response(1)
-        send({"method": "initialized", "params": {}})
-        request_id = 1
-
-        def query(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-            nonlocal request_id
-            if time.monotonic() >= deadline:
-                raise RuntimeError(f"Timed out after {timeout:g} seconds querying Codex {purpose}.")
-            request_id += 1
-            message: dict[str, Any] = {"id": request_id, "method": method}
-            if params is not None:
-                message["params"] = params
-            send(message)
-            return response(request_id)
-
-        yield query
-    finally:
-        selector.close()
-        process.stdin.close()
-        if process.poll() is None:
-            process.terminate()
-        try:
-            process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-        process.stdout.close()
+        if client is not None:
+            yield lambda method, params=None: query(client, method, params)
+        else:
+            with CodexAppServerClient(cwd=cwd, timeout=timeout) as connection:
+                yield lambda method, params=None: query(connection, method, params)
+    except ConnectionLost as error:
+        raise RuntimeError(f"Codex app-server exited before returning {purpose}: {error}") from error
+    except RequestRejected as error:
+        raise RuntimeError(f"{error}. Check the service machine login (codex login).") from error
 
 
-def read_usage(timeout: float = 30) -> dict[str, Any]:
-    with app_server(timeout, "usage") as query:
+def read_usage(timeout: float = 30, *, client: CodexAppServerClient | None = None) -> dict[str, Any]:
+    with app_server(timeout, "usage", client=client) as query:
         return query("account/rateLimits/read")
 
 
-def read_model_catalog(timeout: float = 10, *, include_hidden: bool = False, cwd: Path | None = None) -> list[dict[str, Any]]:
+def read_account(timeout: float = 5, *, client: CodexAppServerClient | None = None) -> dict[str, Any]:
+    with app_server(timeout, "account", client=client) as query:
+        response = query("account/read", {"refreshToken": False})
+    account = response.get("account")
+    summary = {key: account[key] for key in ("type", "planType") if key in account} if isinstance(account, dict) else None
+    return {"account": summary, "requiresOpenaiAuth": response.get("requiresOpenaiAuth")}
+
+
+def read_model_catalog(timeout: float = 10, *, include_hidden: bool = False, cwd: Path | None = None,
+                       client: CodexAppServerClient | None = None) -> list[dict[str, Any]]:
     """Return model capabilities from every requested catalog page."""
     models: dict[str, dict[str, Any]] = {}
     cursors: set[str] = set()
     params: dict[str, Any] = {"includeHidden": include_hidden}
-    with app_server(timeout, "models", cwd=cwd) as query:
-        while True:
+    deadline = time.monotonic() + timeout
+    with app_server(timeout, "models", cwd=cwd, client=client) as query:
+        while time.monotonic() < deadline:
             result = query("model/list", params)
             for item in result["data"]:
                 name = item["model"]
@@ -131,16 +74,18 @@ def read_model_catalog(timeout: float = 10, *, include_hidden: bool = False, cwd
                 raise RuntimeError("Codex returned an invalid model catalog cursor.")
             cursors.add(cursor)
             params["cursor"] = cursor
+    raise RuntimeError("Timed out reading Codex model catalog")
 
 
-def read_model_defaults(cwd: Path, timeout: float = 10) -> dict[str, Any]:
-    with app_server(timeout, "configuration", cwd=cwd) as query:
+def read_model_defaults(cwd: Path, timeout: float = 10, *,
+                        client: CodexAppServerClient | None = None) -> dict[str, Any]:
+    with app_server(timeout, "configuration", cwd=cwd, client=client) as query:
         config = query("config/read", {"cwd": str(cwd), "includeLayers": False})["config"]
         return {key: config.get(key) for key in ("model", "model_reasoning_effort")}
 
 
-def read_models(timeout: float = 10) -> list[str]:
-    return [item["model"] for item in read_model_catalog(timeout)]
+def read_models(timeout: float = 10, *, client: CodexAppServerClient | None = None) -> list[str]:
+    return [item["model"] for item in read_model_catalog(timeout, client=client)]
 
 
 def usage_buckets(result: dict[str, Any]) -> dict[str, Any]:
