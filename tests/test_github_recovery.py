@@ -235,7 +235,7 @@ def test_prepublication_recovers_an_intervening_publication(environment: Any, lo
     job = queue.next()
     assert job is not None
 
-    def codex(path: Path, *args: Any) -> dict[str, str]:
+    def codex(path: Path, *args: Any, execution_attempt: int | None = None) -> dict[str, str]:
         (path / "feature.txt").write_text("Local implementation\n")
         github.comments[1].append(publication(job, "done", job_id=337, agent_id="other"))
         return {"status": "ready", "title": "Result", "message": "Implemented"}
@@ -353,7 +353,7 @@ def test_new_final_marker_encodes_processed_context(environment: Any, local_remo
     worker.config["agent_id"] = agent
     github.issue["labels"] = labels(f"assigned_agent:{agent}")
 
-    def codex(path: Path, *args: Any) -> dict[str, str]:
+    def codex(path: Path, *args: Any, execution_attempt: int | None = None) -> dict[str, str]:
         if state == "review":
             (path / "feature.txt").write_text("Feature\n")
         return {"status": "waiting" if state == "waiting" else "ready", "title": "Result", "message": "Human response mentioning `<!--`"}
@@ -382,7 +382,7 @@ def test_retry_legacy_intermediate_pr_reply_uses_saved_result(environment: Any, 
     github, worker, queue = environment
     calls = 0
 
-    def codex(path: Path, *args: Any) -> dict[str, str]:
+    def codex(path: Path, *args: Any, execution_attempt: int | None = None) -> dict[str, str]:
         nonlocal calls
         calls += 1
         (path / "feature.txt").write_text(f"Feature {calls}\n")

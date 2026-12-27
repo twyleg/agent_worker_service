@@ -11,6 +11,9 @@ from typing import Any
 
 MOCK_SERVER = """#!/usr/bin/env python3
 import json, os, sys
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.180.0")
+    sys.exit(0)
 initialized = False
 for line in sys.stdin:
     request = json.loads(line)
@@ -19,7 +22,7 @@ for line in sys.stdin:
         log.write(method + "\\n")
     if method == "initialize":
         print(json.dumps({"method": "notification", "params": {}}), flush=True)
-        print(json.dumps({"id": request["id"], "result": {}}), flush=True)
+        print(json.dumps({"id": request["id"], "result": {"userAgent": "agent-worker-service/0.180.0"}}), flush=True)
     elif method == "initialized":
         initialized = True
     elif method == "model/list" and initialized:

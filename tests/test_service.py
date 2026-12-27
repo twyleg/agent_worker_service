@@ -30,37 +30,145 @@ AUTH = {"Authorization": f"Bearer {MANAGEMENT}"}
 REGISTER = {"Authorization": f"Bearer {REGISTRATION}"}
 REGISTRATION_BODY = {"repository": REPO, "manager": "manager", "developer": "developer"}
 
-FAKE_CODEX = """#!/usr/bin/env python3
-import json, os, sys, time
+FAKE_CODEX = r"""#!/usr/bin/env python3
+import json, os, sys, time, threading, uuid
 from pathlib import Path
-args = sys.argv[1:]
-if args == ["app-server"]:
-    for line in sys.stdin:
-        request = json.loads(line)
-        if "id" in request:
-            result = {"rateLimits": {"limitId": "codex", "primary": {"usedPercent": 10, "windowDurationMins": 300, "resetsAt": 2000000000}}}
-            print(json.dumps({"id": request["id"], "result": result}), flush=True)
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.180.0")
     sys.exit(0)
-prompt = sys.stdin.read()
+assert sys.argv[1:] == ["app-server"]
 trace = Path(os.environ["CODEX_TRACE"])
-with trace.open("a") as out:
-    out.write(json.dumps({"args": args, "prompt": prompt}) + "\\n")
-print("Codex <script>untrusted</script> test-machine-secret test-management-secret", flush=True)
 gate = Path(os.environ["CODEX_GATE"])
-while not gate.exists():
-    time.sleep(0.03)
-if "danger-full-access" in args or "workspace-write" in args:
-    feature = Path("feature.txt")
-    feature.write_text((feature.read_text() if feature.exists() else "") + "feature\\n")
-    result = {"title": "Implement feature", "message": "Implemented and tested.", "status": "ready"}
-else:
-    result = {"summary": "Reviewed", "findings": []}
-if "--json" in args:
-    print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 80, "output_tokens": 20}}), flush=True)
-print("Final test-registration-secret", end="", flush=True)
-Path(args[args.index("--output-last-message") + 1]).write_text(json.dumps(result))
-"""
+history_path = trace.with_suffix(".history")
+threads = json.loads(history_path.read_text()) if history_path.exists() else {}
+lock = threading.RLock()
+rpc_path = trace.with_suffix(".rpc")
+cancelled = set()
 
+def send(message):
+    with lock:
+        print(json.dumps(message), flush=True)
+
+def reply(request, result):
+    send({"id": request["id"], "result": result})
+
+def event(method, params):
+    send({"method": method, "params": params})
+
+def save():
+    with lock:
+        history_path.write_text(json.dumps(threads))
+
+def run_turn(params, thread_id, turn_id):
+    thread = threads[thread_id]
+    turn = thread["thread"]["turns"][-1]
+    prompt = params["input"][0]["text"]
+    mode = next((name for name in ("failed", "interrupted", "malformed", "missing", "waiting", "disconnect")
+                 if f'"test_mode": "{name}"' in prompt), None)
+    scope = {"threadId": thread_id, "turnId": turn_id}
+    with trace.open("a") as out:
+        out.write(json.dumps({"params": params, "prompt": prompt, "pid": os.getpid()}) + "\n")
+    event("turn/started", {"threadId": thread_id, "turn": turn})
+    event("turn/plan/updated", dict(scope, plan=[{"step": "Inspect checkout", "status": "completed"}, {"step": "Implement", "status": "inProgress"}]))
+    event("item/started", dict(scope, item={"id": "progress", "type": "agentMessage", "phase": "commentary", "text": ""}))
+    event("item/agentMessage/delta", dict(scope, itemId="progress", delta="Checking the checkout "))
+    event("item/completed", dict(scope, item={"id": "progress", "type": "agentMessage", "phase": "commentary", "text": "Checking the checkout."}))
+    item = {"id": "command", "type": "commandExecution", "command": "test"}
+    event("item/started", dict(scope, item=item))
+    event("item/commandExecution/outputDelta", dict(scope, itemId="command", delta="Codex <script>untrusted</script> test-machine-"))
+    event("item/commandExecution/outputDelta", dict(scope, itemId="command", delta="secret test-management-secret\n"))
+    if mode == "disconnect":
+        os._exit(9)
+    while not gate.exists():
+        if turn_id in cancelled:
+            turn["status"] = "interrupted"
+            save()
+            event("turn/completed", {"threadId": thread_id, "turn": turn})
+            return
+        time.sleep(0.03)
+    if mode in ("failed", "interrupted"):
+        turn.update(status=mode, error={"message": "mock execution failure"})
+        save()
+        event("turn/completed", {"threadId": thread_id, "turn": turn})
+        return
+    event("item/completed", dict(scope, item={**item, "status": "completed", "exitCode": 0, "durationMs": 25}))
+    if params["sandboxPolicy"]["type"] != "readOnly":
+        feature = Path(params["cwd"]) / "feature.txt"
+        feature.write_text((feature.read_text() if feature.exists() else "") + "feature\n")
+        event("item/completed", dict(scope, item={"id": "patch", "type": "fileChange", "status": "completed", "changes": [{"path": str(feature), "kind": {"type": "add"}, "diff": "@@ -0,0 +1 @@\n+feature\n"}]}))
+        event("turn/diff/updated", dict(scope, diff="diff --git a/feature.txt b/feature.txt\n@@ -0,0 +1 @@\n+feature\n"))
+        result = {"title": "Implement feature", "message": "Implemented and tested.", "status": "ready"}
+    else:
+        result = {"summary": "Reviewed", "findings": []}
+    last = {"inputTokens": 100, "cachedInputTokens": 80, "outputTokens": 20, "reasoningOutputTokens": 0, "totalTokens": 120}
+    total = {k: v * len(thread["thread"]["turns"]) for k, v in last.items()}
+    event("thread/tokenUsage/updated", dict(scope, tokenUsage={"total": total, "last": last}))
+    event("turn/plan/updated", dict(scope, plan=[{"step": "Inspect checkout", "status": "completed"}, {"step": "Implement", "status": "completed"}]))
+    event("item/agentMessage/delta", dict(scope, itemId="message", delta="Final test-registration-secret"))
+    if mode == "waiting":
+        result = {"title": "Question", "message": "Please clarify", "status": "waiting"}
+    text = "not-json" if mode == "malformed" else json.dumps(result)
+    item = {"id": "answer", "type": "agentMessage", "phase": "final_answer", "text": text}
+    if mode != "missing":
+        event("item/completed", dict(scope, item=item))
+    turn.update(status="completed", items=[] if mode == "missing" else [item])
+    save()
+    event("turn/completed", {"threadId": thread_id, "turn": turn})
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    params = request.get("params", {})
+    with rpc_path.open("a") as out:
+        out.write(json.dumps({"pid": os.getpid(), "method": method, "params": params}) + "\n")
+    if method == "initialize":
+        reply(request, {"userAgent": "agent-worker-service/0.180.0"})
+    elif method == "initialized":
+        pass
+    elif method == "config/read":
+        reply(request, {"config": {"model": "default-model", "model_reasoning_effort": "medium"}})
+    elif method == "model/list":
+        reply(request, {"data": [{"model": "default-model", "isDefault": True, "defaultReasoningEffort": "medium"},
+                                 {"model": "next-model", "defaultReasoningEffort": "high"}]})
+    elif method == "account/read":
+        reply(request, {"account": {"type": "chatgpt", "planType": "plus", "email": "private@example.test"}, "requiresOpenaiAuth": True})
+    elif method == "account/rateLimits/read":
+        reply(request, {"rateLimits": {"limitId": "codex", "primary": {"usedPercent": 10, "windowDurationMins": 300, "resetsAt": 2000000000}}})
+    elif method in ("thread/start", "thread/resume"):
+        thread_id = params.get("threadId") or str(uuid.uuid4())
+        thread = threads.setdefault(thread_id, {"thread": {"id": thread_id, "turns": [], "cwd": params["cwd"], "status": {"type": "idle"}}})
+        thread.setdefault("model", params.get("model") or "default-model")
+        thread.setdefault("reasoningEffort", params["config"].get("model_reasoning_effort", "medium"))
+        thread.update(cwd=params["cwd"], approvalPolicy=params["approvalPolicy"], sandbox={"type": {
+                          "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess"}[params["sandbox"]], "networkAccess": False, "excludeSlashTmp": True, "excludeTmpdirEnvVar": True})
+        save()
+        reply(request, thread)
+    elif method == "thread/read":
+        if params["threadId"] in threads:
+            reply(request, {"thread": threads[params["threadId"]]["thread"]})
+        else:
+            send({"id": request["id"], "error": {"code": -32600, "message": "Thread unavailable"}})
+    elif method == "thread/turns/list":
+        reply(request, {"data": threads[params["threadId"]]["thread"]["turns"][-1:]})
+    elif method == "turn/start":
+        thread_id = params["threadId"]
+        turn_id = str(uuid.uuid4())
+        turn = {"id": turn_id, "status": "inProgress", "items": [], "clientTurnId": params.get("clientUserMessageId")}
+        threads[thread_id]["thread"]["turns"].append(turn)
+        save()
+        if '"test_mode": "lost_response"' in params["input"][0]["text"]:
+            # The server accepted and completed the turn but its response was lost.
+            turn["status"] = "completed"
+            save()
+            os._exit(9)
+        reply(request, {"turn": turn})
+        threading.Thread(target=run_turn, args=(params, thread_id, turn_id), daemon=True).start()
+    elif method == "turn/interrupt":
+        cancelled.add(params["turnId"])
+        reply(request, {})
+    else:
+        reply(request, {})
+"""
 
 def setup_paths(root: Path, *, unrestricted=True) -> Paths:
     paths = Paths(root)
@@ -139,6 +247,14 @@ def test_registration_run_restart_recover_followup_and_browser(service_paths, fa
             assert dashboard.status_code == detail.status_code == 200
             status = client.get("/api/v1/status", headers=AUTH).json()
             assert status["active_job"] == job["id"] and status["phase"] == "job execution"
+            assert status["app_server"]["state"] == "connected"
+            def active_turn():
+                turns = client.get("/api/v1/status", headers=AUTH).json()["app_server"]["active_turns"]
+                return next((turn for turn in turns if turn["turn_id"]), None)
+            active = wait_for(active_turn)
+            assert active["job_id"] == job["id"] and active["thread_id"]
+            assert client.get("/api/v1/account", headers=AUTH).json()["account"] == {"type": "chatgpt", "planType": "plus"}
+            assert client.get("/api/v1/account", headers=REGISTER).status_code == 401
             assert "unsafe</script>" not in detail.text
             assert job["title"] == "<script>unsafe</script>"
             configuration = job["execution"]["configuration"]
@@ -150,6 +266,7 @@ def test_registration_run_restart_recover_followup_and_browser(service_paths, fa
             assert MACHINE not in detail.text and MANAGEMENT not in detail.text
             raw_log = (service_paths.state / "runs" / str(job["id"]) / "codex.log").read_text()
             assert MACHINE not in raw_log and MANAGEMENT not in raw_log
+            assert "test-machine-" not in raw_log
             assert "[redacted]" in raw_log
             for url in ("/jobs", "/repositories", "/settings", "/static/theme.js"):
                 assert client.get(url, auth=("admin", MANAGEMENT)).status_code == 200
@@ -170,6 +287,8 @@ def test_registration_run_restart_recover_followup_and_browser(service_paths, fa
         assert details["pull_url"].endswith("/pull/2")
         attempt = details["execution"]["attempts"][0]
         assert attempt["model"] == "Codex default"
+        assert attempt["effective_model"] == "default-model"
+        assert attempt["thread_id"] == active["thread_id"] and attempt["turn_id"] == active["turn_id"]
         assert attempt["usage"]["total_tokens"] == 120
         assert attempt["account_changes"]["codex"]["300"] == 0
         assert [event["state"] for event in details["transitions"]] == ["queued", "running", "review"]
@@ -210,8 +329,8 @@ def test_registration_run_restart_recover_followup_and_browser(service_paths, fa
         time.sleep(1.2)
         assert len(trace.read_text().splitlines()) == 2
         second = json.loads(trace.read_text().splitlines()[1])
-        assert "next-model" in second["args"]
-        assert 'model_reasoning_effort="high"' in second["args"]
+        assert second["params"]["model"] == "next-model"
+        assert second["params"]["effort"] == "high"
         assert "Please extend the feature" in second["prompt"]
         assert len(github.comments[1]) == 3
         assert sum(path == "repos/owner/project/pulls" for path, _ in github.posts) == 1
@@ -254,6 +373,8 @@ def test_lost_pr_response_retry_reuses_completed_result(service_paths, fake_code
         admit(client)
         failed = wait_for(lambda: state(client, "failed"))
         monkeypatch.setattr(github, "api", api)
+        client.app.state.runtime.codex.close()
+        assert client.get("/api/v1/status", headers=AUTH).json()["app_server"]["state"] == "unavailable"
         assert client.post(f"/api/v1/jobs/{failed['id']}/retries", headers=AUTH).status_code == 202
         wait_for(lambda: state(client, "review"))
         assert len(trace.read_text().splitlines()) == 1
@@ -573,7 +694,7 @@ def test_lost_review_response_recovers_consumed_request(service_paths, fake_code
         assert github.published[0]["commit_id"] == github.request["head"]["sha"]
         attempts = trace.read_text().splitlines()
         assert len(attempts) == 1
-        assert "read-only" in json.loads(attempts[0])["args"]
+        assert json.loads(attempts[0])["params"]["sandboxPolicy"]["type"] == "readOnly"
 
 def test_browser_routes_and_packaged_assets(service_paths: Paths) -> None:
     with connect(service_paths, FakeGitHub()) as client:
@@ -712,9 +833,9 @@ def test_issue_label_configuration_dashboard_and_recovery(service_paths, fake_co
         github.issue.update(updated_at="2026-12-25T13:00:00Z", comments=2)
         client.post("/api/v1/polls", headers=AUTH)
         done = wait_for(lambda: state(client, "review"))
-        args = json.loads(trace.read_text().splitlines()[0])["args"]
-        assert args[args.index("--model") + 1] == "new-model"
-        assert args[args.index("-c") + 1] == 'model_reasoning_effort="high"'
+        params = json.loads(trace.read_text().splitlines()[0])["params"]
+        assert params["model"] == "new-model"
+        assert params["effort"] == "high"
         configuration = done["execution"]["configuration"]
         assert configuration["model"]["value"] == "new-model"
         assert configuration["reasoning_effort"]["value"] == "high"

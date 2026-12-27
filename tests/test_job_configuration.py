@@ -27,20 +27,19 @@ def test_invalid_labels(labels):
 
 @pytest.mark.parametrize("diagnostic", ["The model is not supported with this account", "Unknown model xyz", "Invalid reasoning effort"])
 def test_cli_rejects_configuration(tmp_path: Path, monkeypatch, diagnostic):
-    monkeypatch.setattr(executor, "account_snapshot", lambda: None)
-    calls = []
+    from unittest.mock import Mock
+    from agent_worker_service.codex_app_server import RequestRejected
 
-    def run(args, **kwargs):
-        calls.append(args)
-        kwargs["stderr_line"](diagnostic)
-        return 1
-
-    monkeypatch.setattr(executor, "run_process", run)
+    client = Mock()
+    client.request.side_effect = RequestRejected("thread/start", {"code": -32600, "message": diagnostic})
+    monkeypatch.setattr("agent_worker_service.codex_conversation.account_snapshot", lambda client: None)
     with pytest.raises(job_configuration.InvalidJobConfiguration):
-        executor.run_codex(tmp_path, {}, tmp_path / "run", "manager", model="model-new", reasoning_effort="high")
-    assert len(calls) == 1
-    assert calls[0][calls[0].index("--model") + 1] == "model-new"
-    assert calls[0][calls[0].index("-c") + 1] == 'model_reasoning_effort="high"'
+        executor.run_codex(tmp_path, {}, tmp_path / "run", "manager", model="model-new",
+                           reasoning_effort="high", client=client)
+    method, params = client.request.call_args.args
+    assert method == "thread/start"
+    assert params["model"] == "model-new"
+    assert params["config"]["model_reasoning_effort"] == "high"
 
 
 def test_ordinary_failure_is_not_configuration_error():

@@ -52,7 +52,9 @@ For visual comparisons see [the migration screenshots](../docs/frontend/README.m
 - `src/api/live.ts` shares a socket across routes. Each resource subscribes to
   the relevant topics, coalesces bursts, serializes reads and cancels work
   on unmount or a URL change. Sync refreshes mounted resources on reconnect.
-  Heartbeats update directly. Codex usage retains its separate minute timer.
+  Heartbeats update directly. App Server connection and active turn changes
+  invalidate worker status. Codex rate-limit notifications invalidate usage,
+  which also retains its separate minute timer.
 - `src/pages/` holds workflow views. Job filters and offsets live in the URL.
   Settings track a draft and its original desired values separately from the
   latest configuration. Save sends only changed fields. A changed baseline
@@ -60,6 +62,20 @@ For visual comparisons see [the migration screenshots](../docs/frontend/README.m
 - `src/components/` holds shared controls and the bounded incremental log
   viewer. Log data is appended as text using the server cursor. The viewer
   preserves the scroll position while older output is being inspected.
+- `src/api/activity.ts` maintains a bounded live timeline using the attempt
+  and revision cursor from the activity endpoint. It subscribes to scoped
+  activity invalidations and syncs on reconnect. `Activity.tsx` renders the
+  implementation plan, expandable activity entries and captured diffs, and
+  `Statistics.tsx` shows attempt measurements and account-wide usage changes.
+  Agent messages use React Markdown with HTML and remote image rendering
+  disabled. The Activity, Changes, Statistics and Raw Logs tabs retain their
+  view state during updates. Earlier timeline pages use sequence cursors;
+  the dashboard requests a summary without downloading timeline entries.
+
+For reproducible screenshots of structured activity, run
+`AWS_CAPTURE_ACTIVITY_SCREENSHOTS=1 npm test -- --grep 'capture rendered activity views'`
+after building the packaged frontend. The fixture uses synthetic job activity
+and requires no live model or GitHub traffic.
 
 FastAPI serves the entry point on browser routes. Production uses the files
 included by setuptools in both wheels and source distributions. A pipx Git

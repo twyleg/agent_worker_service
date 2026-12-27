@@ -63,6 +63,14 @@ export interface Status {
   reconciliation_operation: string | null
   reconciliation_repository: string | null
   rate_limited_until: number
+  app_server?: {
+    state: string
+    version: string | null
+    last_error: string
+    uptime_seconds: number | null
+    started_at?: number | null
+    active_turns: { thread_id: string; turn_id: string | null; job_id: number | null }[]
+  }
   rate_limit?: { remaining: number; limit: number; reset: number } | null
 }
 interface WindowLimit {
@@ -111,6 +119,24 @@ interface Option {
   requested: string[]
   source: string
 }
+export interface ExecutionAttempt {
+  thread_id?: string
+  turn_id?: string
+  model?: string
+  reasoning_effort?: string
+  requested_model?: string | null
+  requested_reasoning_effort?: string | null
+  effective_model?: string
+  effective_reasoning_effort?: string
+  conversation_recovery?: string
+  started_at?: string
+  finished_at?: string
+  duration_seconds?: number
+  state?: string
+  usage_state?: string
+  usage?: Record<string, number> | null
+  account_changes?: Record<string, Record<string, number | null>>
+}
 export interface Details extends Job {
   retryable: boolean
   error: string
@@ -118,12 +144,106 @@ export interface Details extends Job {
   transitions: { recorded_at: number; state: string; error: string }[]
   execution: null | {
     configuration?: { model: Option; reasoning_effort: Option; error?: string }
+    attempts?: ExecutionAttempt[]
     totals: {
       duration_seconds: number | null
       duration_state: string
       tokens: Record<string, { value: number | null; state: string }>
     }
   }
+}
+export interface PlanStep {
+  step: string
+  status: 'pending' | 'in_progress' | 'completed'
+}
+export interface ActivityAttempt {
+  number: number
+  thread_id: string | null
+  turn_id: string | null
+  started_at: number
+  finished_at: number | null
+  status: string
+  last_activity_at?: number
+  recording_incomplete?: boolean
+  plan?: PlanStep[] | null
+  plan_explanation?: string
+}
+export interface ActivityFile {
+  path: string
+  old_path?: string | null
+  kind: string
+  diff: string
+  additions?: number | null
+  deletions?: number | null
+  truncated?: boolean
+  binary?: boolean
+  preexisting?: boolean
+  unchanged_since_start?: boolean
+}
+export interface ActivityEntry {
+  id: string
+  sequence: number
+  revision: number
+  attempt: number
+  thread_id: string | null
+  turn_id: string | null
+  type: 'message' | 'command' | 'file' | 'tool' | 'plan' | 'warning' | 'error' | 'lifecycle'
+  summary: string
+  status: string
+  started_at: number | null
+  completed_at: number | null
+  details: {
+    text?: string
+    preview?: string
+    phase?: string
+    command?: string
+    cwd?: string
+    output?: string
+    exit_code?: number
+    duration_seconds?: number
+    files?: ActivityFile[]
+    files_truncated?: boolean
+    tool?: string
+    server?: string
+    arguments?: string
+    query?: string
+    operation?: string
+    progress?: string
+    error?: string
+    message?: string
+    plan?: PlanStep[]
+    explanation?: string
+  }
+}
+export interface ChangeSummary {
+  attempt: number
+  count: number | null
+  captured_count: number
+  truncated: boolean
+  final: boolean
+  recorded_at: number
+  base_head: string
+  baseline_known: boolean
+  snapshot_error?: string
+}
+export interface ChangeSet extends Partial<ChangeSummary> {
+  recorded: boolean
+  files: ActivityFile[]
+  error?: string
+  source?: 'codex'
+}
+export interface ActivitySnapshot {
+  recorded: boolean
+  attempts: ActivityAttempt[]
+  attempt: ActivityAttempt | null
+  entries: ActivityEntry[]
+  cursor: string
+  reset: boolean
+  more: boolean
+  has_earlier: boolean
+  current: { summary: string; started_at: number | null; updated_at: number } | null
+  changes: ChangeSummary | null
+  error?: string
 }
 export interface Chunk {
   cursor: string

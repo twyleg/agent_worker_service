@@ -13,6 +13,7 @@ from typing import Any
 
 from agent_worker_service.changes import Notify, ignore_change
 from agent_worker_service.config import Identity, Paths
+from agent_worker_service.codex_app_server import CodexAppServerClient, Incompatible
 from agent_worker_service.executor import Executor, LocalExecutor
 from agent_worker_service.git_operations import exclusive
 from agent_worker_service.github_client import GitHub, RateLimitError
@@ -53,6 +54,7 @@ class Runtime:
         self.redactor = Redactor(self.machine_token, self.management_token, self.registration_token)
         self.github = github
         self.executor = executor
+        self.codex: CodexAppServerClient | None = None
         self.lock = threading.RLock()
         self.admission_lock = threading.RLock()
         self.cycle_lock = threading.RLock()
@@ -93,6 +95,8 @@ class Runtime:
             LOGGER.addHandler(self.log_handler)
             LOGGER.setLevel(logging.INFO)
             LOGGER.propagate = False
+            self.codex = CodexAppServerClient(self.redactor, self.codex_changed, cwd=self.paths.state)
+            self.codex.start()
             self.heartbeat = time.time()
             self.thread = threading.Thread(target=self.run, name="github-worker")
             self.access_thread = threading.Thread(target=self.run_access, name="github-access")
@@ -112,12 +116,19 @@ class Runtime:
             self.thread.join()
         if self.access_thread and self.access_thread.ident is not None:
             self.access_thread.join()
+        if self.codex:
+            self.codex.close()
         if self.log_handler:
             LOGGER.removeHandler(self.log_handler)
             self.log_handler.close()
         if self.lease:
             self.lease.__exit__(None, None, None)
             self.lease = None
+
+    def codex_changed(self, topic: str, job_id: int | None = None) -> None:
+        self.notify(topic, job_id)
+        if topic == "worker.changed":
+            self.wake.set()
 
     def beat(self):
         previous_freeze = frozen(self.paths.root)
@@ -312,6 +323,7 @@ class Runtime:
         paused = self.store.paused() or frozen(self.paths.root)
         result.update(
             heartbeat=self.heartbeat,
+            app_server=self.codex.status() if self.codex else {"state": "unavailable"},
             paused=paused and not result.get("active_job"),
             pause_pending=paused and bool(result.get("active_job")),
             poll_requested=self.poll_requested,
@@ -447,7 +459,7 @@ class Runtime:
             github.retry_at = max(getattr(github, "retry_at", 0), queue.setting("rate_retry_at", 0))
             recover_pending = True
             settings = self.store.settings().model_dump()
-            executor = self.executor or LocalExecutor(self.redactor, self.notify)
+            executor = self.executor or LocalExecutor(self.redactor, self.notify, self.codex)
             worker = Worker({**self.identity.model_dump(), **settings, "repositories": []}, github, queue,
                             state=self.paths.state, checkouts=self.paths.checkouts, executor=executor,
                             credential_path=self.paths.machine_token, redactor=self.redactor,
@@ -530,7 +542,8 @@ class Runtime:
                             and not (blocked & {"poll", "responsibility"})
                             and settings == self.store.settings().model_dump()):
                         blocked.update(row["repo"] for row in queue.summary() if not self.allowed(row["repo"]))
-                        job = queue.next(blocked)
+                        execution_available = self.executor is not None or bool(self.codex and self.codex.ready.is_set())
+                        job = queue.next(blocked, execution_available=execution_available)
                         if job:
                             worker.phase = "job execution"
                             worker.active = f"{job['repo']}#{job['issue']}"
@@ -545,6 +558,8 @@ class Runtime:
                             worker.execute(job)
                     except RepositoryRemoved:
                         queue.update(job, "cancelled")
+                    except Incompatible:
+                        queue.update(job, "queued")
                     except RateLimitError as error:
                         queue.update(job, "queued")
                         worker.errors["poll"] = self.redactor.text(str(error))

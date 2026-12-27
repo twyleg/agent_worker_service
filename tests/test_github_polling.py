@@ -418,7 +418,7 @@ def test_issue_label_transfer_blocks_execution_and_publication(
     worker.config["agent_id"] = "dev"
     worker.poll()
 
-    def codex(path: Path, *args: Any) -> dict[str, str]:
+    def codex(path: Path, *args: Any, execution_attempt: int | None = None) -> dict[str, str]:
         (path / "feature.txt").write_text("Feature")
         github.issue["labels"] = labels("assigned_agent:stable")
         return {"status": "ready", "title": "Feature", "message": "Done"}
@@ -439,7 +439,7 @@ def test_transfer_during_publication_stops_remaining_writes(environment: Any, lo
     worker.config["agent_id"] = "dev"
     worker.poll()
 
-    def codex(path: Path, *args: Any) -> dict[str, str]:
+    def codex(path: Path, *args: Any, execution_attempt: int | None = None) -> dict[str, str]:
         (path / "feature.txt").write_text("Feature")
         return {"status": "ready", "title": "Feature", "message": "Done"}
 
@@ -473,7 +473,7 @@ def test_standalone_review_notification_and_label_transfer(review_environment: A
     job = queue.next()
     assert job["kind"] == "review"
 
-    def codex(*args: Any) -> dict[str, Any]:
+    def codex(*args: Any, execution_attempt: int | None = None) -> dict[str, Any]:
         github.request["labels"] = labels("assigned_agent:stable")
         return result()
 
@@ -652,7 +652,7 @@ def test_assignment_failure_after_publication_is_retried_without_reexecution(
 ) -> None:
     github, worker, queue = environment
 
-    def codex(path: Path, *_: Any) -> dict[str, str]:
+    def codex(path: Path, *_: Any, execution_attempt: int | None = None) -> dict[str, str]:
         (path / "feature.txt").write_text("Feature")
         return {"status": "ready", "message": "Done", "title": "Feature"}
 

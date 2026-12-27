@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .codex_process import run_process
+from agent_worker_service.codex_app_server import CodexAppServerClient
 from .redaction import Redactor
 
 if __package__:
@@ -66,7 +65,7 @@ def context(github: Any, config: dict[str, Any], repo: str, pull: dict[str, Any]
     head, base = pull["head"]["sha"], pull["base"]["sha"]
     if not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", sha) for sha in (head, base)):
         raise ValueError("GitHub returned an invalid review commit SHA")
-    return {
+    result = {
         "fingerprint_repository": config.get("original_names", {}).get(repo, repo),
         "kind": "review",
         "repository": repo,
@@ -75,6 +74,12 @@ def context(github: Any, config: dict[str, Any], repo: str, pull: dict[str, Any]
         "base_sha": base,
         "request_id": str(request_id),
     }
+    if pull.get("id") is not None:
+        result["resource_id"] = pull["id"]
+    repository_id = config.get("repository_ids", {}).get(repo)
+    if repository_id is not None:
+        result["repository_id"] = repository_id
+    return result
 
 
 def marker(task: dict[str, Any]) -> str:
@@ -98,13 +103,11 @@ def run_review(
     workdir: Path, task: dict[str, Any], directory: Path, *,
     model: str | None = None, reasoning_effort: str | None = None,
     redactor: Redactor | None = None, log_changed: Callable[[], None] | None = None,
+    client: CodexAppServerClient | None = None,
+    execution_attempt: int | None = None,
 ) -> dict[str, Any]:
-    from .executor import codex_options
+    from agent_worker_service.executor import execute_conversation
 
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    schema, answer = directory / "review-schema.json", directory / "review-answer.json"
-    schema.write_text(json.dumps(SCHEMA))
-    answer.unlink(missing_ok=True)
     prompt = (
         "Review the pull request below for actionable bugs and regressions. You are a reviewer, not an implementer. "
         "Inspect repository context and the complete diff using git diff BASE_SHA...HEAD_SHA. "
@@ -114,26 +117,16 @@ def run_review(
         "Prefer concrete, well-supported defects over style suggestions. Give each finding a concise severity-labelled "
         "explanation, its file path, exact changed line and side (RIGHT for added lines, LEFT for deleted lines). "
         "Limit to 20 findings. The summary should describe the reviewed change and any validation limitations. "
-        "If no actionable issues are found, return an empty findings list and say so without claiming unperformed tests.\n\n" + json.dumps(task, indent=2)
+        "If no actionable issues are found, return an empty findings list and say so without claiming unperformed tests.\n\n"
     )
-    (directory / "review-prompt.txt").write_text(prompt)
-    log_path = directory / "codex.log"
-    log_path.touch(mode=0o600)
-    code = run_process(
-        ["codex", "--sandbox", "read-only", "--ask-for-approval", "never", "exec",
-         *codex_options(model, reasoning_effort), "--output-schema", str(schema),
-         "--output-last-message", str(answer), "-"],
-        cwd=workdir, input=prompt, log_path=log_path, timeout=7200, redactor=redactor, log_changed=log_changed,
-    )
-    if code:
-        raise RuntimeError(f"Codex review exited {code}; see {log_path}")
-    result: dict[str, Any] = json.loads(answer.read_text())
-    validate_result(result)
-    return result
+    return execute_conversation(workdir, dict(task, kind="review"), directory, prompt, SCHEMA, validate_result,
+                                sandbox="read-only", model=model, reasoning_effort=reasoning_effort,
+                                client=client, redactor=redactor, log_changed=log_changed,
+                                execution_attempt=execution_attempt)
 
 
 def validate_result(result: Any) -> None:
-    if not isinstance(result, dict):
+    if not isinstance(result, dict) or set(result) != {"summary", "findings"}:
         raise ValueError("Codex returned an invalid review")
     summary, findings = result.get("summary"), result.get("findings")
     if not isinstance(summary, str) or not summary.strip() or len(summary) > 8000 or not isinstance(findings, list) or len(findings) > 20:
@@ -141,6 +134,7 @@ def validate_result(result: Any) -> None:
     for finding in findings:
         if (
             not isinstance(finding, dict)
+            or set(finding) != {"path", "line", "side", "body"}
             or not isinstance(finding.get("path"), str)
             or type(finding.get("line")) is not int
             or finding["line"] < 1
