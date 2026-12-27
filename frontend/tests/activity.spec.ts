@@ -198,6 +198,26 @@ function fixture(state: Awaited<ReturnType<typeof service>>['state']) {
   })
   state.status.active_job = 1
   state.status.active = 'example/project #9'
+  state.status.execution = {
+    max_concurrent_jobs: 1,
+    active_count: 1,
+    available_slots: 0,
+    active_jobs: [
+      {
+        job_id: 1,
+        repository: 'example/project',
+        issue: 9,
+        kind: 'issue',
+        title: state.job.title,
+        started_at: start,
+        state: 'running',
+        phase: 'executing',
+        model: 'gpt-6.2-sol',
+        reasoning_effort: 'high',
+        current_activity: state.activity.current?.summary ?? null,
+      },
+    ],
+  }
   state.status.phase = 'job execution'
   state.status.app_server.state = 'connected'
   return base
@@ -442,6 +462,105 @@ test('capture rendered activity views', async ({ page }) => {
     'Running pytest tests/test_activity.py',
   )
   await page.screenshot({ path: `${destination}/activity-dashboard-light.png`, fullPage: true })
+})
+
+test('parallel dashboard, scoped activity, settings and drain status', async ({ page }) => {
+  const { state, reads, sockets, send, writes } = await service(page)
+  fixture(state)
+  const execution = state.status.execution
+  const first = execution.active_jobs[0]
+  first.title = 'Add structured execution activity'
+  Object.assign(state.job, { title: first.title })
+  const second = {
+    ...first,
+    job_id: 2,
+    repository: 'example/networking',
+    issue: 17,
+    started_at: first.started_at + 146,
+    title: 'Review VM networking configuration',
+    kind: 'review' as const,
+    reasoning_effort: 'medium',
+    current_activity: null,
+  }
+  const otherActivity = structuredClone(state.activity)
+  otherActivity.current!.summary = 'Checking the network test fixtures'
+  otherActivity.entries = []
+  state.otherJobs.set(2, {
+    job: {
+      ...state.job,
+      id: 2,
+      title: second.title,
+      repo: second.repository,
+      issue: second.issue,
+      kind: second.kind,
+      issue_url: 'https://github.com/example/networking/pull/17',
+    },
+    activity: otherActivity,
+  })
+  state.otherRepositories.push(
+    { ...state.repo, name: second.repository, github_id: 8 },
+    { ...state.repo, name: 'example/automation', github_id: 9 },
+  )
+  Object.assign(execution, { max_concurrent_jobs: 3, active_count: 2, available_slots: 1 })
+  execution.active_jobs.push(second)
+  state.config.desired.max_concurrent_jobs = 3
+  state.total = 2
+  await page.setViewportSize({ width: 1366, height: 950 })
+  await page.goto('/')
+  await expect(page.getByText('2 / 3', { exact: true })).toBeVisible()
+  await expect(page.getByText('1 execution slot available')).toBeVisible()
+  const active = page.getByRole('region', { name: 'Active executions' })
+  const firstRow = active.getByRole('listitem').filter({ hasText: first.title })
+  const secondRow = active.getByRole('listitem').filter({ hasText: second.title })
+  await expect(firstRow).toContainText('Running pytest tests/test_activity.py')
+  await expect(secondRow).toContainText('Checking the network test fixtures')
+  expect(await secondRow.getByRole('link').getAttribute('href')).toBe('/jobs/2')
+
+  const firstReads = reads.filter((path) => path.startsWith('jobs/1/activity')).length
+  otherActivity.current!.summary = 'Running network tests'
+  sockets[0].send(JSON.stringify({ types: ['job.activity.changed'], activity_job_ids: [2] }))
+  await expect(secondRow).toContainText('Running network tests')
+  expect(reads.filter((path) => path.startsWith('jobs/1/activity'))).toHaveLength(firstReads)
+  await sockets[0].close()
+  await expect.poll(() => sockets.length).toBe(2)
+  await expect(secondRow).toContainText('Running network tests')
+
+  if (process.env.AWS_CAPTURE_PARALLEL_SCREENSHOTS === '1') {
+    for (const theme of ['light', 'dark']) {
+      await page.locator(`label[for="theme-${theme}"]`).click()
+      await expect(page.locator('html')).toHaveAttribute('data-bs-theme', theme)
+      await page.screenshot({
+        path: resolve(`../docs/frontend/parallel-dashboard-${theme}.png`),
+        animations: 'disabled',
+      })
+    }
+  }
+
+  await secondRow.getByRole('link').click()
+  await expect(page.getByText(second.title, { exact: true }).first()).toBeVisible()
+  await expect(page.getByText('Running pytest tests/test_activity.py', { exact: true })).toHaveCount(0)
+  await page.getByRole('link', { name: 'Dashboard', exact: true }).click()
+  await page.getByRole('button', { name: 'Pause', exact: true }).click()
+  await expect(page.getByText(/Pause requested. 2 active jobs remain/)).toBeVisible()
+  await page.getByRole('link', { name: 'Settings', exact: true }).click()
+  await page.getByRole('button', { name: 'Codex', exact: true }).click()
+  const limit = page.getByLabel('Maximum concurrent jobs')
+  await expect(limit).toHaveValue('3')
+  await limit.fill('0')
+  await page.getByRole('button', { name: 'Save settings' }).click()
+  expect(writes.filter(({ path }) => path === 'config')).toHaveLength(0)
+  await limit.fill('1')
+  await page.getByRole('button', { name: 'Save settings' }).click()
+  await expect(page.getByText('Settings saved.')).toBeVisible()
+  expect(writes.at(-1)?.body).toEqual({ max_concurrent_jobs: 1 })
+
+  state.software.transaction.stage = 'draining'
+  await page.getByRole('button', { name: 'Software Update' }).click()
+  await expect(page.getByText('2 active jobs remaining')).toBeVisible()
+  execution.active_count = 1
+  execution.active_jobs.shift()
+  send('worker.changed')
+  await expect(page.getByText('1 active job remaining')).toBeVisible()
 })
 
 test('attempt selection keeps activity and changes attached to the chosen execution', async ({

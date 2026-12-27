@@ -8,6 +8,7 @@ export interface Settings {
   agent_id: string | null
   model: string | null
   reasoning_effort: string | null
+  max_concurrent_jobs: number
 }
 export interface Config {
   identity: { manager: string; developer: string; allow_unrestricted: boolean }
@@ -37,6 +38,19 @@ export interface Repository extends ResultInfo {
   reconciliation_error: string
   reconciliation_log: string
 }
+export interface ActiveExecution {
+  job_id: number
+  repository: string
+  issue: number
+  kind: 'issue' | 'review'
+  title: string
+  started_at: number
+  state: string
+  phase: 'preparing' | 'executing' | 'publishing' | 'publication cooldown'
+  model: string | null
+  reasoning_effort: string | null
+  current_activity: string | null
+}
 export interface Status {
   phase: string
   paused: boolean
@@ -45,6 +59,12 @@ export interface Status {
   running: boolean
   active_job: number | null
   active: string | null
+  execution: {
+    max_concurrent_jobs: number
+    active_count: number
+    available_slots: number
+    active_jobs: ActiveExecution[]
+  }
   queue: Record<string, number>
   errors: Record<string, string>
   recent_errors: { id: number; error: string }[]

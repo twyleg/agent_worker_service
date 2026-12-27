@@ -8,12 +8,16 @@ import re
 import sqlite3
 import threading
 import time
+from collections.abc import Callable, Iterator
+from functools import partial
 from logging.handlers import RotatingFileHandler
 from typing import Any
 
+from agent_worker_service.activity import read_activity
 from agent_worker_service.changes import Notify, ignore_change
+from agent_worker_service.codex_app_server import CodexAppServerClient, ExecutionLimitActive, Incompatible, ProtocolError
+from agent_worker_service.codex_conversation import read_record
 from agent_worker_service.config import Identity, Paths
-from agent_worker_service.codex_app_server import CodexAppServerClient, Incompatible
 from agent_worker_service.executor import Executor, LocalExecutor
 from agent_worker_service.git_operations import exclusive
 from agent_worker_service.github_client import GitHub, RateLimitError
@@ -21,11 +25,13 @@ from agent_worker_service.inventory import Inventory
 from agent_worker_service.managed_update import (
     Managed, UpdateError, claim_lock, frozen, managed_directory,
 )
+from agent_worker_service.publication import PublicationGate
 from agent_worker_service.queue import Queue
 from agent_worker_service.redaction import Redactor
+from agent_worker_service.scheduler import ExecutionSlot, JobScheduler
 from agent_worker_service.store import Conflict, Store
 from agent_worker_service.systemd import RUNNING_SOFTWARE
-from agent_worker_service.workflow import RepositoryRemoved, Worker
+from agent_worker_service.workflow import DiscoveryWorker, JobExecution, RepositoryRemoved
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
 
@@ -57,6 +63,7 @@ class Runtime:
         self.codex: CodexAppServerClient | None = None
         self.lock = threading.RLock()
         self.admission_lock = threading.RLock()
+        self.publication_gate = PublicationGate()
         self.cycle_lock = threading.RLock()
         self.access_wake = threading.Event()
         self.inventory_initialized = threading.Event()
@@ -69,20 +76,29 @@ class Runtime:
         self.discovery_requested = True
         self.invitations_requested = True
         self.invitation_lock = threading.RLock()
-        self.worker: Worker | None = None
+        self.worker: DiscoveryWorker | None = None
         self.thread: threading.Thread | None = None
+        self.heartbeat_thread: threading.Thread | None = None
+        self.scheduler_thread: threading.Thread | None = None
+        self.scheduler_wake = threading.Event()
+        self.scheduler = JobScheduler(self.execute_slot, self.slots_changed, self.slot_finished)
+        self.execution_settings: dict[str, Any] | None = None
+        self.execution_generations: dict[str, str] = {}
+        self.blocked: set[str] = set()
+        self.context_locks: dict[str, Any] = {}
+        self.context_locks_guard = threading.Lock()
         self.heartbeat: float | None = None
         self.failure = ""
         self.generations: dict[str, str] = {}
         self.lease = None
         self.log_handler = None
 
-    def start(self):
+    def start(self) -> None:
         self.paths.prepare()
         self.lease = exclusive(self.paths.state / "worker.lock")
         self.lease.__enter__()
         try:
-            self.store = Store(self.paths.database, self.notify)
+            self.store = Store(self.paths.database, self.changed)
             self.inventory = Inventory(self.store, self.identity.model_dump(), self.redactor, self.access_guard)
             if self.github is None:
                 self.github = GitHub(self.machine_token)
@@ -100,22 +116,30 @@ class Runtime:
             self.heartbeat = time.time()
             self.thread = threading.Thread(target=self.run, name="github-worker")
             self.access_thread = threading.Thread(target=self.run_access, name="github-access")
+            self.scheduler_thread = threading.Thread(target=self.schedule, name="job-scheduler")
             self.access_thread.start()
             self.thread.start()
+            self.scheduler_thread.start()
             self.heartbeat_thread = threading.Thread(target=self.beat, name="worker-heartbeat", daemon=True)
             self.heartbeat_thread.start()
         except BaseException:
             self.close()
             raise
 
-    def close(self):
-        self.stopping.set()
+    def close(self) -> None:
+        with self.lock:
+            self.stopping.set()
         self.wake.set()
         self.access_wake.set()
+        self.scheduler_wake.set()
         if self.thread and self.thread.ident is not None:
             self.thread.join()
         if self.access_thread and self.access_thread.ident is not None:
             self.access_thread.join()
+        if self.scheduler_thread and self.scheduler_thread.ident is not None:
+            self.scheduler_thread.join()
+        if self.heartbeat_thread and self.heartbeat_thread.ident is not None:
+            self.heartbeat_thread.join()
         if self.codex:
             self.codex.close()
         if self.log_handler:
@@ -125,10 +149,24 @@ class Runtime:
             self.lease.__exit__(None, None, None)
             self.lease = None
 
-    def codex_changed(self, topic: str, job_id: int | None = None) -> None:
+    def changed(self, topic: str, job_id: int | None = None) -> None:
         self.notify(topic, job_id)
+        if topic in ("jobs.changed", "repositories.changed", "configuration.changed"):
+            self.scheduler_wake.set()
+
+    def codex_changed(self, topic: str, job_id: int | None = None) -> None:
+        self.changed(topic, job_id)
         if topic == "worker.changed":
-            self.wake.set()
+            self.scheduler_wake.set()
+
+    def slots_changed(self) -> None:
+        self.notify("worker.changed")
+        self.scheduler_wake.set()
+
+    def slot_finished(self) -> None:
+        self.slots_changed()
+        self.wake.set()
+        self.access_wake.set()
 
     def beat(self):
         previous_freeze = frozen(self.paths.root)
@@ -144,6 +182,7 @@ class Runtime:
                 previous_freeze = current_freeze
                 self.wake.set()
                 self.access_wake.set()
+                self.scheduler_wake.set()
                 self.notify("worker.changed")
             update = self.update_stamp()
             if update != previous_update:
@@ -174,14 +213,14 @@ class Runtime:
             self.store.request_reconciliation(identifier)
         self.wake.set()
 
-    def reconcile_requested(self, worker: Worker, collected: dict[tuple[str, int], bool],
+    def reconcile_requested(self, worker: DiscoveryWorker, collected: dict[tuple[str, int], bool],
                             checked: set[str], processed_pulls: set[tuple[str, int]]) -> bool:
         if worker.errors.get("responsibility") or getattr(worker.github, "retry_at", 0) > time.time():
             return False
         with claim_lock(self.paths.root), self.admission_lock:
             if frozen(self.paths.root) or self.stopping.is_set():
                 return False
-            record = self.store.claim_reconciliation()
+            record = self.store.claim_reconciliation(self.scheduler.repositories())
         if record is None:
             return False
         repo = record["name"]
@@ -215,16 +254,20 @@ class Runtime:
         with self.lock:
             self.store.pause(value)
             self.wake.set()
+            self.scheduler_wake.set()
 
     def patch(self, changes: dict):
-        with self.invitation_lock, self.lock:
+        authorization = self.change_authorization() if "agent_id" in changes else contextlib.nullcontext()
+        with self.invitation_lock, authorization, self.lock:
             result = self.store.patch(changes)
             if set(changes) & {"invitation_poll_interval", "invitation_manager_enabled", "auto_accept_enabled"}:
                 self.invitations_requested = True
             if "repository_discovery_interval" in changes:
                 self.discovery_requested = True
             self.access_wake.set()
-            self.request_poll()
+            if changes.keys() - {"max_concurrent_jobs"}:
+                self.request_poll()
+            self.wake.set()
             return result
 
     def register(self, repo: str):
@@ -234,7 +277,7 @@ class Runtime:
         return result
 
     def remove(self, repo: str):
-        with self.admission_lock:
+        with self.change_authorization():
             self.store.remove(repo)
         self.request_poll()
 
@@ -243,11 +286,15 @@ class Runtime:
             self.store.retry(job_id)
             self.wake.set()
 
+    def context_guard(self, repo: str):
+        with self.context_locks_guard:
+            return self.context_locks.setdefault(repo, threading.RLock())
+
     def allowed(self, repo: str):
         return self.store.allowed(repo, self.generations.get(repo))
 
     def admission_failed(self, repo: str, state: str, error: str) -> None:
-        with self.admission_lock:
+        with self.change_authorization():
             self.store.admission(repo, self.generations.get(repo), state, self.redactor.text(error))
         self.wake.set()
 
@@ -255,28 +302,158 @@ class Runtime:
         return self.store.unrestricted(repo, self.generations.get(repo))
 
     @contextlib.contextmanager
-    def guard(self, repo: str):
-        # Serialize revocation with each irreversible GitHub write / Git push.
-        # The lock is never held while Codex is running or while collecting context.
-        with self.admission_lock:
-            if not self.allowed(repo):
+    def change_authorization(self) -> Iterator[None]:
+        with self.publication_gate.change_authorization(), self.admission_lock:
+            yield
+
+    @contextlib.contextmanager
+    def guard(self, repo: str, *, allowed: Callable[[str], bool] | None = None,
+              repository_id: int | None = None) -> Iterator[None]:
+        # Concurrent publishers share the gate. Revocation waits for writes
+        # already underway and rechecks apply to every subsequent mutation.
+        with self.publication_gate.publish():
+            if not (allowed or self.allowed)(repo):
                 raise RepositoryRemoved(repo)
-            expected = self.store.repository_identity(repo)
+            expected = repository_id if repository_id is not None else self.store.repository_identity(repo)
             if expected is not None:
                 metadata = self.github.api(f"repos/{repo}")
                 if metadata.get("id") != expected:
                     raise RepositoryRemoved(repo)
             yield
 
+    def publish_schedule(self, worker: DiscoveryWorker) -> None:
+        with self.lock:
+            self.execution_settings = dict(worker.config)
+            self.execution_generations = self.generations
+            self.blocked = set(worker.errors)
+        self.scheduler_wake.set()
+
+    def schedule(self) -> None:
+        queue = Queue(self.paths.database, self.changed, initialize=False)
+        try:
+            while not self.stopping.is_set() and not self.failure:
+                self.scheduler_wake.clear()
+                while self.claim_job(queue):
+                    pass
+                retry_at = max(getattr(self.github, "retry_at", 0), self.codex.execution_retry_at if self.codex else 0)
+                cooldown = max(0, retry_at - time.time())
+                if not self.stopping.is_set():
+                    self.scheduler_wake.wait(min(cooldown, 60) if cooldown else 60)
+        except Exception as error:
+            self.failure = self.redactor.text(str(error))
+            LOGGER.exception("Job scheduler stopped unexpectedly")
+        finally:
+            self.scheduler.drain()
+            queue.db.close()
+            self.notify("worker.changed")
+
+    def claim_job(self, queue: Queue) -> bool:
+        with claim_lock(self.paths.root), self.admission_lock, self.lock:
+            if (self.stopping.is_set() or self.failure or self.store.paused() or frozen(self.paths.root)
+                    or not self.execution_settings or self.blocked & {"poll", "responsibility"}
+                    or getattr(self.github, "retry_at", 0) > time.time()):
+                return False
+            settings = self.store.settings()
+            if settings.agent_id != self.execution_settings["agent_id"]:
+                return False  # Wait for discovery to refresh routing and responsibilities.
+            config = {**self.execution_settings, **settings.model_dump()}
+            available = self.executor is not None or bool(
+                self.codex and self.codex.ready.is_set() and self.codex.execution_retry_at <= time.time()
+            )
+            return self.scheduler.claim(queue, config, self.execution_generations, self.blocked,
+                                        execution_available=available)
+
+    def execute_slot(self, slot: ExecutionSlot) -> None:
+        job = slot.job
+        queue = Queue(self.paths.database, self.changed, initialize=False, execution_only=True)
+        queue.enforce_inventory = True
+        generation = job["generation"]
+        repo = job["repo"]
+
+        def allowed(name: str) -> bool:
+            return (self.store.allowed(name, generation)
+                    and self.store.settings().agent_id == slot.config["agent_id"])
+
+        def unrestricted(name: str) -> bool:
+            return self.store.unrestricted(name, generation)
+
+        def admission_failed(name: str, state: str, error: str) -> None:
+            with self.change_authorization():
+                self.store.admission(name, generation, state, self.redactor.text(error))
+            self.wake.set()
+
+        @contextlib.contextmanager
+        def mutation_guard(name: str, *, cleanup: bool = False) -> Iterator[None]:
+            states = ("cancelled", "superseded") if cleanup else ("running",)
+
+            def publishable(repo: str) -> bool:
+                return (allowed(repo) and queue.state(job["id"]) in states
+                        and (not slot.progress.get("unrestricted") or unrestricted(repo)))
+
+            with self.context_guard(name), self.guard(name, allowed=publishable, repository_id=job["github_id"]):
+                yield
+
+        try:
+            runner = JobExecution(
+                slot.config, self.github, queue, state=self.paths.state, checkouts=self.paths.checkouts,
+                executor=self.executor or LocalExecutor(self.redactor, self.changed, self.codex),
+                credential_path=self.paths.machine_token, redactor=self.redactor,
+                allowed=allowed, mutation_guard=mutation_guard, unrestricted_allowed=unrestricted,
+                cleanup_guard=partial(mutation_guard, cleanup=True),
+                admission_failed=admission_failed, context_guard=self.context_guard,
+                progress=partial(self.scheduler.update, slot),
+            )
+            self.run_slot_workflow(slot, runner, allowed)
+        except RepositoryRemoved:
+            queue.update(job, "cancelled")
+        except (Incompatible, ExecutionLimitActive):
+            queue.update(job, "queued")
+        except Exception as error:
+            queue.update(job, "failed", self.redactor.text(str(error) or type(error).__name__))
+        finally:
+            try:
+                if not allowed(repo):
+                    queue.update(job, "cancelled")
+                with queue.db:
+                    queue.set_setting("rate_retry_at", getattr(self.github, "retry_at", 0))
+            finally:
+                queue.db.close()
+
+    def run_slot_workflow(self, slot: ExecutionSlot, runner: JobExecution,
+                          allowed: Callable[[str], bool]) -> None:
+        job = slot.job
+        queue = runner.queue
+        execute = runner.execute_review if job["kind"] == "review" else runner.execute
+        retry_at = 0.0
+        while allowed(job["repo"]) and queue.state(job["id"]) == "running":
+            remaining = retry_at - time.time()
+            if remaining > 0:
+                time.sleep(min(remaining, 1))
+                continue
+            try:
+                execute(job)
+                return
+            except RateLimitError:
+                cooldown = getattr(self.github, "retry_at", 0)
+                with queue.db:
+                    queue.set_setting("rate_retry_at", cooldown)
+                if not queue.has_result(job):
+                    queue.update(job, "queued")
+                    return
+                # Keep ownership during a publication cooldown so a drain
+                # cannot hand the checkout to another job or installation.
+                self.scheduler.update(slot, phase="publication cooldown")
+                retry_at = max(time.time() + 1, cooldown)
+
     def set_unrestricted(self, repo: str | int, enabled: bool) -> None:
         if enabled and not self.identity.allow_unrestricted:
             raise Conflict("Unrestricted execution is disabled for this instance")
-        with self.admission_lock:
+        with self.change_authorization():
             self.store.set_unrestricted(repo, enabled)
         self.request_poll()
 
     def set_monitoring(self, repo: str | int, enabled: bool) -> None:
-        with self.admission_lock:
+        with self.change_authorization():
             self.store.set_monitoring(repo, enabled)
         self.request_poll()
 
@@ -313,27 +490,73 @@ class Runtime:
         if accepted:
             self.request_repository_refresh()
 
-    def status(self):
+    def active_execution(self, slot: dict[str, Any]) -> dict[str, Any]:
+        job_id = slot["job_id"]
+        directory = self.paths.state / "runs" / str(job_id)
+        state, error, execution = self.store.job_execution(job_id)
+        attempts = execution.get("attempts", [])
+        attempt = attempts[-1] if attempts else {}
+        try:
+            session = read_record(directory / "codex-session.json")
+            telemetry = read_record(directory / "telemetry.json")
+        except (OSError, ValueError, ProtocolError):
+            session = {}
+            telemetry = {}
+        current = None
+        if slot["phase"] == "executing":
+            try:
+                current = read_activity(directory, running=True, limit=0)["current"]
+            except (OSError, sqlite3.Error, ValueError):
+                LOGGER.debug("Could not read live activity for job %s", job_id)
+        return {
+            **{key: value for key, value in slot.items() if key != "unrestricted"},
+            "state": state,
+            "error": error,
+            "model": telemetry.get("effective_model") or attempt.get("effective_model") or slot["model"],
+            "reasoning_effort": telemetry.get("effective_reasoning_effort") or attempt.get("effective_reasoning_effort") or slot["reasoning_effort"],
+            "thread_id": session.get("thread_id"),
+            "turn_id": session.get("turn_id"),
+            "publication_state": execution.get("publication_state"),
+            "current_activity": current["summary"] if current else None,
+        }
+
+    def status(self) -> dict[str, Any]:
         worker = self.worker
         if worker:
             with worker.snapshot_lock:
                 result = dict(worker.snapshot)
         else:
             result = {"phase": "starting", "active_job": None, "errors": {}}
+        slots = self.scheduler.snapshot()
+        active = slots[0] if slots else None
+        settings = self.store.settings()
+        limit = settings.max_concurrent_jobs
         paused = self.store.paused() or frozen(self.paths.root)
+        if result.get("effective_config") is not None:
+            result["effective_config"] = {**result["effective_config"], "max_concurrent_jobs": limit}
+        if slots and result["phase"] == "idle":
+            result["phase"] = "job execution"
         result.update(
+            active_job=active["job_id"] if active else None,
+            active=f"{active['repository']}#{active['issue']}" if active else None,
+            execution={
+                "max_concurrent_jobs": limit,
+                "active_count": len(slots),
+                "available_slots": max(0, limit - len(slots)),
+                "active_jobs": [self.active_execution(slot) for slot in slots],
+            },
             heartbeat=self.heartbeat,
             app_server=self.codex.status() if self.codex else {"state": "unavailable"},
-            paused=paused and not result.get("active_job"),
-            pause_pending=paused and bool(result.get("active_job")),
+            paused=paused and not slots,
+            pause_pending=paused and bool(slots),
             poll_requested=self.poll_requested,
             queue=self.store.counts(),
             recent_errors=self.store.recent_errors(),
-            running=bool(self.thread and self.thread.is_alive() and self.access_thread and self.access_thread.is_alive()),
+            running=self.healthy(),
             pid=os.getpid(),
             software=RUNNING_SOFTWARE,
-            update_quiescent=self.update_quiescent.is_set() and frozen(self.paths.root),
-            desired_config=self.store.settings().model_dump(),
+            update_quiescent=not slots and self.update_quiescent.is_set() and frozen(self.paths.root),
+            desired_config=settings.model_dump(),
             last_repository_discovery=self.inventory.last_discovery(),
         )
         records = self.store.repositories()
@@ -348,17 +571,24 @@ class Runtime:
             "elapsed": max(0, int(time.time() - current["reconciliation_started"])) if current else None,
             "latest": {key: latest[key] for key in ("name", "reconciliation_result", "reconciliation_finished", "reconciliation_result_error")} if latest else None,
         }
-        result["errors"] = dict(result.get("errors", {}), **self.access_errors)
-        if self.failure:
+        with self.lock:
+            access_errors = dict(self.access_errors)
+            failure = self.failure
+        result["errors"] = dict(result.get("errors", {}), **access_errors)
+        if failure:
             result["phase"] = "failed"
-            result["errors"] = dict(result.get("errors", {}), worker=self.failure)
+            result["errors"] = dict(result.get("errors", {}), worker=failure)
         if self.stopping.is_set():
             result["phase"] = "stopping" if result["running"] else "stopped"
         return self.redactor.value(result)
 
-    def active_repository(self) -> str | None:
-        worker = self.worker
-        return worker.active.rsplit("#", 1)[0] if worker and worker.active_job and worker.active else None
+    def healthy(self) -> bool:
+        return not self.failure and all(thread is not None and thread.is_alive() for thread in (
+            self.thread, self.access_thread, self.scheduler_thread,
+        ))
+
+    def active_repositories(self) -> dict[int, str]:
+        return {slot["repository_id"]: slot["repository"] for slot in self.scheduler.snapshot()}
 
     @contextlib.contextmanager
     def access_guard(self):
@@ -372,10 +602,10 @@ class Runtime:
         # Discovery may fetch while an issue poll or Codex execution is active.
         # Only the inventory transaction needs to serialize with issue discovery
         # and job claims; a running job's name migration is deferred.
-        with self.cycle_lock, self.access_guard(), self.admission_lock:
+        with self.cycle_lock, self.access_guard(), self.change_authorization():
             yield
 
-    def refresh_access(self, github: Any, invitations_due: bool, discovery_due: bool) -> bool:
+    def refresh_access(self, github: Any, invitations_due: bool, discovery_due: bool) -> set[int]:
         if invitations_due:
             try:
                 with self.invitation_lock:
@@ -389,17 +619,21 @@ class Runtime:
                                 github, invitation["id"], accept=True, automatic=True,
                                 expected_inviter_id=invitation["inviter_id"]):
                             discovery_due = True
-                self.access_errors.pop("invitations", None)
+                with self.lock:
+                    self.access_errors.pop("invitations", None)
             except (RuntimeError, ValueError, OSError, KeyError, TypeError, sqlite3.Error) as error:
-                self.access_errors["invitations"] = self.redactor.text(str(error))
+                with self.lock:
+                    self.access_errors["invitations"] = self.redactor.text(str(error))
                 LOGGER.warning("Invitation discovery failed: %s", error)
-        deferred = False
+        deferred: set[int] = set()
         if discovery_due:
             try:
-                deferred = self.inventory.discover(github, self.inventory_guard(), self.active_repository)
-                self.access_errors.pop("repository discovery", None)
+                deferred = self.inventory.discover(github, self.inventory_guard(), self.active_repositories)
+                with self.lock:
+                    self.access_errors.pop("repository discovery", None)
             except (RuntimeError, ValueError, OSError, KeyError, TypeError, sqlite3.Error) as error:
-                self.access_errors["repository discovery"] = self.redactor.text(str(error))
+                with self.lock:
+                    self.access_errors["repository discovery"] = self.redactor.text(str(error))
                 LOGGER.warning("Repository discovery failed: %s", error)
             finally:
                 self.inventory_initialized.set()
@@ -410,7 +644,7 @@ class Runtime:
     def run_access(self) -> None:
         github = self.github
         next_discovery = next_invitations = 0.0
-        deferred = False
+        deferred_repositories: set[int] = set()
         try:
             while not self.stopping.is_set():
                 self.access_wake.clear()
@@ -426,7 +660,7 @@ class Runtime:
                 settings = self.store.settings()
                 now = time.monotonic()
                 with self.lock:
-                    discovery_due = self.discovery_requested or now >= next_discovery or (deferred and not self.active_repository())
+                    discovery_due = self.discovery_requested or now >= next_discovery or bool(deferred_repositories - self.scheduler.repositories())
                     invitations_due = self.invitations_requested or now >= next_invitations
                     self.discovery_requested = self.invitations_requested = False
                 if discovery_due:
@@ -434,8 +668,9 @@ class Runtime:
                 if invitations_due:
                     next_invitations = now + settings.invitation_poll_interval
                 if discovery_due or invitations_due:
-                    result = self.refresh_access(github, invitations_due, discovery_due)
-                    deferred = result if discovery_due else deferred or result
+                    deferred = self.refresh_access(github, invitations_due, discovery_due)
+                    if discovery_due or deferred:
+                        deferred_repositories = deferred
                     try:
                         with self.access_guard(), self.store.connection() as db:
                             db.execute("INSERT OR REPLACE INTO polling_state VALUES ('rate_retry_at', ?)",
@@ -445,26 +680,26 @@ class Runtime:
                 delay = max(0.1, min(next_discovery, next_invitations) - time.monotonic())
                 self.access_wake.wait(min(delay, 60))
         except Exception as error:
-            self.access_errors["repository discovery"] = self.redactor.text(str(error))
+            with self.lock:
+                self.access_errors["repository discovery"] = self.redactor.text(str(error))
             LOGGER.exception("Access scheduler stopped unexpectedly")
             self.inventory_initialized.set()
             self.wake.set()
             self.notify("worker.changed")
 
-    def run(self):
-        queue = Queue(self.paths.database, self.notify)
+    def run(self) -> None:
+        queue = Queue(self.paths.database, self.changed, initialize=False)
         queue.enforce_inventory = True
         try:
-            github = self.github if self.github is not None else GitHub(self.machine_token)
-            github.retry_at = max(getattr(github, "retry_at", 0), queue.setting("rate_retry_at", 0))
+            github = self.github
             recover_pending = True
             settings = self.store.settings().model_dump()
-            executor = self.executor or LocalExecutor(self.redactor, self.notify, self.codex)
-            worker = Worker({**self.identity.model_dump(), **settings, "repositories": []}, github, queue,
-                            state=self.paths.state, checkouts=self.paths.checkouts, executor=executor,
+            worker = DiscoveryWorker({**self.identity.model_dump(), **settings, "repositories": []}, github, queue,
+                            state=self.paths.state, checkouts=self.paths.checkouts,
                             credential_path=self.paths.machine_token, redactor=self.redactor,
                             allowed=self.allowed, mutation_guard=self.guard, unrestricted_allowed=self.unrestricted,
-                            admission_failed=self.admission_failed)
+                            admission_failed=self.admission_failed, context_guard=self.context_guard,
+                            eligibility_guard=self.change_authorization)
             self.worker = worker
             worker.publish_status()
             while not self.stopping.is_set():
@@ -472,7 +707,8 @@ class Runtime:
                 with claim_lock(self.paths.root):
                     maintenance = frozen(self.paths.root)
                     if maintenance:
-                        self.update_quiescent.set()
+                        if not self.scheduler.repositories():
+                            self.update_quiescent.set()
                     else:
                         self.update_quiescent.clear()
                         if recover_pending:
@@ -480,7 +716,7 @@ class Runtime:
                             self.store.recover_reconciliations()
                             recover_pending = False
                 if maintenance:
-                    worker.phase = "software update paused"
+                    worker.phase = "software update draining" if self.scheduler.repositories() else "software update paused"
                     worker.publish_status()
                     self.wake.wait(1)
                     continue
@@ -497,10 +733,11 @@ class Runtime:
                             ready = {record["name"]: record["generation"] for record in records
                                      if record["state"] == "ready" and record["github_id"] is not None and not record["blacklisted"]}
                             registered = list(ready)
-                            if (ready != self.generations or registered != worker.config["repositories"]
-                                    or any(worker.config.get(key) != value for key, value in settings.items())):
+                            inventory_changed = ready != self.generations
+                            routing_changed = settings["agent_id"] != worker.config["agent_id"]
+                            if inventory_changed or routing_changed:
                                 self.generations = ready
-                                worker.config.update(settings, repositories=registered,
+                                worker.config.update(repositories=registered,
                                                      original_names={row["name"]: row["original_name"] or row["name"] for row in records},
                                                      repository_ids={row["name"]: row["github_id"] for row in records},
                                                      original_url_names={row["name"]: row["original_url_name"] or row["name"] for row in records},
@@ -509,6 +746,7 @@ class Runtime:
                                 worker.next_responsibility = 0
                                 worker.errors = {key: value for key, value in worker.errors.items()
                                                  if key in registered}
+                            worker.config.update(settings)
                             with self.lock:
                                 manual = self.poll_requested
                                 self.poll_requested = False
@@ -517,7 +755,6 @@ class Runtime:
                         if worker.config["repositories"]:
                             collected, checked, processed_pulls = worker.poll(manual=manual)
                             worker.errors.pop("poll", None)
-                            reconciled = self.reconcile_requested(worker, collected, checked, processed_pulls)
                         else:
                             # Access discovery wakes the worker when eligible
                             # repositories become available.
@@ -533,52 +770,16 @@ class Runtime:
                             self.poll_requested = True
                             self.notify("worker.changed")
 
-                job = None
-                with claim_lock(self.paths.root), self.lock, self.admission_lock:
-                    blocked = set(worker.errors)
-                    if (not self.stopping.is_set() and not self.store.paused()
-                            and not frozen(self.paths.root)
-                            and getattr(github, "retry_at", 0) <= time.time()
-                            and not (blocked & {"poll", "responsibility"})
-                            and settings == self.store.settings().model_dump()):
-                        blocked.update(row["repo"] for row in queue.summary() if not self.allowed(row["repo"]))
-                        execution_available = self.executor is not None or bool(self.codex and self.codex.ready.is_set())
-                        job = queue.next(blocked, execution_available=execution_available)
-                        if job:
-                            worker.phase = "job execution"
-                            worker.active = f"{job['repo']}#{job['issue']}"
-                            worker.active_job = job["id"]
-                            queue.update(job, "running")
-                            worker.publish_status()
-                if job:
-                    try:
-                        if job["kind"] == "review":
-                            worker.execute_review(job)
-                        else:
-                            worker.execute(job)
-                    except RepositoryRemoved:
-                        queue.update(job, "cancelled")
-                    except Incompatible:
-                        queue.update(job, "queued")
-                    except RateLimitError as error:
-                        queue.update(job, "queued")
-                        worker.errors["poll"] = self.redactor.text(str(error))
-                    except Exception as error:
-                        current = queue.db.execute("SELECT state FROM jobs WHERE id=?", (job["id"],)).fetchone()
-                        if current["state"] not in ("cancelled", "superseded"):
-                            queue.update(job, "failed", self.redactor.text(str(error)))
-                    finally:
-                        if not self.allowed(job["repo"]):
-                            queue.update(job, "cancelled")
-                        with self.admission_lock:
-                            worker.active = worker.active_job = None
-                        self.access_wake.set()
-                        worker.phase = "idle"
+                self.publish_schedule(worker)
+                if worker.config["repositories"] and not worker.errors.get("poll"):
+                    with self.cycle_lock:
+                        reconciled = self.reconcile_requested(worker, collected, checked, processed_pulls)
+                    self.publish_schedule(worker)
 
                 with queue.db:
                     queue.set_setting("rate_retry_at", getattr(github, "retry_at", 0))
                 worker.publish_status()
-                if (job or reconciled) and not worker.errors.get("poll") and getattr(github, "retry_at", 0) <= time.time():
+                if reconciled and not worker.errors.get("poll") and getattr(github, "retry_at", 0) <= time.time():
                     continue
                 now = time.time()
                 delay = min(max(0, worker.next_responsibility - time.monotonic()),

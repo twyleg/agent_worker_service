@@ -784,6 +784,7 @@ class Managed:
                 or not status.get("running")
                 or not status.get("update_quiescent")
                 or status.get("active_job") is not None
+                or (status.get("execution") or {}).get("active_count", 0) != 0
                 or (status.get("app_server") or {}).get("active_turns")
                 or not isinstance(running, dict)
             ):
@@ -915,11 +916,12 @@ class Managed:
                     status.get("pid") == int(properties["MainPID"])
                     and bool(status.get("update_quiescent"))
                     and status.get("active_job") is None
+                    and (status.get("execution") or {}).get("active_count", 0) == 0
                     and not (status.get("app_server") or {}).get("active_turns")
                 )
 
             self.wait_for(
-                "active job and publication to finish", drained, seconds=10800
+                "active jobs and publication to finish", drained, seconds=10800
             )
         self.record("stopping")
         self.freeze(block_mutations=True)

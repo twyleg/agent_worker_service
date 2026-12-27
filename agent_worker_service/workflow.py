@@ -1,9 +1,10 @@
-"""Serial GitHub workflow, independent of HTTP."""
+"""GitHub workflow operations shared by discovery and individual executions."""
 from __future__ import annotations
 
 import contextlib
 import json
 import logging
+import re
 import sqlite3
 import subprocess
 import threading
@@ -13,18 +14,19 @@ from html import escape
 from pathlib import Path
 from typing import Any, Callable
 
-from .context import (
+from agent_worker_service.context import (
     branch_name, by_manager, collect_context, eligible_issue, fingerprint,
-    issue_marker, latest_publication, parse_issue_marker, validate_poll_config,
+    is_workflow_pull, issue_marker, latest_publication, parse_issue_marker, validate_poll_config,
 )
-from .executor import Executor, LocalExecutor, validate_result
-from .discovery import Discovery
-from .git_operations import atomic_json, command
-from .github_client import GitHub, RateLimitError
+from agent_worker_service.executor import Executor, LocalExecutor, validate_result
+from agent_worker_service.discovery import Discovery
+from agent_worker_service.git_operations import atomic_json, command
+from agent_worker_service.github_client import GitHub, RateLimitError
 from agent_worker_service.protection import RepositoryAdmissionError, authenticate, check_repository
-from .queue import Queue
-from .redaction import Redactor
-from . import github_review
+from agent_worker_service.queue import Queue
+from agent_worker_service.redaction import Redactor
+from agent_worker_service import github_review
+from agent_worker_service.codex_app_server import ConnectionLost, ExecutionLimitActive
 from agent_worker_service.job_configuration import InvalidJobConfiguration, resolve, validate
 from agent_worker_service.execution_stats import merge_measurement, statistics, utc_now
 
@@ -34,7 +36,7 @@ class RepositoryRemoved(RuntimeError):
     """The repository approval was revoked during an operation."""
 
 
-class Worker(Discovery):
+class WorkflowOperations:
     def __init__(
         self, config: dict[str, Any], github: GitHub, queue: Queue, *,
         state: Path | None = None, checkouts: Path | None = None,
@@ -42,8 +44,12 @@ class Worker(Discovery):
         redactor: Redactor | None = None,
         allowed: Callable[[str], bool] | None = None,
         mutation_guard: Callable[[str], Any] | None = None,
+        cleanup_guard: Callable[[str], Any] | None = None,
         unrestricted_allowed: Callable[[str], bool] | None = None,
         admission_failed: Callable[[str, str, str], None] | None = None,
+        context_guard: Callable[[str], Any] | None = None,
+        eligibility_guard: Callable[[], Any] | None = None,
+        progress: Callable[..., None] | None = None,
     ) -> None:
         validate_poll_config(config)
         self.config, self.github, self.queue = config, github, queue
@@ -54,61 +60,20 @@ class Worker(Discovery):
         self.credential_path = credential_path
         self.allowed = allowed or (lambda repo: True)
         self.mutation_guard = mutation_guard or (lambda repo: contextlib.nullcontext())
+        self.cleanup_guard = cleanup_guard
         self.unrestricted_allowed = unrestricted_allowed
         self.admission_failed = admission_failed
-        self.authenticated = False
-        self.next_responsibility = 0.0
-        self.reconciliation_repository: str | None = None
-        self.reconciliation_operation: str | None = None
-        self.notification_polled_at: float = queue.setting("notification_polled_at", 0.0)
-        self.notification_minimum: int = queue.setting("notification_minimum", 0)
-        self.phase = "idle"
+        self.context_guard = context_guard or (lambda repo: contextlib.nullcontext())
+        self.eligibility_guard = eligibility_guard or contextlib.nullcontext
+        self.progress = progress or (lambda **fields: None)
         self.errors: dict[str, str] = {}
-        self.active: str | None = None
-        self.active_job: int | None = None
-        self.last_poll: float | None = queue.setting("last_poll")
-        self.snapshot_lock = threading.Lock()
-        self.snapshot: dict[str, Any] = {}
-
-    def publish_status(self) -> None:
-        now = time.time()
-        monotonic = time.monotonic()
-        next_responsibility = now + max(0, self.next_responsibility - monotonic)
-        next_notification = max(now, self.notification_polled_at + self.notification_interval)
-        next_poll = max(getattr(self.github, "retry_at", 0), min(next_responsibility, next_notification))
-        with self.snapshot_lock:
-            previous = self.snapshot
-            self.snapshot = self.redactor.value({
-                "active": self.active,
-                "active_job": self.active_job,
-                "errors": self.errors.copy(),
-                "last_poll": self.last_poll,
-                "developer": self.config["developer"],
-                "agent_id": self.config.get("agent_id"),
-                "responsibility_interval": self.config["interval"],
-                "notification_interval": self.notification_interval,
-                "reconciliation_repository": self.reconciliation_repository,
-                "reconciliation_operation": self.reconciliation_operation,
-                "phase": self.phase,
-                "repositories": list(self.config["repositories"]),
-                "rate_limit": getattr(self.github, "rate_limits", None),
-                "rate_limited_until": getattr(self.github, "retry_at", 0),
-                "next_poll": next_poll if self.config["repositories"] else None,
-                "next_responsibility": next_responsibility if self.config["repositories"] else None,
-                "next_notification": next_notification if self.config["repositories"] else None,
-                "effective_config": {key: self.config.get(key) for key in ("interval", "notification_overlap", "agent_id", "model", "reasoning_effort", "repository_discovery_interval", "invitation_poll_interval", "invitation_manager_enabled", "auto_accept_enabled")},
-            })
-
-        if self.snapshot != previous:
-            self.queue.notify("worker.changed")
-        if self.snapshot.get("effective_config") != previous.get("effective_config"):
-            self.queue.notify("configuration.changed")
 
     def repository_allowed(self, repo: str) -> bool:
         return repo in self.config["repositories"] and self.allowed(repo)
 
-    def write(self, repo: str, path: str, method: str, body: dict | None = None) -> Any:
-        with self.mutation_guard(repo):
+    def write(self, repo: str, path: str, method: str, body: dict | None = None, *,
+              guard: Callable[[str], Any] | None = None) -> Any:
+        with (guard or self.mutation_guard)(repo):
             if not self.repository_allowed(repo):
                 raise RepositoryRemoved(repo)
             return self.github.api(path, method, body)
@@ -146,6 +111,43 @@ class Worker(Discovery):
             return True
         return remote == expected
 
+    def workflow_issue(self, repo: str, pull: dict[str, Any]) -> int | None:
+        head = pull.get("head") or {}
+        branch = re.fullmatch(r"agent-worker/issue-(\d+)", head.get("ref", ""))
+        if branch and is_workflow_pull(self.config, repo, pull, int(branch[1])):
+            return int(branch[1])
+        return None
+
+    def ensure_workflow_assignment(self, repo: str, pull: dict[str, Any], *, strict: bool = False) -> None:
+        """Extend discovery coverage independently of job publication."""
+        developer = self.config["developer"].lower()
+        number = pull["number"]
+        try:
+            issue = self.workflow_issue(repo, pull)
+            if not self.repository_allowed(repo) or issue is None or pull["state"] != "open":
+                return
+            if developer in [user["login"].lower() for user in pull.get("assignees", [])]:
+                return
+            # Recheck the PR and issue before writing, including instance routing.
+            current = self.github.api(f"repos/{repo}/pulls/{number}")
+            if current["state"] != "open" or self.workflow_issue(repo, current) != issue:
+                return
+            if developer in [user["login"].lower() for user in current.get("assignees", [])]:
+                return
+            if not eligible_issue(self.config, self.github.api(f"repos/{repo}/issues/{issue}")):
+                return
+            self.write(repo, f"repos/{repo}/issues/{number}/assignees", "POST", {"assignees": [self.config["developer"]]})
+            verified = self.github.api(f"repos/{repo}/pulls/{number}")
+            if developer not in [user["login"].lower() for user in verified.get("assignees", [])]:
+                raise RuntimeError("Developer assignment was not confirmed by GitHub")
+            LOGGER.info("Assigned @%s to workflow PR %s#%s", developer, repo, number)
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
+            if strict:
+                raise
+            LOGGER.warning("Workflow PR %s#%s assignment failed; use manual reconciliation to retry: %s", repo, number, error)
+
+
+class JobExecution(WorkflowOperations):
     def current_context(self, job: sqlite3.Row) -> dict[str, Any] | None:
         repo, number = job["repo"], job["issue"]
         if not self.repository_allowed(repo):
@@ -172,6 +174,12 @@ class Worker(Discovery):
         return False
 
     def refresh_issue(self, job: sqlite3.Row) -> dict[str, Any] | None:
+        with self.context_guard(job["repo"]):
+            if self.queue.execution_only and self.queue.state(job["id"]) != "running":
+                return None
+            return self.collect_current_issue(job)
+
+    def collect_current_issue(self, job: sqlite3.Row) -> dict[str, Any] | None:
         try:
             context = self.current_context(job)
         except RateLimitError:
@@ -188,7 +196,8 @@ class Worker(Discovery):
         if context is None:
             self.queue.update(job, "cancelled")
             return None
-        self.queue.enqueue(context)
+        expected = job["id"] if self.queue.execution_only else None
+        self.queue.enqueue(context, expected_job=expected)
         current = self.queue.db.execute(
             "SELECT id, state FROM jobs WHERE repo=? AND issue=? AND kind='issue' ORDER BY id DESC LIMIT 1", (job["repo"], job["issue"])
         ).fetchone()
@@ -247,6 +256,7 @@ class Worker(Discovery):
         body = self.redactor.text(body) + "\n\n" + marker
         if final_marker:
             body += "\n\n" + final_marker
+        cleanup = self.cleanup_guard if state in ("cancelled", "superseded") and not final_marker else None
         if matches:
             existing_final = parse_issue_marker(matches[0].get("body") or "")
             if existing_final and not final_marker:
@@ -255,8 +265,11 @@ class Worker(Discovery):
                 return True
             identifier = matches[0]["id"]
             if matches[0]["body"] != body:
-                self.write(repo, f"repos/{repo}/issues/{number}/comments/{identifier}", "PATCH", {"body": body})
+                self.write(repo, f"repos/{repo}/issues/{number}/comments/{identifier}",
+                           "PATCH", {"body": body}, guard=cleanup)
         else:
+            if cleanup is not None:
+                return False  # Cleanup only updates the existing, marker-verified lifecycle comment.
             comment = self.write(repo, f"repos/{repo}/issues/{number}/comments", "POST", {"body": body})
             identifier = comment["id"]
         data.update(comment_id=identifier, publication_state=state)
@@ -266,9 +279,9 @@ class Worker(Discovery):
     def execute(self, job: sqlite3.Row) -> None:
         try:
             self.execute_issue(job)
-        except RateLimitError:
+        except (RateLimitError, ExecutionLimitActive):
             raise
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, ConnectionLost):
             self.finish_incomplete_lifecycle(job, "interrupted")
             raise
         except RepositoryRemoved:
@@ -366,6 +379,7 @@ class Worker(Discovery):
             return
         branch, base = branch_name(number), metadata["default_branch"]
         path = self.checkout_path(repo, f"issue-{number}")
+        self.progress(checkout=str(path))
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
             LOGGER.info("Job=%s cloning repository=%s into %s", job["id"], repo, path)
@@ -414,8 +428,6 @@ class Worker(Discovery):
                 return
             LOGGER.info("Job=%s starting Codex; output=%s", job["id"], directory / "codex.log")
             config = dict(self.config)
-            if self.unrestricted_allowed is not None:
-                config["repository_unrestricted"] = self.unrestricted_allowed(repo)
             for field in ("model", "reasoning_effort"):
                 config[field] = configuration[field]["value"]
             data = self.queue.execution(job["id"])
@@ -439,6 +451,14 @@ class Worker(Discovery):
             self.queue.save_execution(job["id"], self.redactor.value(data))
             execution_started = time.monotonic()
             try:
+                if not self.repository_allowed(repo) or (
+                    self.queue.execution_only and self.queue.state(job["id"]) != "running"
+                ):
+                    raise RepositoryRemoved(repo)
+                if self.unrestricted_allowed is not None:
+                    config["repository_unrestricted"] = self.unrestricted_allowed(repo)
+                self.progress(phase="executing", model=attempt["model"], reasoning_effort=attempt["reasoning_effort"],
+                              unrestricted=config.get("repository_unrestricted", False))
                 result = self.redactor.value(self.executor.issue(path, context, directory, config))
                 validate_result(result)
                 atomic_json(saved_result, result)
@@ -448,7 +468,7 @@ class Worker(Discovery):
                 attempt["state"] = "failed"
                 configuration["error"] = str(error)
                 data["configuration"] = configuration
-            except subprocess.TimeoutExpired:
+            except (subprocess.TimeoutExpired, ConnectionLost, ExecutionLimitActive):
                 attempt["state"] = "interrupted"
                 raise
             except Exception:
@@ -462,6 +482,7 @@ class Worker(Discovery):
                 self.reject_configuration(job, configuration, configuration["error"])
                 return
             LOGGER.info("Job=%s Codex finished: result=%s elapsed=%.1fs", job["id"], result["status"], time.monotonic() - started)
+        self.progress(phase="publishing")
         # Revalidate assignment, PR lifecycle and protections after a long run.
         LOGGER.info("Job=%s rechecking assignment, feedback and branch protection before publication", job["id"])
         if not self.repository_allowed(repo):
@@ -532,9 +553,9 @@ class Worker(Discovery):
             if self.config["manager"].lower() not in [user["login"].lower() for user in current_pull.get("requested_reviewers", [])]:
                 self.write(repo, f"repos/{repo}/pulls/{pull['number']}/requested_reviewers", "POST", {"reviewers": [self.config["manager"]]})
             if self.reply(job, number, f"Ready for review: {pull['html_url']}\n\n{result['message']}", "review", dict(latest, pull_request=pull)):
-                self.queue.update(job, "review")
                 if created:
                     self.ensure_workflow_assignment(repo, pull)
+                self.queue.update(job, "review")
         else:
             LOGGER.info("Job=%s has no code changes to publish; posting result to issue", job["id"])
             if self.reply(job, number, result["message"], "done", latest):
@@ -543,7 +564,6 @@ class Worker(Discovery):
     def execute_review(self, job: sqlite3.Row) -> None:
         repo, number = job["repo"], job["issue"]
         task = json.loads(job["context"])
-        marker = github_review.marker(task)
         authenticate(self.github, self.config)
         if not self.repository_allowed(repo):
             self.queue.update(job, "cancelled")
@@ -563,6 +583,7 @@ class Worker(Discovery):
             self.queue.enqueue(current)
             return
         path = self.checkout_path(repo, f"review-pr-{number}")
+        self.progress(checkout=str(path))
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
             LOGGER.info("Review job=%s cloning repository=%s", job["id"], repo)
@@ -626,7 +647,13 @@ class Worker(Discovery):
             data.setdefault("attempts", []).append(attempt)
             config["execution_attempt"] = len(data["attempts"])
             self.queue.save_execution(job["id"], self.redactor.value(data))
+            execution_started = time.monotonic()
             try:
+                if not self.repository_allowed(repo) or (
+                    self.queue.execution_only and self.queue.state(job["id"]) != "running"
+                ):
+                    raise RepositoryRemoved(repo)
+                self.progress(phase="executing", model=attempt["model"], reasoning_effort=attempt["reasoning_effort"])
                 result = self.redactor.value(self.executor.review(path, review_task, directory, config))
                 github_review.validate_result(result)
                 atomic_json(saved, result)
@@ -636,18 +663,25 @@ class Worker(Discovery):
                 attempt["state"] = "failed"
                 configuration["error"] = str(error)
                 raise
-            except subprocess.TimeoutExpired:
+            except (subprocess.TimeoutExpired, ConnectionLost, ExecutionLimitActive):
                 attempt["state"] = "interrupted"
                 raise
             except Exception:
                 attempt["state"] = "failed"
                 raise
             finally:
-                attempt["finished_at"] = utc_now()
+                attempt.update(finished_at=utc_now(), duration_seconds=time.monotonic() - execution_started)
                 merge_measurement(attempt, telemetry)
                 self.queue.save_execution(job["id"], self.redactor.value(data))
+        self.progress(phase="publishing")
         if self.git("git", "status", "--porcelain", cwd=path) or self.git("git", "rev-parse", "HEAD", cwd=path) != task["head_sha"]:
             raise RuntimeError("Review changed the checkout; refusing publication")
+        with self.context_guard(repo):
+            self.publish_review(job, task, result, files)
+
+    def publish_review(self, job: sqlite3.Row, task: dict[str, Any], result: dict[str, Any],
+                       files: list[dict[str, Any]]) -> None:
+        repo, number = job["repo"], job["issue"]
         if not self.repository_allowed(repo):
             self.queue.update(job, "cancelled")
             return
@@ -662,7 +696,7 @@ class Worker(Discovery):
             self.queue.enqueue(latest)
             return
         summary, comments = github_review.publication(result, files)
-        body = summary + f"\n\nReviewed commit `{task['head_sha']}`.\n\n" + marker
+        body = summary + f"\n\nReviewed commit `{task['head_sha']}`.\n\n" + github_review.marker(task)
         LOGGER.info("Review job=%s publishing COMMENT review for PR=%s#%s inline_findings=%s", job["id"], repo, number, len(comments))
         # A successful review may consume the review request even if the
         # response is lost. Persist a targeted marker check before publishing.
@@ -672,3 +706,55 @@ class Worker(Discovery):
         self.queue.update(job, "reviewed")
         with self.queue.db:
             self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind='pull'", (repo, number))
+
+
+class DiscoveryWorker(Discovery, WorkflowOperations):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.authenticated = False
+        self.next_responsibility = 0.0
+        self.reconciliation_repository: str | None = None
+        self.reconciliation_operation: str | None = None
+        self.notification_polled_at: float = self.queue.setting("notification_polled_at", 0.0)
+        self.notification_minimum: int = self.queue.setting("notification_minimum", 0)
+        self.phase = "idle"
+        self.last_poll: float | None = self.queue.setting("last_poll")
+        self.snapshot_lock = threading.Lock()
+        self.snapshot: dict[str, Any] = {}
+
+    def publish_status(self) -> None:
+        now = time.time()
+        monotonic = time.monotonic()
+        next_responsibility = now + max(0, self.next_responsibility - monotonic)
+        next_notification = max(now, self.notification_polled_at + self.notification_interval)
+        next_poll = max(getattr(self.github, "retry_at", 0), min(next_responsibility, next_notification))
+        with self.snapshot_lock:
+            previous = self.snapshot
+            self.snapshot = self.redactor.value({
+                "errors": self.errors.copy(),
+                "last_poll": self.last_poll,
+                "developer": self.config["developer"],
+                "agent_id": self.config.get("agent_id"),
+                "responsibility_interval": self.config["interval"],
+                "notification_interval": self.notification_interval,
+                "reconciliation_repository": self.reconciliation_repository,
+                "reconciliation_operation": self.reconciliation_operation,
+                "phase": self.phase,
+                "repositories": list(self.config["repositories"]),
+                "rate_limit": getattr(self.github, "rate_limits", None),
+                "rate_limited_until": getattr(self.github, "retry_at", 0),
+                "next_poll": next_poll if self.config["repositories"] else None,
+                "next_responsibility": next_responsibility if self.config["repositories"] else None,
+                "next_notification": next_notification if self.config["repositories"] else None,
+                "effective_config": {key: self.config.get(key) for key in ("interval", "notification_overlap", "agent_id", "model", "reasoning_effort", "max_concurrent_jobs", "repository_discovery_interval", "invitation_poll_interval", "invitation_manager_enabled", "auto_accept_enabled")},
+            })
+
+        if self.snapshot != previous:
+            self.queue.notify("worker.changed")
+        if self.snapshot.get("effective_config") != previous.get("effective_config"):
+            self.queue.notify("configuration.changed")
+
+
+
+class Worker(DiscoveryWorker, JobExecution):
+    """Synchronous workflow entry point for standalone discovery and execution."""

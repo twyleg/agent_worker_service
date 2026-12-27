@@ -5,6 +5,7 @@ import contextlib
 import json
 import logging
 import sqlite3
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -17,14 +18,19 @@ from agent_worker_service.execution_stats import merge_measurement
 LOGGER = logging.getLogger("agent_worker_service.workflow")
 
 class Queue:
-    def __init__(self, path: Path, notify: Notify = ignore_change) -> None:
+    def __init__(self, path: Path, notify: Notify = ignore_change, *, initialize: bool = True,
+                 execution_only: bool = False) -> None:
         self.notify = notify
         self.enforce_inventory = False
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.execution_only = execution_only
+        if initialize:
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = path
         self.db = sqlite3.connect(path, timeout=5)
-        self.db.execute("PRAGMA journal_mode=WAL")
         self.db.row_factory = sqlite3.Row
+        if not initialize:
+            return
+        self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, repo TEXT, issue INTEGER, fingerprint TEXT, "
             "context TEXT, state TEXT, error TEXT DEFAULT '', kind TEXT NOT NULL DEFAULT 'issue')"
@@ -85,7 +91,10 @@ class Queue:
 
     def recover_running(self, redactor: Redactor | None = None) -> int:
         with self.job_changes():
-            for row in self.db.execute("SELECT id, kind, execution FROM jobs WHERE state='running' AND execution IS NOT NULL"):
+            for row in self.db.execute(
+                "SELECT id, kind, state, execution FROM jobs WHERE execution IS NOT NULL "
+                "AND json_extract(execution, '$.attempts[#-1].state')='running'"
+            ).fetchall():
                 data = json.loads(row["execution"])
                 attempts = data.get("attempts", [])
                 if attempts and attempts[-1]["state"] == "running":
@@ -94,7 +103,8 @@ class Queue:
                     result_name = "review-result.json" if row["kind"] == "review" else "result.json"
                     attempt["state"] = "completed" if (directory / result_name).exists() else "interrupted"
                     merge_measurement(attempt, directory / "telemetry.json")
-                    data["publication_state"] = "interrupted" if attempt["state"] == "interrupted" else "publication pending"
+                    if row["state"] == "running":
+                        data["publication_state"] = "interrupted" if attempt["state"] == "interrupted" else "publication pending"
                 data = (redactor or Redactor()).value(data)
                 self.db.execute("UPDATE jobs SET execution=? WHERE id=?", (json.dumps(data), row["id"]))
             return self.db.execute("UPDATE jobs SET state='queued' WHERE state='running'").rowcount
@@ -142,7 +152,7 @@ class Queue:
                 (state, repo, number, kind),
             )
 
-    def enqueue(self, context: dict[str, Any]) -> bool:
+    def enqueue(self, context: dict[str, Any], *, expected_job: int | None = None) -> bool:
         repo, issue, digest = context["repository"], context["issue"]["number"], fingerprint(context)
         with self.job_changes():
             self.db.execute("BEGIN IMMEDIATE")
@@ -158,6 +168,8 @@ class Queue:
             exists = self.db.execute(
                 "SELECT id, state, fingerprint, context FROM jobs WHERE repo=? AND issue=? AND kind=? ORDER BY id DESC LIMIT 1", (repo, issue, kind)
             ).fetchone()
+            if expected_job is not None and (not exists or exists["id"] != expected_job or exists["state"] != "running"):
+                return False
             previous = json.loads(exists["context"]) if exists else {}
             publication = context.get("publication") if kind == "issue" else None
             same_context = exists and exists["fingerprint"] == digest
@@ -207,7 +219,7 @@ class Queue:
                 else:
                     return False
             self.db.execute(
-                "UPDATE jobs SET state='superseded' WHERE repo=? AND issue=? AND kind=? AND (state='queued' OR (kind='issue' AND state='running'))",
+                "UPDATE jobs SET state='superseded' WHERE repo=? AND issue=? AND kind=? AND state IN ('queued', 'running')",
                 (repo, issue, kind),
             )
             inserted = self.db.execute(
@@ -233,15 +245,50 @@ class Queue:
                 return row
             # A saved result is already past execution and can be published
             # independently of the Codex connection.
-            directory = self.path.parent / "runs" / str(row["id"])
-            result_name = "review-result.json" if row["kind"] == "review" else "result.json"
-            if (directory / result_name).is_file():
+            if self.has_result(row):
                 return row
         return None
 
+    def has_result(self, job: sqlite3.Row) -> bool:
+        directory = self.path.parent / "runs" / str(job["id"])
+        name = "review-result.json" if job["kind"] == "review" else "result.json"
+        return (directory / name).is_file()
+
+    def claim(self, generations: dict[str, str], blocked: set[str], occupied: set[int], *,
+              execution_available: bool) -> sqlite3.Row | None:
+        with self.job_changes():
+            self.db.execute("BEGIN IMMEDIATE")
+            candidates = self.db.execute(
+                """SELECT jobs.*, repositories.github_id, repositories.generation FROM jobs
+                JOIN repositories ON repositories.name=jobs.repo
+                WHERE jobs.state='queued' AND repositories.state='ready' AND repositories.blacklisted=0
+                AND repositories.github_id IS NOT NULL
+                AND repositories.reconciliation_status!='running'
+                AND (repositories.reconciliation_status!='queued' OR repositories.reconciliation_retry_at>?)
+                AND NOT EXISTS (SELECT 1 FROM jobs running WHERE running.repo=jobs.repo AND running.state='running')
+                AND NOT EXISTS (SELECT 1 FROM investigations WHERE investigations.repo=jobs.repo)
+                ORDER BY jobs.id""", (time.time(),)
+            )
+            for job in candidates:
+                if job["repo"] in blocked or job["github_id"] in occupied:
+                    continue
+                if generations.get(job["repo"]) != job["generation"]:
+                    continue
+                if not execution_available and not self.has_result(job):
+                    continue
+                self.db.execute("UPDATE jobs SET state='running', error='' WHERE id=?", (job["id"],))
+                return job
+        return None
+
+    def state(self, job_id: int) -> str:
+        return self.db.execute("SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+
     def update(self, job: sqlite3.Row | dict[str, Any], state: str, error: str = "") -> None:
-        previous = self.db.execute("SELECT state FROM jobs WHERE id=?", (job["id"],)).fetchone()
         with self.job_changes(job["id"]):
+            self.db.execute("BEGIN IMMEDIATE")
+            previous = self.state(job["id"])
+            if self.execution_only and previous != "running":
+                return  # Discovery may have revoked this execution while Codex was running.
             self.db.execute("UPDATE jobs SET state=?, error=? WHERE id=? AND (state IS NOT ? OR error IS NOT ?)",
                             (state, error, job["id"], state, error))
             if state == "reviewed":
@@ -256,7 +303,7 @@ class Queue:
             "PR" if job["kind"] == "review" else "issue",
             job["repo"],
             job["issue"],
-            previous["state"] if previous else "unknown",
+            previous,
             state,
             f": {error}" if error else "",
         )

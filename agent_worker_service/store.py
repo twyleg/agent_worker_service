@@ -88,12 +88,12 @@ class Store:
                         if name == "unrestricted":
                             queue.db.execute("UPDATE repositories SET unrestricted=1")
                 queue.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS repositories_github_id ON repositories(github_id)")
-                queue.db.execute("INSERT OR IGNORE INTO service_settings VALUES (1, ?, 0)", (RuntimeSettings().model_dump_json(),))
+                queue.db.execute("INSERT OR IGNORE INTO service_settings VALUES (1, ?, 0)", (self.runtime_json(RuntimeSettings()),))
                 runtime = json.loads(queue.db.execute("SELECT runtime FROM service_settings").fetchone()[0])
                 if "reconciliation_interval" in runtime:
                     del runtime["reconciliation_interval"]
                     validated = RuntimeSettings.model_validate(runtime)
-                    queue.db.execute("UPDATE service_settings SET runtime=?", (validated.model_dump_json(),))
+                    queue.db.execute("UPDATE service_settings SET runtime=?", (self.runtime_json(validated),))
         finally:
             queue.db.close()
         path.chmod(0o600)
@@ -110,15 +110,33 @@ class Store:
 
     def settings(self) -> RuntimeSettings:
         with self.connection() as db:
-            return RuntimeSettings.model_validate_json(db.execute("SELECT runtime FROM service_settings").fetchone()[0])
+            return self.read_settings(db)
+
+    @staticmethod
+    def runtime_json(settings: RuntimeSettings) -> str:
+        # Older managed installations strictly validate the runtime JSON.
+        return settings.model_dump_json(exclude={"max_concurrent_jobs"})
+
+    @staticmethod
+    def read_settings(db: sqlite3.Connection) -> RuntimeSettings:
+        runtime, concurrency = db.execute(
+            "SELECT runtime, (SELECT value FROM polling_state WHERE key='max_concurrent_jobs') "
+            "FROM service_settings WHERE id=1"
+        ).fetchone()
+        values = json.loads(runtime)
+        if concurrency is not None:
+            values["max_concurrent_jobs"] = json.loads(concurrency)
+        return RuntimeSettings.model_validate(values)
 
     def patch(self, changes: dict) -> RuntimeSettings:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            current = RuntimeSettings.model_validate_json(db.execute("SELECT runtime FROM service_settings").fetchone()[0])
+            current = self.read_settings(db)
             updated = RuntimeSettings.model_validate({**current.model_dump(), **changes})
             if updated != current:
-                db.execute("UPDATE service_settings SET runtime=?", (updated.model_dump_json(),))
+                db.execute("UPDATE service_settings SET runtime=?", (self.runtime_json(updated),))
+                db.execute("REPLACE INTO polling_state VALUES ('max_concurrent_jobs', ?)",
+                           (json.dumps(updated.max_concurrent_jobs),))
         if updated != current:
             self.notify("configuration.changed")
         return updated
@@ -169,15 +187,17 @@ class Store:
         self.notify("repositories.changed")
         self.notify("worker.changed")
 
-    def claim_reconciliation(self) -> dict | None:
+    def claim_reconciliation(self, active_repositories: set[int] | None = None) -> dict | None:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            record = db.execute(
+            records = db.execute(
                 "SELECT * FROM repositories WHERE reconciliation_status='queued' AND state='ready' "
                 "AND blacklisted=0 AND github_id IS NOT NULL AND reconciliation_retry_at<=? "
                 "AND NOT EXISTS (SELECT 1 FROM repositories WHERE reconciliation_status='running') "
-                "ORDER BY reconciliation_requested, github_id LIMIT 1", (time.time(),),
-            ).fetchone()
+                "ORDER BY reconciliation_requested, github_id", (time.time(),),
+            )
+            blocked = active_repositories or set()
+            record = next((row for row in records if row["github_id"] not in blocked), None)
             if record is None:
                 return None
             db.execute("UPDATE repositories SET reconciliation_status='running', reconciliation_started=?, "
@@ -308,29 +328,31 @@ class Store:
             if db.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone() is None:
                 raise Missing("Job not found")
 
+    def job_execution(self, job_id: int) -> tuple[str, str, dict]:
+        with self.connection() as db:
+            row = db.execute("SELECT state, error, execution FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if row is None:
+            raise Missing("Job not found")
+        try:
+            execution = json.loads(row["execution"]) if row["execution"] else {}
+        except ValueError:
+            execution = {}
+        return row["state"], row["error"], execution if isinstance(execution, dict) else {}
+
     def job_activity_state(self, job_id: int) -> tuple[str, dict[int, str]]:
         """Return authoritative attempt outcomes without loading GitHub context."""
-        with self.connection() as db:
-            row = db.execute("SELECT state, execution FROM jobs WHERE id=?", (job_id,)).fetchone()
-            if row is None:
-                raise Missing("Job not found")
-            try:
-                execution = json.loads(row["execution"]) if row["execution"] else {}
-            except ValueError:
-                execution = {}
-            if not isinstance(execution, dict):
-                execution = {}
-            recorded_attempts = execution.get("attempts")
-            if not isinstance(recorded_attempts, list):
-                recorded_attempts = []
-            attempts = {
-                index: attempt["state"]
-                for index, attempt in enumerate(recorded_attempts, start=1)
-                if isinstance(attempt, dict) and isinstance(attempt.get("state"), str)
-            }
-            return row["state"], attempts
+        state, _, execution = self.job_execution(job_id)
+        recorded_attempts = execution.get("attempts")
+        if not isinstance(recorded_attempts, list):
+            return state, {}
+        attempts = {
+            index: attempt["state"]
+            for index, attempt in enumerate(recorded_attempts, start=1)
+            if isinstance(attempt, dict) and isinstance(attempt.get("state"), str)
+        }
+        return state, attempts
 
-    def job(self, job_id: int) -> dict:
+    def job(self, job_id: int, *, active: bool = False) -> dict:
         with self.connection() as db:
             db.execute("BEGIN")
             row = db.execute(self.job_query + " WHERE id=?", (job_id,)).fetchone()
@@ -339,7 +361,7 @@ class Store:
             result = self.job_view(row, details=True)
             execution = result.get("execution") or {}
             attempts = execution.get("attempts", [])
-            if row["state"] == "running" and attempts and attempts[-1]["state"] == "running":
+            if (active or row["state"] == "running") and attempts and attempts[-1]["state"] == "running":
                 merge_measurement(attempts[-1], self.path.parent / "runs" / str(job_id) / "telemetry.json")
                 execution["totals"] = aggregate(attempts)
             result["retryable"] = bool(db.execute(

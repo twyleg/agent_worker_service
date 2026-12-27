@@ -591,6 +591,12 @@ main .filters > label > .form-select {
   font-size: 0.86rem;
   overflow-wrap: anywhere;
 }
+@media (min-width: 768px) {
+  .active-job-summary {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 2fr) minmax(8rem, 1fr);
+    gap: 1rem;
+  }
+}
 .active-job-action {
   overflow: hidden;
   text-overflow: ellipsis;

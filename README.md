@@ -2,7 +2,7 @@
 
 An independently deployable GitHub issue and PR review worker for Linux. It uses
 a separate GitHub machine account, Git, an authenticated local Codex CLI, a
-single serial worker and a browser/REST management interface. Issues and PRs are
+single coordinating worker and a browser/REST management interface. Issues and PRs are
 the durable manager conversation. The service runs without Agent Worker, a VM,
 a separate message broker or a production Node.js installation.
 
@@ -310,7 +310,7 @@ owning issue's assignment. Standalone PR reviews require an explicit review
 request for the machine account, an open non-draft non-self-authored PR, and
 matching agent routing.
 
-The worker processes one job at a time. Issue jobs use the
+Issue jobs use the
 `agent-worker/issue-N` branch, preserve local work, commit and push changes
 through the service, create or update the associated PR, publish a result
 and request the manager's review. A structured `waiting` result posts a
@@ -340,16 +340,51 @@ If a GitHub mutation succeeds and its response is lost, the worker recovers
 the marker or the associated PR before sending subsequent writes. Completed
 local results are reused on retries. A failed job can be retried if it is the
 latest failed job for its resource, the repository is ready and no active
-turn exists. Interrupted running jobs return to the queue on restart.
+turn exists. On restart, the worker recovers each interrupted attempt
+independently. It preserves checkout contents and the recorded attempt, and
+reuses any validated result for pending publication. A job with an uncertain
+Codex request is checked against its journal and thread history before reuse.
 A local checkout with an unexpected branch, remote or conflicting history is
 blocked for manual resolution to protect existing work.
+
+### Parallel execution
+
+**Settings → Codex → Maximum concurrent jobs** controls how many jobs can
+execute at once. Set a positive whole number. Existing installations and new
+ones start with `max_concurrent_jobs: 1`. The setting persists and applies
+without a restart. Raising it makes room for more jobs. Lowering it lets all
+current jobs finish and defers claims until active work falls below the new
+limit. Model and effort defaults apply to subsequent jobs. Label overrides,
+resolved configuration and the checkout are specific to each execution.
+
+`Runtime` coordinates one discovery loop and one `JobScheduler`. Responsibility,
+notification, inventory and invitation polling retain their schedules and
+share the GitHub client's conditional caches and rate-limit cooldown.
+`Queue.claim` chooses the oldest eligible job in a short SQLite transaction
+and skips repositories with an occupied slot or a reconciliation in progress.
+Each slot owns one repository by immutable GitHub ID. Issue work, follow-ups
+and reviews from that repository run sequentially through checkout, execution,
+validation, publication and cleanup. An occupied slot also defers that
+repository's manual reconciliation and any history migration caused by a
+rename or transfer. Other repositories can continue to run.
+
+The checkout stays reserved even when discovery supersedes or cancels an
+active job. Before publishing, the worker rechecks feedback, assignment and
+repository admission. It serializes revocation with each irreversible
+mutation. GitHub API calls share one request lock. During a GitHub cooldown,
+new claims wait and active Codex turns can finish. A completed result stays
+with its slot while publication is rate-limited and is reused when the
+cooldown expires. Worker shutdown and managed activation wait for those slots.
+Repository ownership coordinates checkouts and publication. Unrestricted
+Codex execution retains the service account's actual filesystem permissions.
 
 ## Management API and browser
 
 The five browser pages are Dashboard, Job history, Job details, Repositories
 and Settings. The dashboard highlights the current worker state in green among
-fixed state icons, with labels on hover. The Active jobs card links to the
-currently executing job and shows its latest recorded activity and elapsed
+fixed state icons, with labels on hover. The Dashboard shows occupied and
+available slots. Each active row links to the corresponding job and shows its
+latest recorded activity and elapsed
 execution time. The dashboard also shows pending pause,
 job counts, repository status and errors. The last/next poll, heartbeat and
 rate-limit cooldown appear in the collapsed-by-default Current activity panel
@@ -395,7 +430,8 @@ organize the information:
   The snapshot is captured during the turn and finalized before publication.
   Changes already present at the start of an attempt are identified.
 - **Statistics** shows measurements across attempts, effective configuration,
-  thread and turn IDs, per-turn tokens and separate account-wide usage changes.
+  thread and turn IDs, and per-turn tokens. Account-wide estimates are
+  omitted from attempts with overlapping Codex usage measurement windows.
 - **Raw Logs** provides the existing incremental, redacted diagnostic output.
 
 Select an attempt to inspect its retained plan, timeline and file changes.
@@ -482,20 +518,24 @@ process.
 
 ```mermaid
 flowchart LR
-    Runtime --> Worker
-    Worker --> Queue[Persistent Queue]
-    Worker --> Executor[LocalExecutor]
+    Runtime --> Discovery[DiscoveryWorker]
+    Runtime --> Access[Repository and invitation inventory]
+    Discovery --> Queue[Persistent Queue]
+    Runtime --> Scheduler[JobScheduler]
+    Scheduler -->|Queue.claim| Queue
+    Scheduler --> SlotA[ExecutionSlot · repository A]
+    Scheduler --> SlotB[ExecutionSlot · repository B]
+    SlotA --> Execution[JobExecution]
+    SlotB --> Execution
+    Execution --> Executor[LocalExecutor]
+    Execution --> GitHub[Git and GitHub publication]
     Executor --> Conversation[ConversationExecution]
     Conversation --> Client[CodexAppServerClient]
+    Conversation --> Runs[Per-job journal, result, telemetry and log]
     Web[Authenticated FastAPI REST] --> Client
     Client <-->|JSON-RPC over stdio| Codex[Persistent codex app-server]
-    Codex --> Issue[Issue thread]
-    Issue --> T1[Initial turn]
-    Issue --> T2[Follow-up turn]
-    Codex --> Review[Independent PR review thread]
-    Review --> RT[Review turn]
-    Conversation --> Runs[Job journal, result, telemetry and log]
-    Worker --> GitHub[Git and GitHub publication]
+    Codex --> Issue[Repository A thread and turn]
+    Codex --> Review[Repository B thread and turn]
 ```
 
 Thread identities use GitHub repository and resource IDs when available.
@@ -537,11 +577,12 @@ checkout before deciding how to proceed. A new manager instruction authorizes
 a new job with the current context. Never delete the journal merely to force a
 retry. Saved validated results can still be published by the existing workflow.
 
-On SIGTERM or systemd stop, AWS prevents new claims, lets the active turn
-and its publication finish, then closes the App Server connection and reaps its
-process group before releasing the worker lease. The managed update gate
-continues to wait for active work and publication. There is no separate App
-Server systemd unit or additional authentication flow.
+On SIGTERM or systemd stop, AWS prevents new claims, drains every execution
+through publication and cleanup, then closes the shared App Server and releases
+the worker lease. The managed update gate waits for that same execution drain.
+A normal pause drains the slots and leaves background discovery enabled.
+Resume permits new claims. The Dashboard and Software Update page show the
+remaining job count while draining.
 
 See [Codex App Server developer notes](docs/codex-app-server.md) for protocol
 details, verification and an isolated concurrent-turn feasibility procedure.
@@ -591,7 +632,7 @@ management bearer credential (or HTTP Basic with a CSRF header for mutation).
 | --- | --- | --- |
 | GET | /health | Process health |
 | GET | /version | Package and API versions |
-| GET | /status | Phase, heartbeat, job, queue, poll schedule, settings, errors and App Server connection status |
+| GET | /status | Phase, heartbeat, occupied slots, queue, poll schedule, settings, errors and App Server connection status |
 | GET | /jobs | Paginated history, optional state, repo, kind, offset and limit |
 | GET | /jobs/{id} | Context, GitHub links, state transitions, execution statistics and retry availability |
 | GET | /jobs/{id}/activity | Attempt summaries, current activity, plan and cursor-paged timeline |
@@ -624,6 +665,17 @@ management bearer credential (or HTTP Basic with a CSRF header for mutation).
 | GET | /software/refs?source=tags or branches | Public upstream refs and exact commit SHAs |
 | POST | /software/install | Confirm and queue installation of a selected source, ref and SHA |
 | POST | /software/rollback | Confirm and queue activation of the retained installation |
+
+`GET /status` includes `execution.max_concurrent_jobs`, `active_count`,
+`available_slots` and `active_jobs`. Available slots report unused configured
+capacity, clamped to zero after a reduction. Pause, maintenance and cooldowns
+still gate claims. Each active entry includes its job, repository and resource
+identity, phase, checkout once prepared, model, effort, start time, and
+current activity and Codex IDs when available. `state` is the persisted job
+state, which can change to cancelled or superseded before the slot is released.
+Legacy `active_job` and `active` describe the oldest occupied slot and are null
+only when all slots are empty. `pause_pending` means the worker is draining.
+`paused` indicates that the gate is active and the slots are empty.
 
 Examples from a client with access to the service management token file.
 The shell function writes the authorization header to curl's stdin rather
@@ -1038,6 +1090,8 @@ claim lock synchronizes its next job claim with a persistent maintenance gate.
 The operator's pause preference remains in SQLite. During draining, current
 work and publication can finish, including repository revocation. After the
 worker reaches quiescence, writes are blocked during activation. The helper
+checks all occupied slots through `update_quiescent`. Older helpers also see a
+non-null legacy `active_job` until the last slot is released. The helper
 stops the service and acquires the worker lease before taking the backup.
 
 The candidate is started with the same service home, credentials, queue,
@@ -1058,6 +1112,11 @@ after candidate startup. The existing schema is initialized by `Queue` and
 break the startup contract or shared state compatibility must increment the
 corresponding value in `managed_update.COMPATIBILITY` and establish a new
 migration/recovery procedure before they can be deployed through managed mode.
+The concurrency limit is stored in the existing SQLite settings key-value
+table, alongside the strictly validated runtime configuration. This preserves
+the database schema and runtime JSON format for generation 3 rollback. A
+compatible older worker runs serially and retains the stored limit for a later
+upgrade.
 
 The helper uses SQLite's backup API after the service has stopped, including
 committed WAL contents. A failed, uncommitted activation may restore only its
@@ -1266,7 +1325,11 @@ GitHub responses. Development entry points are `Inventory.discover`,
 and management operations are coordinated by `Runtime`. Browser and REST
 mutations share the same runtime methods and management authorization. Manual
 reconciliation tests cover repository scoping, durable requests, API cooldowns,
-configuration migration, serial execution and WebSocket invalidations.
+configuration migration, serial reconciliation and WebSocket invalidations.
+Parallel tests exercise atomic claims, repository ownership during supersession
+and publication, live settings changes, shared App Server failure, GitHub
+cooldown and multi-job drain. They use independent temporary repositories, a
+fake App Server and a controlled release for each active turn.
 The [disposable VM acceptance procedure](tests/disposable_vm.md) covers the
 boot and UI activation checks that require a real guest.
 

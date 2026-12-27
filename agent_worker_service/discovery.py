@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from agent_worker_service.changes import ignore_change
 
 from . import github_review
-from .context import collect_context, eligible_issue, is_workflow_pull
+from .context import collect_context, eligible_issue
 from .github_client import RateLimitError
 from .protection import authenticate
 
@@ -81,7 +81,7 @@ class Discovery:
         changed = {key for key, value in observations.items() if baseline.get(key) != value}
         missing = baseline.keys() - observations.keys()
         missing_pulls = {key for key in missing if key[1] == "pull" and key[0] in self.config["repositories"]}
-        with self.queue.db:
+        with self.eligibility_guard(), self.queue.db:
             self.queue.db.executemany("DELETE FROM observations WHERE repo=? AND kind=? AND number=?", sorted(missing))
             self.queue.db.executemany("REPLACE INTO observations VALUES (?, ?, ?, ?, ?)", [(*key, *observations[key]) for key in sorted(changed)])
             self.queue.db.executemany("DELETE FROM responsibilities WHERE repo=? AND issue=?", sorted(removed))
@@ -229,7 +229,7 @@ class Discovery:
             return
         # Only the current turn reflects the issue's disposition. Earlier
         # cancelled or superseded turns remain part of the execution history.
-        with self.mutation_guard(repo):
+        with self.context_guard(repo), self.mutation_guard(repo):
             if not self.repository_allowed(repo):
                 return
             job = self.queue.db.execute(
@@ -253,41 +253,6 @@ class Discovery:
             self.queue.cancel(repo, number, "issue", "done" if pull["merged_at"] else "cancelled")
             return False
         return self.queue.enqueue(context)
-
-    def workflow_issue(self, repo: str, pull: dict[str, Any]) -> int | None:
-        head = pull.get("head") or {}
-        branch = re.fullmatch(r"agent-worker/issue-(\d+)", head.get("ref", ""))
-        if branch and is_workflow_pull(self.config, repo, pull, int(branch[1])):
-            return int(branch[1])
-        return None
-
-    def ensure_workflow_assignment(self, repo: str, pull: dict[str, Any], *, strict: bool = False) -> None:
-        """Extend discovery coverage independently of job publication."""
-        developer = self.config["developer"].lower()
-        number = pull["number"]
-        try:
-            issue = self.workflow_issue(repo, pull)
-            if not self.repository_allowed(repo) or issue is None or pull["state"] != "open":
-                return
-            if developer in [user["login"].lower() for user in pull.get("assignees", [])]:
-                return
-            # Recheck the PR and issue before writing, including instance routing.
-            current = self.github.api(f"repos/{repo}/pulls/{number}")
-            if current["state"] != "open" or self.workflow_issue(repo, current) != issue:
-                return
-            if developer in [user["login"].lower() for user in current.get("assignees", [])]:
-                return
-            if not eligible_issue(self.config, self.github.api(f"repos/{repo}/issues/{issue}")):
-                return
-            self.write(repo, f"repos/{repo}/issues/{number}/assignees", "POST", {"assignees": [self.config["developer"]]})
-            verified = self.github.api(f"repos/{repo}/pulls/{number}")
-            if developer not in [user["login"].lower() for user in verified.get("assignees", [])]:
-                raise RuntimeError("Developer assignment was not confirmed by GitHub")
-            LOGGER.info("Assigned @%s to workflow PR %s#%s", developer, repo, number)
-        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
-            if strict:
-                raise
-            LOGGER.warning("Workflow PR %s#%s assignment failed; use manual reconciliation to retry: %s", repo, number, error)
 
     def investigate_issue_once(self, repo: str, number: int, collected: dict[tuple[str, int], bool], reconcile: bool = False) -> bool:
         key = (repo, number)
@@ -377,15 +342,16 @@ class Discovery:
                     self.verify_repository(repo)
                     checked.add(repo)
                 before_queued = queued
-                if kind == "issue":
-                    queued += self.investigate_issue_once(repo, number, collected, reconcile)
-                else:
-                    processed_pulls.add((repo, number))
-                    pull_count += 1
-                    pull = self.github.api(f"repos/{repo}/pulls/{number}")
-                    queued += self.investigate_pull(repo, pull, collected)
-                with self.queue.db:
-                    self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind=?", (repo, number, kind))
+                with self.context_guard(repo):
+                    if kind == "issue":
+                        queued += self.investigate_issue_once(repo, number, collected, reconcile)
+                    else:
+                        processed_pulls.add((repo, number))
+                        pull_count += 1
+                        pull = self.github.api(f"repos/{repo}/pulls/{number}")
+                        queued += self.investigate_pull(repo, pull, collected)
+                    with self.queue.db:
+                        self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind=?", (repo, number, kind))
                 if not self.queue.db.execute("SELECT 1 FROM investigations WHERE repo=?", (repo,)).fetchone():
                     self.errors.pop(repo, None)
                 log(f"{kind.capitalize()} #{number} resolved: {queued - before_queued} newly queued jobs")

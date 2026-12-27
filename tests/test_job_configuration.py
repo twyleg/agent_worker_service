@@ -28,10 +28,12 @@ def test_invalid_labels(labels):
 @pytest.mark.parametrize("diagnostic", ["The model is not supported with this account", "Unknown model xyz", "Invalid reasoning effort"])
 def test_cli_rejects_configuration(tmp_path: Path, monkeypatch, diagnostic):
     from unittest.mock import Mock
-    from agent_worker_service.codex_app_server import RequestRejected
+    from agent_worker_service.codex_app_server import CodexAppServerClient, RequestRejected
 
-    client = Mock()
-    client.request.side_effect = RequestRejected("thread/start", {"code": -32600, "message": diagnostic})
+    client = CodexAppServerClient()
+    monkeypatch.setattr(client, "request", Mock(
+        side_effect=RequestRejected("thread/start", {"code": -32600, "message": diagnostic})
+    ))
     monkeypatch.setattr("agent_worker_service.codex_conversation.account_snapshot", lambda client: None)
     with pytest.raises(job_configuration.InvalidJobConfiguration):
         executor.run_codex(tmp_path, {}, tmp_path / "run", "manager", model="model-new",
