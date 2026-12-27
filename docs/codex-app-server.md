@@ -42,7 +42,8 @@ are empty and interactive input requests receive no answers.
 ```mermaid
 sequenceDiagram
     participant R as Runtime
-    participant W as Worker
+    participant Q as Queue / JobScheduler
+    participant W as JobExecution
     participant E as LocalExecutor / ConversationExecution
     participant A as ActivityRecorder / ChangeCapture
     participant C as CodexAppServerClient
@@ -52,6 +53,9 @@ sequenceDiagram
     C->>S: initialize
     S-->>C: CLI version
     C->>S: initialized
+    R->>Q: Schedule eligible queued jobs
+    Q->>Q: Queue.claim and reserve repository ID
+    Q->>W: Start execution slot
     W->>G: Refresh eligibility and context
     W->>E: issue() or review()
     E->>C: config/read, model/list as needed
@@ -75,7 +79,8 @@ sequenceDiagram
         E->>E: Flush redacted log and telemetry
         E->>A: record_activity() / event()
         A->>A: Upsert entries, plan and checkout changes
-        Note over C,S: Other account or model queries can interleave
+        Note over C,S: Other repository turns and account queries can interleave
+        Note over R,G: Discovery and admission updates continue
     end
     S-->>C: turn/completed
     C-->>E: terminal event
@@ -83,14 +88,30 @@ sequenceDiagram
     E->>A: finish(status) and freeze checkout snapshot
     E-->>W: Structured result
     W->>G: Recheck eligibility and publish using existing markers
-    R->>W: Stop claiming jobs and drain active work
+    W-->>Q: Finish cleanup and release repository
+    R->>Q: Stop claiming jobs and drain all slots
     R->>C: close()
     C->>S: Close stdin and reap process group
 ```
 
-The scheduler still executes one job at a time. Parallel scheduling,
-approval UI, interactive steering, remote servers and alternate agents
-are outside this implementation.
+`Runtime.schedule` runs independently of the discovery and reconciliation
+loop. It reads the effective repository registry and live capacity before
+each claim. `JobScheduler` reserves an `ExecutionSlot` by immutable repository
+ID before launching its thread, including when SQLite later marks the job
+cancelled or superseded. `JobExecution` receives its own configuration snapshot
+and opens a thread-owned queue connection against the shared WAL database.
+Transactions cover claims and local updates. Codex, Git and network operations
+run outside those transactions. Status reads the active slots and persisted
+job-specific execution data through separate connections. There is one worker
+lease, GitHub client, App Server supervisor and WebSocket change hub per service.
+
+`Runtime.run` continues responsibility and notification polling with the same
+schedule as slots start and finish. `Inventory.discover` rechecks access and
+defers renaming active repository history until cleanup. Manual reconciliation
+is serial and skips occupied repository IDs. Pause and the managed update gate
+prevent claims without interrupting turns. During a normal shutdown, the
+scheduler drains every slot before the App Server is closed. Managed update
+quiescence also waits for pending publication work inside any occupied slot.
 
 ## Conversation and recovery state
 
@@ -129,8 +150,9 @@ are outside this implementation.
 - If the service times out a turn, it requests `turn/interrupt` for that
   exact thread and turn, then waits briefly for terminal confirmation.
   Without confirmation, the process group is terminated before the
-  worker releases the checkout. Unexpected exit and protocol-stream
-  failures fail pending requests and active executions and trigger a
+  worker releases the checkout. This safety fallback also affects any other
+  turns still on that process. Unexpected exit and protocol-stream failures
+  notify all affected pending requests and active executions and trigger a
   supervised restart with bounded backoff. A failed/interrupted turn or
   malformed/missing final output never supplies a successful result.
 - Once the schema-constrained result is validated, the existing
@@ -191,13 +213,14 @@ omitted from live logs.
 attempt and binds it to the accepted thread and turn. The existing
 `wait_for_turn` dispatcher correlates events before recording, and the recorder
 checks both IDs again. An issue implementation and independent PR review use
-the same recorder with their original sandbox policies. The scheduler remains
-serial.
+the same recorder with their original sandbox policies. Each occupied slot
+records its own timeline, plan, logs and checkout snapshots.
 
 ```mermaid
 flowchart TD
     S[Codex App Server] -->|JSON-RPC notifications| C[CodexAppServerClient.events]
-    C --> E[ConversationExecution.wait_for_turn]
+    C -->|Thread B| Other[Independent job recording]
+    C -->|Thread A| E[ConversationExecution.wait_for_turn]
     E --> L[CodexEventLog.event]
     E --> T[TurnUsage and telemetry.json]
     E -->|Turn lifecycle| A[ActivityRecorder.event]
@@ -342,8 +365,9 @@ thread creation, read and resume for all three sandbox modes, the
 availability of the bounded-turn-listing method (which requires a
 materialized turn), and that resuming an already loaded thread can report
 its prior model/effort. These protocol checks did not invoke
-a model. The actual billing, server-side turn overrides, concurrent
-inference and sandbox tool behavior require an authenticated live test.
+a model. The current scheduler and frontend were verified using concurrent
+fake turns. Live concurrent inference, entitlement, server-side turn overrides,
+billing and sandbox tool behavior still require an authenticated operator test.
 
 ### Live procedure
 
@@ -401,6 +425,36 @@ model/effort pairs where the account supports them.
    entitlement, local sandbox availability or protocol limitations
    separately from AWS's mock test results.
 
-For an unauthenticated development environment, this procedure can be
-deferred without consuming model usage. The production scheduler must remain
-serial regardless of the outcome.
+### Service-level live acceptance
+
+After the protocol check, use a disposable AWS instance and GitHub
+machine/manager accounts with permission to execute harmless work in test
+repositories. Keep the instance's default concurrency at one until its
+installed Codex version and account pass the concurrent-turn procedure.
+
+1. Prepare two monitored repositories with the usual admission protections.
+   Add a distinct sentinel text file to each repository. Disable unrestricted
+   execution for both. In **Settings → Codex**, set the execution limit to two.
+2. Assign an issue in each repository to the machine account. Ask each job
+   to read its own sentinel and add a uniquely named file containing that
+   value. Include a short bounded wait in each task so overlap is observable.
+   Where supported, select different model or reasoning labels.
+3. Watch the Dashboard or authenticated `GET /api/v1/status`. Confirm that
+   both slots are occupied simultaneously, with separate checkout paths,
+   thread and turn IDs, configuration, timelines and logs. Record the single
+   App Server PID for both turns. Check the distinct file changes and scoped
+   token measurements on each job's detail page.
+4. Assign another issue to one occupied repository. Confirm that it remains
+   queued through publication and cleanup of the first job for that
+   repository. While both jobs are active, request a manual poll and confirm
+   that discovery continues. Reconcile an idle monitored repository if one
+   is available.
+5. Pause the worker during the overlap. Confirm that the active count
+   decreases as each job finishes publication. Check that the queued job only
+   starts after Resume. Repeat with a limit reduction from two to one and
+   confirm that neither running turn is interrupted.
+6. Review both PRs and record the CLI version, overlap, sandbox behavior,
+   account limitations and any interrupted turns. If the installed server
+   fails to sustain independent turns, set the limit back to one while
+   investigating. A pool of persistent servers would require separate
+   design and verification.

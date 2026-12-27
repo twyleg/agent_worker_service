@@ -1,7 +1,7 @@
 import { Fragment } from 'react'
 import { Link } from 'react-router-dom'
 import { useResource, invalidate, useHeartbeat } from '../api/live'
-import type { ActivitySnapshot, Details, History, Job, Status, Repository } from '../api/types'
+import type { ActiveExecution, ActivitySnapshot, History, Status, Repository } from '../api/types'
 import { Heading, Action, Feedback, stamp, Elapsed } from '../components/Common'
 import { CodexUsagePanel, type UsageResource } from '../components/CodexUsage'
 import { RunningTime } from '../components/Activity'
@@ -21,43 +21,52 @@ const phases = {
   stopping: '▷',
   stopped: '■',
 }
-function ActiveJob({ id, label, job }: { id: number; label: string | null; job?: Job }) {
+function ActiveJob({ job }: { job: ActiveExecution }) {
   const resource = useResource<ActivitySnapshot>(
-    `jobs/${id}/activity?limit=0`,
+    `jobs/${job.job_id}/activity?limit=0`,
     'job.activity.changed jobs.changed',
-    id,
+    job.job_id,
   )
-  const details = useResource<Details>(job ? '' : `jobs/${id}`)
-  const activity = resource.data
-  const title = job?.title || details.data?.title
+  const activity =
+    job.phase === 'executing' ? (resource.data?.current?.summary ?? job.current_activity) : null
+  const phase = {
+    preparing: 'Preparing checkout',
+    executing: 'Running',
+    publishing: 'Publishing',
+    'publication cooldown': 'Waiting for GitHub API cooldown',
+  }[job.phase]
   return (
-    <div className="active-job-summary">
-      <Link to={'/jobs/' + id}>{label || `Job #${id}`}</Link>
-      {title && <div className="text-body text-break">{title}</div>}
-      {activity?.current && (
-        <small className="active-job-action text-body-secondary" title={activity.current.summary}>
-          {activity.current.summary}
+    <li className="active-job-summary border-top py-2">
+      <div>
+        <Link to={'/jobs/' + job.job_id}>
+          {job.repository} {job.kind === 'review' && 'PR '}#{job.issue}
+        </Link>
+        {job.title && <div className="text-break">{job.title}</div>}
+      </div>
+      <div className="text-body-secondary">
+        {job.model || 'Codex default'} · {job.reasoning_effort || 'Default effort'}
+        {activity && (
+          <div className="active-job-action" title={activity}>
+            {activity}
+          </div>
+        )}
+      </div>
+      <div className="text-body-secondary">
+        <div>
+          {phase}
+          {['cancelled', 'superseded'].includes(job.state) && ' · ' + job.state}
+        </div>
+        <small>
+          Elapsed <RunningTime start={job.started_at} />
         </small>
-      )}
-      {activity?.attempt?.status === 'running' && (
-        <small className="text-body-secondary">
-          Elapsed <RunningTime start={activity.attempt.started_at} />
-        </small>
-      )}
-      {resource.error && <small className="text-warning-emphasis">Activity unavailable</small>}
-    </div>
+      </div>
+    </li>
   )
 }
-function Summary({
-  status: s,
-  repos,
-  activeJob,
-}: {
-  status: Status
-  repos: Repository[]
-  activeJob?: Job
-}) {
+function Summary({ status: s, repos }: { status: Status; repos: Repository[] }) {
+  const { active_count, max_concurrent_jobs, available_slots, active_jobs } = s.execution
   const phase = s.paused ? 'paused' : s.phase
+  const indicator = phase === 'software update draining' ? 'stopping' : phase
   return (
     <>
       <Heading title="Dashboard" subtitle="Worker activity and repository discovery">
@@ -79,7 +88,8 @@ function Summary({
       </Heading>
       {s.pause_pending && (
         <p className="alert alert-warning">
-          Pause pending. The active job will finish before the worker pauses.
+          Pause requested. {active_count} active {active_count === 1 ? 'job remains' : 'jobs remain'}.
+          The worker will pause after publication and cleanup.
         </p>
       )}
       {s.poll_requested && <p className="alert alert-info">A poll is queued.</p>}
@@ -92,7 +102,7 @@ function Summary({
                 <span
                   key={name}
                   title={name[0].toUpperCase() + name.slice(1)}
-                  className={phase === name ? 'active' : ''}
+                  className={indicator === name ? 'active' : ''}
                 >
                   {icon}
                 </span>
@@ -117,12 +127,13 @@ function Summary({
         </div>
         <div>
           <article className="card h-100 mb-0">
-            Active jobs<strong>{s.active_job ? 1 : 0}</strong>
-            {s.active_job ? (
-              <ActiveJob id={s.active_job} label={s.active} job={activeJob} />
-            ) : (
-              <small>None</small>
-            )}
+            Active jobs
+            <strong>
+              {active_count} / {max_concurrent_jobs}
+            </strong>
+            <small>
+              {available_slots} execution {available_slots === 1 ? 'slot' : 'slots'} available
+            </small>
           </article>
         </div>
         <div>
@@ -138,6 +149,15 @@ function Summary({
           </article>
         </div>
       </div>
+      {active_jobs.length > 0 && (
+        <section className="card" aria-label="Active executions">
+          <ul className="list-unstyled mb-0">
+            {active_jobs.map((job) => (
+              <ActiveJob key={job.job_id} job={job} />
+            ))}
+          </ul>
+        </section>
+      )}
     </>
   )
 }
@@ -149,8 +169,6 @@ function Activity({ status: s }: { status: Status }) {
     <details className="card">
       <summary>Current activity</summary>
       <dl>
-        <dt>Active job</dt>
-        <dd>{s.active_job ? <Link to={'/jobs/' + s.active_job}>{s.active}</Link> : 'None'}</dd>
         {s.app_server && (
           <>
             <dt>Codex App Server</dt>
@@ -245,13 +263,7 @@ export function Dashboard({ usage }: { usage: UsageResource }) {
     <>
       <Feedback resource={worker} />
       <Feedback resource={repositories} />
-      {s && (
-        <Summary
-          status={s}
-          repos={repos}
-          activeJob={history.data?.items.find((job) => job.id === s.active_job)}
-        />
-      )}
+      {s && <Summary status={s} repos={repos} />}
       <ResourceUsagePanel />
       <CodexUsagePanel resource={usage} />
       <section className="card">

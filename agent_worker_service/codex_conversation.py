@@ -521,17 +521,9 @@ class ConversationExecution:
                         )
                         self.stage = {}
                         return
-                    if turn["status"] == "inProgress":
-                        process = self.client.process
-                        if process is not None:
-                            try:
-                                self.client.request(
-                                    "turn/interrupt",
-                                    {"threadId": thread_id, "turnId": turn["id"]},
-                                    expected_process=process,
-                                )
-                            finally:
-                                self.client.disconnect(process)
+                    if turn["status"] == "inProgress" and history.get("status", {}).get("type") == "active":
+                        with self.client.events(thread_id, job_id=self.job_id) as events:
+                            self.interrupt(events, thread_id, turn["id"])
             except (RequestRejected, ConnectionLost):
                 pass
         raise RuntimeError(
@@ -549,10 +541,20 @@ class ConversationExecution:
             result = self.redactor.value(read_record(self.result))
             validate(result)
             return result
+        self.client.check_execution_capacity()
+        with self.client.measure_account_usage() as exclusive:
+            return self.execute_attempt(instructions, validate, timeout, exclusive)
+
+    def execute_attempt(
+        self, instructions: str, validate: Callable[[Any], None], timeout: float,
+        exclusive: Callable[[], bool],
+    ) -> dict:
         self.directory.mkdir(parents=True, mode=0o700, exist_ok=True)
         self.log_path.touch(mode=0o600)
         self.log_path.chmod(0o600)
         before = account_snapshot(self.client)
+        self.client.observe_usage(before)
+        self.client.check_execution_capacity()
         started = time.monotonic()
         self.measurement = {
             "started_at": utc_now(),
@@ -684,9 +686,12 @@ class ConversationExecution:
                         if completed and self.usage.complete and self.usage.usage
                         else "partial" if self.usage.usage else "unknown"
                     ),
-                    account_after=after,
-                    account_changes=account_changes(before, after),
                 )
+                self.client.observe_usage(after)
+                if exclusive():
+                    self.measurement.update(account_after=after, account_changes=account_changes(before, after))
+                else:
+                    self.measurement.pop("account_before", None)
                 self.save_measurement()
             finally:
                 self.finish_activity(
@@ -703,6 +708,7 @@ class ConversationExecution:
         timeout: float,
     ) -> tuple[str, str]:
         with self.client.events(thread_id, job_id=self.job_id) as events:
+            self.client.check_execution_capacity()
             if time.monotonic() >= deadline:
                 raise subprocess.TimeoutExpired("Codex turn", timeout)
             client_turn_id = uuid.uuid4().hex
@@ -735,6 +741,7 @@ class ConversationExecution:
                 self.save_stage(state="failed")
                 raise
             except RequestRejected as error:
+                self.client.note_execution_limit(error.data)
                 if self.definitive_rejection(error):
                     self.turn_in_flight = False
                     self.save_stage(state="failed")
@@ -747,7 +754,12 @@ class ConversationExecution:
             self.save_stage(state="running", turn_id=turn_id)
             self.update_activity(lambda activity: activity.bind(thread_id, turn_id))
             self.client.active_turn(thread_id, turn_id)
-            answer = self.wait_for_turn(events, thread_id, turn_id, deadline, timeout)
+            try:
+                answer = self.wait_for_turn(events, thread_id, turn_id, deadline, timeout)
+            except (ProtocolError, OSError, TypeError, ValueError, KeyError):
+                if self.turn_in_flight:
+                    self.interrupt(events, thread_id, turn_id)
+                raise
             return answer, turn_id
 
     @staticmethod
@@ -836,6 +848,7 @@ class ConversationExecution:
                 if turn["status"] != "completed" or fatal_error is not None:
                     self.save_stage(state="failed")
                     detail = fatal_error or self.redactor.value(turn.get("error"))
+                    self.client.note_execution_limit(detail)
                     raise RuntimeError(f"Codex turn {turn['status']}: {detail}")
                 self.save_stage(state="turn_completed")
                 if answer is None:

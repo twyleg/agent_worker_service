@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useResource, invalidate } from '../api/live'
-import type { Software, Slot, Ref } from '../api/types'
+import type { Software, Slot, Ref, Status } from '../api/types'
 import { Action, Feedback, stamp } from '../components/Common'
 const stages: Record<string, string> = {
   requested: 'Update requested',
@@ -142,6 +142,11 @@ function VersionSelector() {
 export function SoftwareUpdate() {
   const resource = useResource<Software>('software', 'software.changed')
   const s = resource.data
+  const worker = useResource<Status>(
+    s?.transaction?.stage === 'draining' ? 'status' : '',
+    'worker.changed',
+  )
+  const active = worker.data?.execution.active_count
   if (!s) return <Feedback resource={resource} />
   const { running, previous, transaction: t } = s
   return (
@@ -186,7 +191,14 @@ export function SoftwareUpdate() {
         {t?.stage ? (
           <dl>
             <dt>Status</dt>
-            <dd>{stages[t.stage] || t.stage.replaceAll('_', ' ')}</dd>
+            <dd>
+              {stages[t.stage] || t.stage.replaceAll('_', ' ')}
+              {t.stage === 'draining' && active != null && (
+                <div>
+                  {active} active {active === 1 ? 'job remaining' : 'jobs remaining'}
+                </div>
+              )}
+            </dd>
             {t.target && (
               <>
                 <dt>Target</dt>

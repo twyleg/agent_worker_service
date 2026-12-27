@@ -19,6 +19,7 @@ from agent_worker_service.activity import read_activity, read_job_changes
 from agent_worker_service.codex_app_server import (
     CodexAppServerClient,
     ConnectionLost,
+    ExecutionLimitActive,
     Incompatible,
 )
 from agent_worker_service.codex_conversation import ConversationExecution
@@ -376,6 +377,8 @@ def test_two_fake_turns_can_overlap_and_cancel_independently(fake_codex, tmp_pat
     assert (second_checkout / "feature.txt").read_text() == "feature\n"
     assert record(runs / "1")["thread_id"] != record(runs / "2")["thread_id"]
     assert record(runs / "2", "telemetry.json")["usage"]["total_tokens"] == 120
+    for job_id in (1, 2):
+        assert "account_changes" not in record(runs / str(job_id), "telemetry.json")
     assert "Second concurrent turn" not in (runs / "1" / "codex.log").read_text()
     assert record(runs / "2")["turn_id"] not in (runs / "1" / "codex.log").read_text()
     first_activity = read_activity(runs / "1", running=False)
@@ -389,6 +392,42 @@ def test_two_fake_turns_can_overlap_and_cancel_independently(fake_codex, tmp_pat
         assert {row["job_id"] for row in activity["entries"]} == {job_id}
     assert read_job_changes(runs / "1")["files"] == []
     assert read_job_changes(runs / "2")["files"][0]["path"] == "feature.txt"
+
+
+def test_shared_server_exit_interrupts_each_turn_without_retrying(fake_codex, tmp_path):
+    trace, _ = fake_codex
+    runs = tmp_path / "state" / "runs"
+    checkouts = [repository(tmp_path / name) for name in ("first", "second")]
+    with CodexAppServerClient(timeout=2) as client, ThreadPoolExecutor(max_workers=2) as pool:
+        executions = [
+            ConversationExecution(
+                client, checkout, runs / str(index), task(resource_id=index),
+                "workspace-write", "default-model", "medium", RESULT_SCHEMA, Redactor(),
+            )
+            for index, checkout in enumerate(checkouts, 1)
+        ]
+        results = [pool.submit(execution.execute, "Blocked turn", validate_result) for execution in executions]
+        wait_for(lambda: trace.exists() and len(trace.read_text().splitlines()) == 2)
+        assert len(client.status()["active_turns"]) == 2
+        client.process.kill()
+        for result in results:
+            with pytest.raises(ConnectionLost):
+                result.result(timeout=5)
+        for path in (runs / "1", runs / "2"):
+            assert record(path)["state"] == "running"  # Durable turn intent remains uncertain.
+            assert not (path / "result.json").exists()
+            assert read_activity(path, running=False)["attempt"]["status"] == "interrupted"
+        assert len(trace.read_text().splitlines()) == 2
+
+
+def test_shared_usage_cooldown_does_not_replace_the_model():
+    client = CodexAppServerClient()
+    client.note_execution_limit({"codexErrorInfo": "modelNotFound"})
+    client.check_execution_capacity()
+    client.note_execution_limit({"codexErrorInfo": "usageLimitExceeded"})
+    with pytest.raises(ExecutionLimitActive, match="cooldown"):
+        client.check_execution_capacity()
+    assert client.status()["execution_retry_at"] > 0
 
 
 def test_unavailable_conversation_starts_recorded_fresh_thread(fake_codex, tmp_path):

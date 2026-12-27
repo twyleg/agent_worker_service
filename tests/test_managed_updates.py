@@ -849,7 +849,7 @@ def test_drain_timeout_releases_original_worker_without_stopping(installed):
     managed = request_update(fake)
     managed.execute()
     assert managed.transaction["stage"] == "failed"
-    assert "active job and publication" in managed.transaction["error"]
+    assert "active jobs and publication" in managed.transaction["error"]
     assert "stop" not in fake.system_actions()
     assert fake.running and managed.launcher.readlink() == fake.app
     assert not frozen(paths.root)

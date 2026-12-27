@@ -38,3 +38,20 @@ the active job's current activity. Captures use the packaged React frontend.
 | Statistics | ![Execution statistics and account usage](activity-statistics-light.png) |
 | Raw Logs | ![Redacted diagnostic log](activity-raw-logs-light.png) |
 | Dashboard | ![Dashboard active job summary](activity-dashboard-light.png) |
+
+## Parallel execution
+
+The packaged Dashboard rendered in Chromium at 1366 × 950. The fixture
+shows two independent executions sharing a three-slot worker.
+Run the following commands to regenerate both screenshots.
+
+```bash
+cd frontend
+npm run build
+AWS_CAPTURE_PARALLEL_SCREENSHOTS=1 npm test -- --grep 'parallel dashboard'
+```
+
+| Theme | Screenshot |
+| --- | --- |
+| Light | ![Two active jobs and one available execution slot in light mode](parallel-dashboard-light.png) |
+| Dark | ![Two active jobs and one available execution slot in dark mode](parallel-dashboard-dark.png) |

@@ -83,6 +83,7 @@ class SettingsPatch(BaseModel):
     agent_id: str | None = Field(default=None, max_length=200)
     model: str | None = Field(default=None, max_length=200)
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = None
+    max_concurrent_jobs: int = Field(default=1, ge=1)
 
 
 class Monitoring(BaseModel):
@@ -293,7 +294,7 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
 
     @api.get("/health")
     def health():
-        if not service.thread or not service.thread.is_alive() or not service.access_thread or not service.access_thread.is_alive():
+        if not service.healthy():
             return JSONResponse({"status": "unavailable"}, status_code=503)
         return {"status": "ok"}
 
@@ -336,7 +337,7 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
 
     @api.get("/jobs/{job_id}", dependencies=[Depends(management)])
     def job(job_id: int):
-        return public(service.store.job(job_id))
+        return public(service.store.job(job_id, active=service.scheduler.owns(job_id)))
 
     @api.get("/jobs/{job_id}/logs", dependencies=[Depends(management)])
     def logs(job_id: int, limit: int = Query(65536, ge=1, le=65536)):
@@ -356,7 +357,8 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         state, attempt_states = service.store.job_activity_state(job_id)
         try:
             return public(read_activity(service.paths.state / "runs" / str(job_id),
-                                        running=state == "running", attempt_states=attempt_states, attempt_number=attempt,
+                                        running=state == "running" or service.scheduler.owns(job_id),
+                                        attempt_states=attempt_states, attempt_number=attempt,
                                         cursor=cursor, before=before, limit=limit))
         except (OSError, sqlite3.Error, ValueError):
             return {**empty_activity(), "error": "Structured activity data could not be read."}

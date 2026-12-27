@@ -79,7 +79,8 @@ def run_turn(params, thread_id, turn_id):
     event("item/commandExecution/outputDelta", dict(scope, itemId="command", delta="secret test-management-secret\n"))
     if mode == "disconnect":
         os._exit(9)
-    while not gate.exists():
+    repo_gate = gate.with_name(gate.name + "-" + Path(params["cwd"]).parent.name)
+    while not gate.exists() and not repo_gate.exists():
         if turn_id in cancelled:
             turn["status"] = "interrupted"
             save()
@@ -270,15 +271,18 @@ def test_registration_run_restart_recover_followup_and_browser(service_paths, fa
             assert "[redacted]" in raw_log
             for url in ("/jobs", "/repositories", "/settings", "/static/theme.js"):
                 assert client.get(url, auth=("admin", MANAGEMENT)).status_code == 200
-            # Runtime configuration is pending while the first Codex invocation is blocked.
+            # The worker applies defaults while the active attempt retains its selection.
             updated = client.patch("/api/v1/config", headers=AUTH, json={"model": "next-model", "reasoning_effort": "high"})
-            assert updated.json()["pending"] is True
-            assert updated.json()["effective"]["model"] is None
+            assert updated.status_code == 200
+            wait_for(lambda: not client.get("/api/v1/config", headers=AUTH).json()["pending"])
+            status = client.get("/api/v1/status", headers=AUTH).json()
+            assert status["execution"]["active_jobs"][0]["model"] == "default-model"
             paused = client.patch("/api/v1/worker", headers=AUTH, json={"paused": True})
             assert paused.json()["pause_pending"] is True
+            responsibility_count = sum(kind == "issues" for kind, _ in github.discovery_calls)
             for _ in range(3):
                 assert client.post("/api/v1/polls", headers=AUTH).status_code == 202
-            assert client.get("/api/v1/status", headers=AUTH).json()["poll_requested"]
+            wait_for(lambda: sum(kind == "issues" for kind, _ in github.discovery_calls) > responsibility_count)
         finally:
             gate.touch()
         done = wait_for(lambda: state(client, "review"))

@@ -156,7 +156,7 @@ class Inventory:
             db.execute("INSERT OR IGNORE INTO repository_aliases VALUES (?, ?)", (identifier, name))
 
     def discover(self, github: Any, admission_lock: AbstractContextManager | None = None,
-                 active_repository: Callable[[], str | None] = lambda: None) -> bool:
+                 active_repositories: Callable[[], dict[int, str]] = dict) -> set[int]:
         records = self.fetch_repositories(github)
         resolved = self.resolve_legacy_repositories(github, records)
         names = {record.name for record in records.values()}
@@ -164,20 +164,19 @@ class Inventory:
         with (admission_lock or contextlib.nullcontext()), self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             self.bind_legacy_repositories(db, resolved)
-            active = active_repository()
-            deferred = False
-            if active:
-                row = db.execute("SELECT github_id FROM repositories WHERE name=?", (active,)).fetchone()
-                if row and row["github_id"] is not None:
-                    identifier = row["github_id"]
-                    target = records.get(identifier)
-                    if (target and target.name != active) or (not target and active in names):
-                        # Revoke the active name now. Move its job history only
-                        # after the worker finishes using that name.
-                        records = {key: value for key, value in records.items()
-                                   if key != identifier and value.name != active}
-                        names = {value.name for value in records.values()}
-                        deferred = True
+            active = active_repositories()
+            deferred = {
+                identifier for identifier, name in active.items()
+                if (identifier in records and records[identifier].name != name)
+                or (identifier not in records and name in names)
+            }
+            if deferred:
+                # Revoke moved or reused names immediately. Their history and
+                # checkout ownership stay with the occupied slots until cleanup.
+                reserved = {active[identifier] for identifier in deferred}
+                records = {key: value for key, value in records.items()
+                           if key not in deferred and value.name not in reserved}
+                names = {record.name for record in records.values()}
             for row in db.execute("SELECT github_id, name, state FROM repositories").fetchall():
                 target = records.get(row["github_id"])
                 if row["state"] == "ready" and (not target or target.name != row["name"] or target.state != "ready"):

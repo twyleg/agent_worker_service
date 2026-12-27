@@ -21,6 +21,7 @@ class RuntimeSettings(BaseModel):
     agent_id: str | None = Field(default=None, max_length=200)
     model: str | None = Field(default=None, max_length=200)
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = None
+    max_concurrent_jobs: int = Field(default=1, ge=1)
 
     @field_validator("agent_id")
     @classmethod

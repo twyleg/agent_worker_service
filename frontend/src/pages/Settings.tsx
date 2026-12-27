@@ -138,6 +138,18 @@ function Editor({ config, tab }: { config: Config; tab: string }) {
             {tab === 'codex' && <Feedback resource={models} />}
             <div className="filters">
               <label>
+                Maximum concurrent jobs
+                <input
+                  className="form-control"
+                  type="number"
+                  required
+                  min={1}
+                  step={1}
+                  value={values.max_concurrent_jobs || ''}
+                  onChange={(event) => edit({ max_concurrent_jobs: Number(event.target.value) })}
+                />
+              </label>
+              <label>
                 Codex model
                 {options?.length ? (
                   <select

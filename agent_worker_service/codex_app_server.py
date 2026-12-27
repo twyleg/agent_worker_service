@@ -13,7 +13,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Self
 
@@ -45,6 +45,10 @@ class ConnectionLost(RuntimeError):
 
 class ConnectionUnavailable(ConnectionLost):
     """The request could not be sent on the expected connection."""
+
+
+class ExecutionLimitActive(RuntimeError):
+    """Codex work has yet to start and the account is in cooldown."""
 
 
 class ProtocolError(RuntimeError):
@@ -144,6 +148,9 @@ class CodexAppServerClient:
         self.version_checked = False
         self.started_at: float | None = None
         self.process_started_at: float | None = None
+        self.execution_retry_at = 0.0
+        self.usage_windows = 0
+        self.usage_generation = 0
 
     def status(self) -> dict:
         with self.lock:
@@ -157,11 +164,63 @@ class CodexAppServerClient:
                     else None
                 ),
                 "started_at": self.process_started_at,
+                "execution_retry_at": self.execution_retry_at,
                 "active_turns": [
                     {"thread_id": thread, **turn}
                     for thread, turn in self.active.items()
                 ],
             }
+
+    def check_execution_capacity(self) -> None:
+        with self.lock:
+            if self.execution_retry_at > time.time():
+                raise ExecutionLimitActive("Codex usage or rate-limit cooldown is active")
+
+    def note_execution_limit(self, error: Any) -> None:
+        if not isinstance(error, dict):
+            return
+        info = error.get("codexErrorInfo")
+        exhausted = info in (
+            "usageLimitExceeded", "apiKeySpendLimitExceeded", "projectSpendLimitExceeded",
+            "organizationSpendLimitExceeded", "gatewaySpendLimitExceeded", "rateLimitExceeded",
+        )
+        if isinstance(info, dict):
+            exhausted = any(isinstance(detail, dict) and detail.get("httpStatusCode") == 429
+                            for detail in info.values())
+        if exhausted:
+            with self.lock:
+                self.execution_retry_at = max(self.execution_retry_at, time.time() + 60)
+            self.notify("worker.changed")
+
+    def observe_usage(self, windows: dict | None) -> None:
+        # Use the account's default Codex bucket to avoid treating a
+        # model-specific quota as exhaustion for the entire account.
+        reset_times = [window.get("resetsAt") for window in (windows or {}).get("codex", {}).values()
+                       if window.get("usedPercent") == 100]
+        resets = max((value for value in reset_times if type(value) in (float, int)), default=0)
+        if resets > time.time():
+            with self.lock:
+                self.execution_retry_at = max(self.execution_retry_at, resets + 1)
+            self.notify("worker.changed")
+
+    @contextlib.contextmanager
+    def measure_account_usage(self) -> Iterator[Callable[[], bool]]:
+        with self.lock:
+            if self.usage_windows:
+                self.usage_generation += 1
+            exclusive = self.usage_windows == 0
+            generation = self.usage_generation
+            self.usage_windows += 1
+
+        def had_exclusive_window() -> bool:
+            with self.lock:
+                return exclusive and generation == self.usage_generation
+
+        try:
+            yield had_exclusive_window
+        finally:
+            with self.lock:
+                self.usage_windows -= 1
 
     def set_state(self, state: str, error: str = "") -> None:
         with self.lock:
@@ -490,8 +549,9 @@ class CodexAppServerClient:
             yield events
         finally:
             with self.lock:
-                self.subscribers.pop(thread_id, None)
-                self.active.pop(thread_id, None)
+                if self.subscribers.get(thread_id) is events:
+                    self.subscribers.pop(thread_id)
+                    self.active.pop(thread_id, None)
             self.notify("worker.changed")
 
     def active_turn(self, thread_id: str, turn_id: str) -> None:

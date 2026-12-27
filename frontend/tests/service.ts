@@ -2,6 +2,7 @@ import { expect, type Page, type WebSocketRoute } from '@playwright/test'
 import { resolve } from 'node:path'
 import type {
   ActivitySnapshot,
+  ActiveExecution,
   ChangeSet,
   ExecutionAttempt,
   ResourceUsage,
@@ -24,6 +25,7 @@ export async function service(page: Page) {
     invitation_poll_interval: 60,
     invitation_manager_enabled: false,
     auto_accept_enabled: false,
+    max_concurrent_jobs: 1,
   }
   const config = {
     desired,
@@ -33,6 +35,7 @@ export async function service(page: Page) {
   }
   const status = {
     paused: false,
+    pause_pending: false,
     phase: 'idle',
     app_server: {
       state: 'starting',
@@ -44,6 +47,12 @@ export async function service(page: Page) {
     running: true,
     active_job: null as number | null,
     active: null as string | null,
+    execution: {
+      max_concurrent_jobs: 1,
+      active_count: 0,
+      available_slots: 1,
+      active_jobs: [] as ActiveExecution[],
+    },
     queue: { queued: 1 },
     errors: {},
     recent_errors: [],
@@ -95,6 +104,8 @@ export async function service(page: Page) {
     job,
     repo,
     software,
+    otherRepositories: [] as (typeof repo)[],
+    otherJobs: new Map<number, { job: typeof job; activity: ActivitySnapshot }>(),
     resourceUsage,
     usage,
     total: 32,
@@ -132,7 +143,10 @@ export async function service(page: Page) {
       expect(req.headers()['x-csrf-token']).toBe('current-token')
       const body = req.postDataJSON()
       writes.push({ path, body })
-      if (path === 'worker') status.paused = body.paused
+      if (path === 'worker') {
+        status.paused = body.paused && status.execution.active_count === 0
+        status.pause_pending = body.paused && status.execution.active_count > 0
+      }
       if (path === 'config') {
         Object.assign(desired, body)
         config.pending = true
@@ -141,6 +155,11 @@ export async function service(page: Page) {
       return route.fulfill({ json: path === 'config' ? config : {} })
     }
     reads.push(path + url.search)
+    const jobRoute = path.match(/^jobs\/(\d+)(?:\/(activity))?$/)
+    if (jobRoute && Number(jobRoute[1]) !== job.id) {
+      const other = state.otherJobs.get(Number(jobRoute[1]))
+      if (other) return route.fulfill({ json: jobRoute[2] ? other.activity : other.job })
+    }
     if (path === 'jobs/1/activity') {
       const { activity } = state
       const cursor = url.searchParams.get('cursor') || ''
@@ -171,9 +190,9 @@ export async function service(page: Page) {
         { ref: 'dev', sha },
         { ref: 'main', sha: 'b'.repeat(40) },
       ],
-      repositories: [repo],
+      repositories: [repo, ...state.otherRepositories],
       jobs: {
-        items: state.total ? [job] : [],
+        items: state.total ? [job, ...Array.from(state.otherJobs.values(), ({ job }) => job)] : [],
         offset: Number(url.searchParams.get('offset')),
         limit: 30,
         total: state.total,
