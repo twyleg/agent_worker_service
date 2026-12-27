@@ -13,6 +13,7 @@ import pytest
 
 from agent_worker_service import github_review as review
 from agent_worker_service import workflow, executor, discovery, github_client
+from agent_worker_service.store import Store
 from test_github_reviews import review_environment, result  # noqa: F401
 from test_github_workflow import CONFIG, environment, local_remote  # noqa: F401
 
@@ -283,6 +284,7 @@ def test_observed_closure_and_reopening_without_notification(environment: Any) -
     github.issue["state"] = "closed"
     due_poll(worker, notifications=False)
     assert not queue.responsibilities() and queue.next() is None
+    assert queue.summary()[0]["state"] == "done"
     github.issue["state"] = "open"
     github.timeline = [{"event": "reopened", "id": 88}]
     due_poll(worker, notifications=False)
@@ -293,6 +295,67 @@ def test_observed_closure_and_reopening_without_notification(environment: Any) -
     worker.next_reconciliation = 0
     due_poll(worker, notifications=False)
     assert queue.next() is None and queue.summary()[0]["state"] == "done"
+
+
+@pytest.mark.parametrize("reason,expected", [("completed", "done"), ("not_planned", "cancelled"), ("duplicate", "cancelled")])
+def test_issue_closure_reason_controls_recent_job_state(environment: Any, reason: str, expected: str) -> None:
+    github, worker, queue = environment
+    store = Store(queue.path)
+    establish_baseline(worker)
+    queue.update(queue.next(), "review")
+    github.issue.update(state="closed", state_reason=reason)
+    due_poll(worker, notifications=False)
+    assert store.jobs()["items"][0]["state"] == expected
+    assert queue.next() is None
+    assert github.posts == []
+
+
+def test_closure_verification_retries_after_restart(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    github, worker, queue = environment
+    establish_baseline(worker)
+    queue.update(queue.next(), "review")
+    github.issue.update(state="closed", state_reason="completed")
+    api = github.api
+
+    def unavailable(path: str, *args: Any, **kwargs: Any) -> Any:
+        if path == f"repos/{REPO}/issues/1":
+            raise RuntimeError("network unavailable")
+        return api(path, *args, **kwargs)
+
+    monkeypatch.setattr(github, "api", unavailable)
+    due_poll(worker, notifications=False)
+    assert queue.next() is None
+    assert queue.summary()[0]["state"] == "cancelled"
+    assert queue.db.execute("SELECT kind FROM investigations").fetchone()[0] == "closure"
+
+    monkeypatch.setattr(github, "api", api)
+    restarted_queue = workflow.Queue(queue.path)
+    try:
+        restarted = workflow.Worker(worker.config.copy(), github, restarted_queue)
+        due_poll(restarted, notifications=False)
+        assert restarted_queue.summary()[0]["state"] == "done"
+        assert not restarted_queue.db.execute("SELECT 1 FROM investigations").fetchone()
+        assert restarted_queue.next() is None
+    finally:
+        restarted_queue.db.close()
+    assert github.posts == []
+
+
+def test_upgrade_rechecks_previously_cancelled_published_review(environment: Any) -> None:
+    github, worker, queue = environment
+    establish_baseline(worker)
+    job = queue.next()
+    queue.save_execution(job["id"], {"publication_state": "review"})
+    queue.update(job, "cancelled")
+    with queue.db:
+        queue.db.execute("DELETE FROM responsibilities")
+        queue.db.execute("DELETE FROM observations")
+        queue.db.execute("DELETE FROM polling_state WHERE key='closure_checks_initialized'")
+    github.issue.update(state="closed", state_reason="completed")
+    due_poll(worker, notifications=False)
+    assert queue.summary()[0]["state"] == "done"
+    assert queue.setting("closure_checks_initialized") is True
+    assert github.posts == []
 
 
 def workflow_pull() -> dict[str, Any]:

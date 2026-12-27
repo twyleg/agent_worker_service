@@ -88,6 +88,7 @@ class Discovery:
             for repo, kind, number in changed | missing_pulls:
                 if kind == "pull" or (repo, number) in responsibilities:
                     self.queue.investigate(repo, number, kind)
+            self.schedule_closure_checks(responsibilities, removed)
             # Include pending jobs from databases created before responsibility tracking.
             cancelled = self.queue.db.execute(
                 "UPDATE jobs SET state='cancelled' WHERE kind='issue' AND state NOT IN ('cancelled', 'superseded', 'done', 'reviewed') "
@@ -114,6 +115,26 @@ class Discovery:
             len(missing_pulls),
             cancelled,
         )
+
+    def schedule_closure_checks(self, responsibilities: set[tuple[str, int]], removed: set[tuple[str, int]]) -> None:
+        # The open-only feed cannot distinguish closure from unassignment.
+        # Keep the verification durable while revoking eligibility immediately.
+        backfill = not self.queue.setting("closure_checks_initialized", False)
+        for job in self.queue.summary():
+            repo, number = job["repo"], job["issue"]
+            resource = (repo, number)
+            if job["kind"] != "issue" or resource in responsibilities or repo not in self.config["repositories"]:
+                continue
+            if job["state"] in ("queued", "running", "failed", "waiting", "review"):
+                self.queue.investigate(repo, number, "closure")
+            elif job["state"] == "cancelled":
+                # Older databases may have cancelled a successfully published
+                # review turn before recording the issue's closure.
+                published_for_review = backfill and self.queue.execution(job["id"]).get("publication_state") == "review"
+                if resource in removed or published_for_review:
+                    self.queue.investigate(repo, number, "closure")
+        if backfill:
+            self.queue.set_setting("closure_checks_initialized", True)
 
     def discover_notifications(self) -> None:
         started = time.monotonic()
@@ -191,6 +212,28 @@ class Discovery:
             relevant,
             self.notification_interval,
         )
+
+    def investigate_closure(self, repo: str, number: int) -> None:
+        try:
+            issue = self.github.api(f"repos/{repo}/issues/{number}")
+        except RuntimeError as error:
+            if "HTTP 404" not in str(error):
+                raise
+            # A deleted or inaccessible issue provides no evidence of completion.
+            return
+        if issue["state"] != "closed" or issue.get("state_reason") not in (None, "completed"):
+            return
+        # Only the current turn reflects the issue's disposition. Earlier
+        # cancelled or superseded turns remain part of the execution history.
+        with self.mutation_guard(repo):
+            if not self.repository_allowed(repo):
+                return
+            job = self.queue.db.execute(
+                "SELECT * FROM jobs WHERE repo=? AND issue=? AND kind='issue' ORDER BY id DESC LIMIT 1",
+                (repo, number),
+            ).fetchone()
+            if job and job["state"] == "cancelled":
+                self.queue.update(job, "done")
 
     def investigate_issue(self, repo: str, number: int, reconcile: bool = False) -> bool:
         if not self.repository_allowed(repo):
@@ -300,6 +343,18 @@ class Discovery:
                 continue
             if not self.repository_allowed(repo):
                 continue  # Approved, but machine access is temporarily blocked.
+            if kind == "closure":
+                try:
+                    if (repo, number) not in responsibilities:
+                        self.investigate_closure(repo, number)
+                    with self.queue.db:
+                        self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind=?", (repo, number, kind))
+                except RateLimitError:
+                    raise
+                except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
+                    # A failed history check must not block work on other issues.
+                    LOGGER.warning("Issue=%s#%s closure verification failed; will retry: %s", repo, number, error)
+                continue
             if kind == "pull" and (repo, number) in processed_pulls:
                 continue  # A failed pull target remains pending until the next poll.
             try:
