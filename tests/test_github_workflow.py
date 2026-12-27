@@ -50,6 +50,10 @@ class FakeGitHub(workflow.GitHub):
         self.notification_interval = 0
         self.discovery_calls: list[tuple[str, str]] = []
 
+    def get_accessible_repositories(self) -> list[dict[str, Any]]:
+        return [{"id": 1, "full_name": "owner/project", "private": False,
+                 "permissions": {"push": True, "admin": False}}]
+
     def get_assigned_issues(self) -> list[dict[str, Any]]:
         self.discovery_calls.append(("issues", ""))
         assigned = [self.issue] if self.issue["state"] == "open" and self.issue["assignees"] else []
@@ -103,7 +107,7 @@ class FakeGitHub(workflow.GitHub):
         if path == "user":
             return {"login": self.login, "id": 42}
         if path == "repos/owner/project":
-            return {"default_branch": "main", "permissions": {"push": True, "admin": False}}
+            return {"id": 1, "default_branch": "main", "permissions": {"push": True, "admin": False}}
         if path.endswith("/permission"):
             return {"permission": "admin"}
         if path.endswith("/protection"):
@@ -117,6 +121,8 @@ class FakeGitHub(workflow.GitHub):
         raise AssertionError(path)
 
     def items(self, path: str) -> list[dict[str, Any]]:
+        if path == "user/repository_invitations":
+            return []
         if path.endswith("/branches"):
             return [{"name": "main", "protected": self.protected}, {"name": "master", "protected": self.protected}]
         if "/issues?" in path:
@@ -564,16 +570,15 @@ def test_poll_logs_registered_scope_and_warns_when_no_repositories(environment: 
     github, worker, queue = environment
     with caplog.at_level("INFO", logger=workflow.LOGGER.name):
         reconcile_poll(worker)
-    assert "Registered repositories being polled: owner/project" in caplog.text
+    assert "Accessible repositories being polled: owner/project" in caplog.text
     assert worker.snapshot["repositories"] == ["owner/project"]
     assert worker.snapshot["developer"] == "developer"
     worker.config["repositories"] = []
     caplog.clear()
     with caplog.at_level("INFO", logger=workflow.LOGGER.name):
         reconcile_poll(worker)
-    assert "Registered repositories being polled: none" in caplog.text
-    assert "Adding a GitHub collaborator does not register a project" in caplog.text
-    assert "verify OWNER/REPO" in caplog.text
+    assert "Accessible repositories being polled: none" in caplog.text
+    assert "No eligible repositories in the current inventory" in caplog.text
 
 
 @pytest.mark.parametrize(

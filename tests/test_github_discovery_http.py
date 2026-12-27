@@ -75,6 +75,45 @@ def server(respond: Responder, request_delay: float = 0) -> Iterator[tuple[clien
         thread.join()
 
 
+def test_reconciliation_counts_exclude_access_discovery(tmp_path: Path) -> None:
+    def respond(path: str, query: dict[str, list[str]], headers: dict[str, str]) -> Response:
+        assert path in ("/issues", "/user/repos")
+        etag = '"inventory"'
+        if headers.get("if-none-match") == etag:
+            return 304, {"ETag": etag}, None
+        return 200, {"ETag": etag}, []
+
+    with server(respond) as (github, requests):
+        queue = workflow.Queue(tmp_path / "queue.sqlite3")
+        worker = workflow.Worker(
+            {"developer": "developer", "manager": "manager", "repositories": []},
+            github, queue,
+        )
+        try:
+            worker.reconciliation.start([])
+            github.get_assigned_issues()
+            before = worker.reconciliation.snapshot()
+
+            def discover_inventory() -> None:
+                github.get_accessible_repositories()
+                github.get_accessible_repositories()
+
+            access = threading.Thread(target=discover_inventory)
+            access.start()
+            access.join(timeout=5)
+            assert not access.is_alive()
+            assert worker.reconciliation.snapshot()["github_discovery_requests"] == 1
+            assert worker.reconciliation.snapshot()["last_progress_at"] == before["last_progress_at"]
+            github.get_assigned_issues()
+            worker.reconciliation.finish("completed")
+            summary = worker.reconciliation.snapshot()
+            assert summary["github_discovery_requests"] == 2
+            assert summary["conditional_responses"] == 1
+            assert [request["status"] for request in requests] == [200, 200, 304, 304]
+        finally:
+            queue.db.close()
+
+
 def test_conditional_paginated_discovery_refreshes_each_page_and_preserves_cache_on_error() -> None:
     versions: dict[int, tuple[str, list[dict[str, int]]]] = {1: ('"one"', [{"id": 1}]), 2: ('"two"', [{"id": 2}])}
     fail_page = 0
@@ -561,3 +600,24 @@ def test_failed_issue_comment_page_cannot_recover_older_publication(tmp_path: Pa
             assert queue.db.execute("SELECT COUNT(*) FROM investigations").fetchone()[0] == 0
         finally:
             queue.db.close()
+
+
+def test_authenticated_repository_discovery_pagination_and_failure():
+    fail = False
+
+    def respond(path, query, headers):
+        assert path == "/user/repos"
+        assert query["affiliation"] == ["owner,collaborator,organization_member"]
+        assert query["visibility"] == ["all"]
+        if query["page"] == ["1"]:
+            return 200, {"Link": '</user/repos?page=2>; rel="next"'}, [{"id": 1, "private": False}]
+        if fail:
+            return 500, {}, {"message": "failed"}
+        return 200, {}, [{"id": 2, "private": True}]
+
+    with server(respond) as (github, requests):
+        assert github.get_accessible_repositories() == [{"id": 1, "private": False}, {"id": 2, "private": True}]
+        fail = True
+        with pytest.raises(RuntimeError, match="HTTP 500"):
+            github.get_accessible_repositories()
+        assert len(requests) == 4

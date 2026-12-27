@@ -14,6 +14,14 @@ def authenticate(github: GitHub, config: dict[str, Any]) -> dict[str, Any]:
     return user
 
 
+class RepositoryAdmissionError(RuntimeError):
+    """The machine account cannot safely process this repository."""
+
+    def __init__(self, message: str, state: str = "blocked") -> None:
+        super().__init__(message)
+        self.state = state
+
+
 def check_repository(github: GitHub, repo: str) -> dict[str, Any]:
     """Check developer access and observable protection, without admin API access.
 
@@ -22,17 +30,17 @@ def check_repository(github: GitHub, repo: str) -> dict[str, Any]:
     """
     metadata: dict[str, Any] = github.api(f"repos/{repo}")
     if (metadata.get("permissions") or {}).get("push") is not True:
-        raise RuntimeError(f"{repo}: developer needs write permission")
+        raise RepositoryAdmissionError(f"{repo}: developer needs write permission", "insufficient")
     if (metadata.get("permissions") or {}).get("admin") is not False:
-        raise RuntimeError(f"{repo}: developer must be a write collaborator, not a repository administrator")
+        raise RepositoryAdmissionError(f"{repo}: developer must be a write collaborator, not a repository administrator", "insufficient")
     if metadata.get("archived") or metadata.get("disabled"):
-        raise RuntimeError(f"{repo}: repository is archived or disabled")
+        raise RepositoryAdmissionError(f"{repo}: repository is archived or disabled")
     branch_info = {item["name"]: item for item in github.items(f"repos/{repo}/branches")}
     branches = {metadata["default_branch"]}
     branches.update(name for name in branch_info if name in ("main", "master"))
     for branch in sorted(branches):
         if branch_info.get(branch, {}).get("protected") is not True:
-            raise RuntimeError(
+            raise RepositoryAdmissionError(
                 f"{repo}:{branch}: branch is unprotected or its protection status is unavailable. "
                 "Restore protection, then run 'agent-worker-service verify' on a trusted machine to verify the full policy."
             )

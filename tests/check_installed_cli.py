@@ -26,7 +26,7 @@ def check_cli(command: list[str], home: Path) -> None:
         subprocess.run([*args, "systemd", action, "--help"], check=True, stdout=subprocess.DEVNULL)
     metadata = json.loads(subprocess.check_output([*args, "systemd", "metadata"], text=True))
     assert metadata["version"] == installed_version.strip()
-    assert metadata["compatibility"] == {"protocol": 1, "state": 1}
+    assert metadata["compatibility"] == {"protocol": 1, "state": 2}
     assert not home.exists(), "Help and version must work before initialization"
 
 
@@ -48,6 +48,7 @@ def main() -> None:
             "templates/job-state.html", "templates/job-transitions.html", "templates/job-context.html",
             "templates/history-table.html", "templates/repository-table.html",
             "templates/settings-desired.html", "templates/settings-effective.html", "templates/software-update.html",
+            "templates/invitation-table.html",
             "systemd/agent-worker-service.service",
         ):
             assert package.joinpath("resources", asset).is_file(), asset

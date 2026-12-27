@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -99,6 +100,7 @@ class GitHub:
         from github import Auth, Github
 
         self.client = Github(auth=Auth.Token(token or read_token()), per_page=100, timeout=30, retry=0)
+        self.request_lock = threading.RLock()
         self.retry_at = 0.0
         self.rate_limits: dict[str, int] | None = None
         self.backoff = 0
@@ -107,15 +109,19 @@ class GitHub:
         self.notification_interval: int | None = None
         self.notification_polled_at = 0.0
         self.discovery_requests = 0
-        self.api_requests = 0
-        self.conditional_responses = 0
-        self.request_observer: Callable[[], None] | None = None
+        # Access discovery and workflow polling share this client. Attribute
+        # reconciliation requests only to the workflow thread.
+        self.request_progress = threading.local()
         self.not_modified = 0
 
     def api(self, path: str, method: str = "GET", body: Any = None, pages: bool = False) -> Any:
         return self._request(path, method, lambda: self._api(path, method, body or {}, pages))
 
     def _request(self, path: str, method: str, operation: Callable[[], Any]) -> Any:
+        with self.request_lock:
+            return self._request_locked(path, method, operation)
+
+    def _request_locked(self, path: str, method: str, operation: Callable[[], Any]) -> Any:
         from github import GithubException, RateLimitExceededException
         from requests import RequestException
 
@@ -171,6 +177,22 @@ class GitHub:
         except RequestException:
             raise RuntimeError("GitHub API connection failed; check connectivity and retry") from None
 
+    @property
+    def api_requests(self) -> int:
+        return getattr(self.request_progress, "requests", 0)
+
+    @property
+    def conditional_responses(self) -> int:
+        return getattr(self.request_progress, "conditional", 0)
+
+    @property
+    def request_observer(self) -> Callable[[], None] | None:
+        return getattr(self.request_progress, "observer", None)
+
+    @request_observer.setter
+    def request_observer(self, observer: Callable[[], None] | None) -> None:
+        self.request_progress.observer = observer
+
     @contextmanager
     def observe_requests(self) -> Iterator[None]:
         # PyGithub operations can issue several JSON requests, including
@@ -180,14 +202,14 @@ class GitHub:
         request = requester.requestJson
 
         def counted(*args: Any, **kwargs: Any) -> Any:
-            self.api_requests += 1
+            self.request_progress.requests = self.api_requests + 1
             observer = self.request_observer
             if observer is not None:
                 observer()
             try:
                 response = request(*args, **kwargs)
                 if response[0] == 304:
-                    self.conditional_responses += 1
+                    self.request_progress.conditional = self.conditional_responses + 1
                 return response
             finally:
                 if observer is not None:
@@ -198,6 +220,12 @@ class GitHub:
             yield
         finally:
             requester.requestJson = request
+
+    def get_accessible_repositories(self) -> list[dict[str, Any]]:
+        return self._collection("/user/repos", {
+            "affiliation": "owner,collaborator,organization_member",
+            "visibility": "all", "per_page": 100,
+        })
 
     def get_assigned_issues(self) -> list[dict[str, Any]]:
         return self._collection("/issues", {"filter": "assigned", "state": "open", "per_page": 100})
@@ -293,12 +321,17 @@ class GitHub:
         query = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
         if path == "user" and method == "GET":
             return self.client.get_user().raw_data
+        if len(parts) == 2 and parts[0] == "users" and method == "GET":
+            return self.client.get_user(parts[1]).raw_data
         if parts[:2] == ["user", "repository_invitations"]:
             user = self.client.get_user()
             if method == "GET" and len(parts) == 2 and pages:
                 return [snapshot(invitation) for invitation in user.get_invitations()]
             if method == "PATCH" and len(parts) == 3:
                 user.accept_invitation(int(parts[2]))
+                return None
+            if method == "DELETE" and len(parts) == 3:
+                self.client.requester.requestJsonAndCheck("DELETE", f"/user/repository_invitations/{int(parts[2])}")
                 return None
         if len(parts) < 3 or parts[0] != "repos":
             raise ValueError("Unsupported GitHub workflow operation")

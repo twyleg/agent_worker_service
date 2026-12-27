@@ -56,6 +56,19 @@ class Store:
                     END;
             """)
             with queue.db:
+                columns = {row["name"] for row in queue.db.execute("PRAGMA table_info(repositories)")}
+                for name, definition in (
+                    ("github_id", "INTEGER"), ("blacklisted", "INTEGER NOT NULL DEFAULT 0"),
+                    ("visibility", "TEXT"), ("permissions", "TEXT"), ("discovered_at", "REAL"),
+                    ("original_name", "TEXT"), ("original_url_name", "TEXT"),
+                    ("last_name", "TEXT"), ("checkout_namespace", "TEXT"),
+                    ("unrestricted", "INTEGER NOT NULL DEFAULT 0"),
+                ):
+                    if name not in columns:
+                        queue.db.execute(f"ALTER TABLE repositories ADD COLUMN {name} {definition}")
+                        if name == "unrestricted":
+                            queue.db.execute("UPDATE repositories SET unrestricted=1")
+                queue.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS repositories_github_id ON repositories(github_id)")
                 queue.db.execute("INSERT OR IGNORE INTO service_settings VALUES (1, ?, 0)", (RuntimeSettings().model_dump_json(),))
         finally:
             queue.db.close()
@@ -103,28 +116,43 @@ class Store:
     def register(self, repo: str) -> dict:
         repo = validate_repo(repo).lower()
         with self.connection() as db:
-            changed = db.execute("INSERT OR IGNORE INTO repositories VALUES (?, ?, 'pending', '', ?)", (repo, uuid.uuid4().hex, time.time())).rowcount
+            changed = db.execute("INSERT OR IGNORE INTO repositories(name, generation, state, error, approved_at) VALUES (?, ?, 'pending', '', ?)", (repo, uuid.uuid4().hex, time.time())).rowcount
             result = dict(db.execute("SELECT * FROM repositories WHERE name=?", (repo,)).fetchone())
         if changed:
             self.notify("repositories.changed")
         return result
 
     def remove(self, repo: str) -> None:
-        repo = validate_repo(repo).lower()
+        self.set_monitoring(repo, False)
+
+    def set_monitoring(self, repo: str | int, enabled: bool) -> None:
+        field, value = ("github_id", repo) if type(repo) is int else ("name", validate_repo(repo).lower())
         with self.connection() as db:
-            if not db.execute("DELETE FROM repositories WHERE name=?", (repo,)).rowcount:
-                raise Missing("Repository is not registered")
-            db.execute("UPDATE jobs SET state='cancelled', error='' WHERE repo=? AND state IN ('queued','running','failed','waiting','review')", (repo,))
-            for table in ("responsibilities", "observations", "investigations", "associations"):
-                db.execute(f"DELETE FROM {table} WHERE repo=?", (repo,))
+            db.execute("BEGIN IMMEDIATE")
+            record = db.execute(f"SELECT blacklisted FROM repositories WHERE {field}=?", (value,)).fetchone()
+            if record is None:
+                raise Missing("Repository is unknown")
+            if bool(record["blacklisted"]) != (not enabled):
+                # Revocation must invalidate the current worker's admission,
+                # even if the repository is enabled again before Codex returns.
+                db.execute(f"UPDATE repositories SET blacklisted=?, generation=? WHERE {field}=?",
+                           (int(not enabled), uuid.uuid4().hex, value))
         self.notify("repositories.changed")
         self.notify("jobs.changed")
 
-    def admission(self, repo: str, generation: str, state: str, error: str = "") -> None:
+    def set_unrestricted(self, repo: str | int, enabled: bool) -> None:
+        field, value = ("github_id", repo) if type(repo) is int else ("name", validate_repo(repo).lower())
+        with self.connection() as db:
+            if not db.execute(f"UPDATE repositories SET unrestricted=? WHERE {field}=?", (int(enabled), value)).rowcount:
+                raise Missing("Repository is unknown")
+        self.notify("repositories.changed")
+
+    def admission(self, repo: str, generation: str | None, state: str, error: str = "") -> None:
         with self.connection() as db:
             changed = db.execute(
-                "UPDATE repositories SET state=?, error=? WHERE name=? AND generation=? AND (state!=? OR error!=?)",
-                (state, error, repo, generation, state, error),
+                "UPDATE repositories SET state=?, error=?, generation=CASE WHEN state='ready' AND ?!='ready' "
+                "THEN ? ELSE generation END WHERE name=? AND generation=? AND (state!=? OR error!=?)",
+                (state, error, state, uuid.uuid4().hex, repo, generation, state, error),
             ).rowcount
         if changed:
             self.notify("repositories.changed")
@@ -133,8 +161,20 @@ class Store:
         with self.connection() as db:
             query = "SELECT 1 FROM repositories WHERE name=? AND generation=?"
             if ready:
-                query += " AND state='ready'"
+                query += " AND state='ready' AND blacklisted=0"
             return db.execute(query, (repo, generation)).fetchone() is not None
+
+    def repository_identity(self, repo: str) -> int | None:
+        with self.connection() as db:
+            row = db.execute("SELECT github_id FROM repositories WHERE name=?", (repo,)).fetchone()
+            return row[0] if row else None
+
+    def unrestricted(self, repo: str, generation: str | None) -> bool:
+        with self.connection() as db:
+            return db.execute(
+                "SELECT 1 FROM repositories WHERE name=? AND generation=? AND state='ready' AND blacklisted=0 AND unrestricted=1",
+                (repo, generation),
+            ).fetchone() is not None
 
     def jobs(self, *, state: str | None = None, repo: str | None = None, kind: str | None = None,
              offset: int = 0, limit: int = 50) -> dict:
@@ -186,12 +226,18 @@ class Store:
                 "cancelled", "superseded", "done", "review", "waiting"
             ):
                 job["execution"]["publication_update_unavailable"] = True
+        parked = job["repo"].startswith("@")
+        if parked:
+            job["repository_id"] = int(job["repo"][1:])
+            job["repo"] = context["repository"]
         job["title"] = context["issue"].get("title", "")
         job["issue_url"] = f"https://github.com/{job['repo']}/{'pull' if job['kind'] == 'review' else 'issues'}/{job['issue']}"
         pull = context.get("pull_request")
         associated = job.pop("associated_pull")
         pull_number = pull["number"] if pull else associated
         job["pull_url"] = f"https://github.com/{job['repo']}/pull/{pull_number}" if pull_number else (job["issue_url"] if job["kind"] == "review" else None)
+        if parked:
+            job["issue_url"] = job["pull_url"] = None
         if details:
             job["context"] = context
         return job
@@ -211,7 +257,7 @@ class Store:
             AND COALESCE(json_extract(context, '$.publication.fingerprint'), '') = fingerprint)
         AND NOT (COALESCE(json_extract(execution, '$.publication_state'), '') = 'failed'
             AND json_extract(execution, '$.configuration.error') IS NOT NULL)
-        AND repo IN (SELECT name FROM repositories WHERE state='ready')
+        AND repo IN (SELECT name FROM repositories WHERE state='ready' AND blacklisted=0)
         AND id IN (SELECT MAX(id) FROM jobs GROUP BY repo, issue, kind)
         AND NOT EXISTS (SELECT 1 FROM jobs other WHERE other.repo=jobs.repo
             AND other.issue=jobs.issue AND other.kind=jobs.kind AND other.state IN ('queued','running'))"""

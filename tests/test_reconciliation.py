@@ -29,7 +29,7 @@ from test_service import (
     wait_for,
 )
 
-from agent_worker_service import discovery, reconciliation, workflow
+from agent_worker_service import reconciliation, workflow
 from agent_worker_service.github_client import RateLimitError
 from agent_worker_service.redaction import Redactor
 
@@ -43,18 +43,17 @@ def test_progress_snapshot_counts_and_persistence(
     worker.config["repositories"] = [REPO, failed, skipped]
     worker.redactor = Redactor("secret-message")
     worker.reconciliation.redactor = worker.redactor
-    monkeypatch.setattr(discovery, "check_repository", lambda github, repo: None)
+    monkeypatch.setattr(worker, "verify_repository", Mock())
     worker.discover_responsibilities()
     events = []
     queue.notify = lambda topic, *_: events.append(topic)
     original = github.items
     calls: list[str] = []
-    github.api_requests = 0
-    github.conditional_responses = 0
+    github.request_progress = threading.local()
 
     def items(path: str) -> list[dict[str, Any]]:
         calls.append(path)
-        github.api_requests += 1
+        github.request_progress.requests = github.api_requests + 1
         if path == f"repos/{REPO}/pulls?state=open":
             snapshot = worker.reconciliation.snapshot()
             assert snapshot["state"] == "running"
@@ -67,7 +66,7 @@ def test_progress_snapshot_counts_and_persistence(
             # A change in the registry cannot add a new target mid-run.
             worker.config["repositories"].append("owner/new")
             worker.config["repositories"].remove(skipped)
-            github.conditional_responses += 1
+            github.request_progress.conditional = github.conditional_responses + 1
         if path == f"repos/{failed}/pulls?state=open":
             assert worker.reconciliation.snapshot()["repositories"]["processed"] == 1
             raise RuntimeError("unavailable secret-message")
@@ -109,7 +108,7 @@ def test_aborted_reconciliation(
     environment: Any, monkeypatch: pytest.MonkeyPatch, error: Exception, expected: str
 ) -> None:
     github, worker, queue = environment
-    monkeypatch.setattr(discovery, "check_repository", Mock())
+    monkeypatch.setattr(worker, "verify_repository", Mock())
     monkeypatch.setattr(github, "items", Mock(side_effect=error))
     worker.last_reconciliation = 42.0
     with queue.db:

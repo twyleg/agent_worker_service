@@ -67,6 +67,7 @@ def context(github: Any, config: dict[str, Any], repo: str, pull: dict[str, Any]
     if not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", sha) for sha in (head, base)):
         raise ValueError("GitHub returned an invalid review commit SHA")
     return {
+        "fingerprint_repository": config.get("original_names", {}).get(repo, repo),
         "kind": "review",
         "repository": repo,
         "issue": {"number": pull["number"], "title": pull["title"], "body": pull.get("body"), "html_url": pull["html_url"]},
@@ -78,7 +79,7 @@ def context(github: Any, config: dict[str, Any], repo: str, pull: dict[str, Any]
 
 def marker(task: dict[str, Any]) -> str:
     key = hashlib.sha256(
-        f"{task['repository']}:{task['issue']['number']}:{task['request_id']}:{task['head_sha']}".encode()
+        f"{task.get('fingerprint_repository', task['repository'])}:{task['issue']['number']}:{task['request_id']}:{task['head_sha']}".encode()
     ).hexdigest()
     return f"<!-- agent-worker-review:{key} -->"
 

@@ -21,7 +21,7 @@ from .executor import Executor, LocalExecutor
 from .discovery import Discovery
 from .git_operations import atomic_json, command
 from .github_client import GitHub, RateLimitError
-from .protection import authenticate, check_repository
+from agent_worker_service.protection import RepositoryAdmissionError, authenticate, check_repository
 from .queue import Queue
 from .redaction import Redactor
 from . import github_review
@@ -44,6 +44,8 @@ class Worker(Discovery):
         allowed: Callable[[str], bool] | None = None,
         mutation_guard: Callable[[str], Any] | None = None,
         reconciliation_started: Callable[[], None] | None = None,
+        unrestricted_allowed: Callable[[str], bool] | None = None,
+        admission_failed: Callable[[str, str, str], None] | None = None,
     ) -> None:
         validate_poll_config(config)
         self.config, self.github, self.queue = config, github, queue
@@ -54,6 +56,8 @@ class Worker(Discovery):
         self.credential_path = credential_path
         self.allowed = allowed or (lambda repo: True)
         self.mutation_guard = mutation_guard or (lambda repo: contextlib.nullcontext())
+        self.unrestricted_allowed = unrestricted_allowed
+        self.admission_failed = admission_failed
         self.authenticated = False
         self.next_responsibility = 0.0
         self.next_reconciliation = 0.0
@@ -97,7 +101,7 @@ class Worker(Discovery):
                 "next_responsibility": next_responsibility if self.config["repositories"] else None,
                 "next_notification": next_notification if self.config["repositories"] else None,
                 "next_reconciliation": next_reconciliation if self.config["repositories"] else None,
-                "effective_config": {key: self.config.get(key) for key in ("interval", "reconciliation_interval", "notification_overlap", "agent_id", "model", "reasoning_effort")},
+                "effective_config": {key: self.config.get(key) for key in ("interval", "reconciliation_interval", "notification_overlap", "agent_id", "model", "reasoning_effort", "repository_discovery_interval", "invitation_poll_interval", "invitation_manager_enabled", "auto_accept_enabled")},
             })
 
         if self.snapshot != previous:
@@ -118,6 +122,34 @@ class Worker(Discovery):
         if self.credential_path is not None:
             kwargs.update(credential_path=self.credential_path, redactor=self.redactor)
         return command(*args, **kwargs)
+
+    def verify_repository(self, repo: str) -> dict[str, Any]:
+        try:
+            metadata = check_repository(self.github, repo)
+        except RepositoryAdmissionError as error:
+            if self.admission_failed is not None:
+                self.admission_failed(repo, error.state, str(error))
+            raise
+        expected = self.config.get("repository_ids", {}).get(repo)
+        if expected is not None and metadata.get("id") != expected:
+            if self.admission_failed is not None:
+                self.admission_failed(repo, "inaccessible", "Repository identity has changed; refresh discovery")
+            raise RepositoryRemoved(repo)
+        return metadata
+
+    def checkout_path(self, repo: str, resource: str) -> Path:
+        namespace = self.config.get("checkout_namespaces", {}).get(repo) or repo
+        return self.checkouts / namespace / resource
+
+    def checkout_origin(self, repo: str, path: Path) -> bool:
+        remote = self.git("git", "remote", "get-url", "origin", cwd=path)
+        expected = f"https://github.com/{repo}.git"
+        identifier = self.config.get("repository_ids", {}).get(repo)
+        aliases = self.config.get("repository_aliases", {}).get(identifier, [])
+        if remote != expected and remote in {f"https://github.com/{alias}.git" for alias in aliases}:
+            self.git("git", "remote", "set-url", "origin", expected, cwd=path)
+            return True
+        return remote == expected
 
     def current_context(self, job: sqlite3.Row) -> dict[str, Any] | None:
         repo, number = job["repo"], job["issue"]
@@ -275,7 +307,7 @@ class Worker(Discovery):
             if not self.repository_allowed(job["repo"]) or not self.confirm_issue_eligibility(job):
                 raise RepositoryRemoved(job["repo"])
             authenticate(self.github, self.config)
-            check_repository(self.github, job["repo"])
+            self.verify_repository(job["repo"])
             self.lifecycle(job, f"**{label}**\n\nJob {job['id']}\n\n" + statistics(data), state)
         except Exception:
             data = self.queue.execution(job["id"])
@@ -303,7 +335,7 @@ class Worker(Discovery):
             lines.append(f"- {label}: {escape(json.dumps(self.redactor.value(value), ensure_ascii=True))}")
         lines.extend([f"- Error: {error}", "", "Adjust or remove the `model:` and/or `reasoning:` labels and write a new comment to trigger another execution."])
         authenticate(self.github, self.config)
-        check_repository(self.github, job["repo"])
+        self.verify_repository(job["repo"])
         if self.lifecycle(job, "\n".join(lines), "failed", issue_marker(job, self.config.get("agent_id"), "failed")):
             self.queue.update(job, "failed", self.redactor.text(error))
 
@@ -315,7 +347,7 @@ class Worker(Discovery):
             self.queue.update(job, "cancelled")
             return
         user = authenticate(self.github, self.config)
-        metadata = check_repository(self.github, repo)
+        metadata = self.verify_repository(repo)
         context = self.refresh_issue(job)
         if context is None:
             return
@@ -338,7 +370,7 @@ class Worker(Discovery):
             self.reject_configuration(job, configuration, configuration["error"])
             return
         branch, base = branch_name(number), metadata["default_branch"]
-        path = self.checkouts / repo / f"issue-{number}"
+        path = self.checkout_path(repo, f"issue-{number}")
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
             LOGGER.info("Job=%s cloning repository=%s into %s", job["id"], repo, path)
@@ -347,8 +379,7 @@ class Worker(Discovery):
             self.git("git", "checkout", "-b", branch, f"origin/{start}", cwd=path)
         if self.git("git", "branch", "--show-current", cwd=path) != branch:
             raise RuntimeError(f"Unexpected branch in {path}; resolve manually")
-        remote = self.git("git", "remote", "get-url", "origin", cwd=path)
-        if remote != f"https://github.com/{repo}.git":
+        if not self.checkout_origin(repo, path):
             raise RuntimeError(f"Unexpected origin in {path}; resolve manually")
         LOGGER.info("Job=%s synchronizing branch=%s checkout=%s", job["id"], branch, path)
         self.git("git", "fetch", "origin", cwd=path)
@@ -378,7 +409,7 @@ class Worker(Discovery):
             if context is None:
                 return
             authenticate(self.github, self.config)
-            check_repository(self.github, repo)
+            self.verify_repository(repo)
             try:
                 validate(configuration, path)
             except InvalidJobConfiguration as error:
@@ -386,6 +417,8 @@ class Worker(Discovery):
                 return
             LOGGER.info("Job=%s starting Codex; output=%s", job["id"], directory / "codex.log")
             config = dict(self.config)
+            if self.unrestricted_allowed is not None:
+                config["repository_unrestricted"] = self.unrestricted_allowed(repo)
             for field in ("model", "reasoning_effort"):
                 config[field] = configuration[field]["value"]
             data = self.queue.execution(job["id"])
@@ -436,7 +469,7 @@ class Worker(Discovery):
             self.queue.update(job, "cancelled")
             return
         authenticate(self.github, self.config)
-        check_repository(self.github, repo)
+        self.verify_repository(repo)
         latest = self.refresh_issue(job)
         if latest is None:
             return
@@ -516,7 +549,7 @@ class Worker(Discovery):
         if not self.repository_allowed(repo):
             self.queue.update(job, "cancelled")
             return
-        check_repository(self.github, repo)
+        self.verify_repository(repo)
         reviews = self.github.items(f"repos/{repo}/pulls/{number}/reviews")
         if github_review.published(task, reviews, self.config["developer"]):
             LOGGER.info("Review job=%s already published; skipping duplicate", job["id"])
@@ -530,12 +563,12 @@ class Worker(Discovery):
             self.queue.update(job, "superseded")
             self.queue.enqueue(current)
             return
-        path = self.checkouts / repo / f"review-pr-{number}"
+        path = self.checkout_path(repo, f"review-pr-{number}")
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
             LOGGER.info("Review job=%s cloning repository=%s", job["id"], repo)
             self.git("git", "clone", "--", f"https://github.com/{repo}.git", str(path))
-        if self.git("git", "remote", "get-url", "origin", cwd=path) != f"https://github.com/{repo}.git":
+        if not self.checkout_origin(repo, path):
             raise RuntimeError("Review checkout has an unexpected origin")
         if self.git("git", "status", "--porcelain", cwd=path):
             raise RuntimeError(f"Review checkout contains modifications; resolve manually: {path}")
@@ -566,7 +599,7 @@ class Worker(Discovery):
                 self.queue.enqueue(current)
                 return
             authenticate(self.github, self.config)
-            check_repository(self.github, repo)
+            self.verify_repository(repo)
             review_task = dict(task, existing_reviews=reviews, inline_comments=self.github.items(f"repos/{repo}/pulls/{number}/comments"))
             LOGGER.info("Review job=%s starting Codex: PR=%s#%s head=%s output=%s", job["id"], repo, number, task["head_sha"], directory / "codex.log")
             result = self.executor.review(path, review_task, directory, self.config)
@@ -577,7 +610,7 @@ class Worker(Discovery):
             self.queue.update(job, "cancelled")
             return
         authenticate(self.github, self.config)
-        check_repository(self.github, repo)
+        self.verify_repository(repo)
         latest = github_review.context(self.github, self.config, repo, self.github.api(f"repos/{repo}/pulls/{number}"))
         if latest is None:
             self.queue.update(job, "cancelled")

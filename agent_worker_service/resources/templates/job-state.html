@@ -5,7 +5,7 @@
 <section class="panel"><dl>
   <dt>Repository</dt><dd>{{ job.repo }}</dd><dt>Kind</dt><dd>{{ job.kind }}</dd>
   <dt>State</dt><dd><span class="state {{ job.state }}">{{ job.state }}</span></dd>
-  <dt>GitHub</dt><dd><a href="{{ job.issue_url }}">Open {{ job.kind }}</a>{% if job.pull_url and job.pull_url != job.issue_url %} · <a href="{{ job.pull_url }}">Pull request</a>{% endif %}</dd>
+  <dt>GitHub</dt><dd>{% if job.issue_url %}<a href="{{ job.issue_url }}">Open {{ job.kind }}</a>{% else %}Repository name reassigned{% endif %}{% if job.pull_url and job.pull_url != job.issue_url %} · <a href="{{ job.pull_url }}">Pull request</a>{% endif %}</dd>
   {% if job.execution and job.execution.configuration %}
   {% for field, label in [('model', 'Model'), ('reasoning_effort', 'Reasoning effort')] %}
   {% set option = job.execution.configuration[field] %}

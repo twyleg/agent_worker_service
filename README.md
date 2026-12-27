@@ -40,11 +40,11 @@ passing `--home /absolute/path` before the subcommand. It contains
 - `config/identity.json` with the machine and manager usernames and unrestricted execution opt-in.
 - `config/github-token`, `config/management-token` and `config/registration-token` with separate credentials, mode 0600.
 - `state/queue.sqlite3` and SQLite WAL files with configuration, repository
-  approvals, job history and transitions, assignments, notifications,
+  inventory, blacklist, invitation history and trust identities, job history and transitions, assignments, notifications,
   investigations and polling state.
 - `state/worker.lock` with the exclusive process lock.
 - `state/runs/JOB_ID/` with the structured result, private task context and Codex log.
-- `checkouts/OWNER/REPO/` with per-issue development branches and separate detached review checkouts.
+- `checkouts/@REPOSITORY_ID/` with per-issue development branches and separate detached review checkouts. Migrated checkouts retain their existing paths.
 - `logs/workflow.log` with redacted rotating service logs.
 
 Directories are private to the service account. To renew the machine token,
@@ -68,18 +68,16 @@ ssh -N -L 8765:127.0.0.1:8765 user@service-machine
 Use the same address for trusted verification and HTTP management. To expose
 the service on a network, use an authenticated TLS reverse proxy and restrict
 network access. Basic and bearer tokens need encrypted transport outside the
-machine. A browser session can manage runtime state, add repositories directly
-and remove repositories. Direct registration skips trusted manager-side
-verification, so grant management access only to trusted operators who can
-approve repositories themselves. The separate registration credential is only
+machine. A browser session can manage runtime state, local repository monitoring and
+GitHub invitations. Grant management access only to trusted operators. The separate registration credential is only
 valid for the trusted verification registration endpoint. Browser forms require
 a CSRF token. API bearer clients send the
 credential explicitly on each request. Job data and logs are escaped in HTML
 and known credentials are redacted before display.
 
-**Unrestricted issue execution is a trust decision.** Codex runs as the same
-Linux user as the service with `danger-full-access` and approval policy
-`never`. It can access that user's home, the service configuration and other
+**Unrestricted issue execution is a trust decision.** When explicitly enabled
+for both the instance and repository, Codex runs as the same Linux user as
+the service with `danger-full-access` and approval policy `never`. It can access that user's home, the service configuration and other
 credentials, files and processes available to the user. Run under a dedicated
 account or isolated machine with only the machine-account credentials and
 repositories you trust. GitHub branch protection and the worker's publication
@@ -88,7 +86,7 @@ PR review runs explicitly use the read-only Codex sandbox with a detached
 checkout pinned to the reviewed SHA. The service owns GitHub writes and Git
 pushes. Keep the manager token on a separate trusted machine.
 
-## Approve a repository
+## Discover and monitor repositories
 
 Create separate GitHub accounts and credentials.
 
@@ -113,47 +111,152 @@ through GitHub before approval.
   `.github/CODEOWNERS`, `CODEOWNERS` or `docs/CODEOWNERS` on each branch.
   Classic branch protection is required for verification.
 
-Invite the machine account as a write collaborator via GitHub. From the
-trusted machine, install the same package and run
+Invite the machine account as a write collaborator via GitHub. From a trusted
+machine, verify the manager's access, protection and effective CODEOWNERS.
 
 ```bash
 agent-worker-service verify OWNER/REPO \
-  --manager MANAGER_ACCOUNT --developer MACHINE_ACCOUNT \
-  --service-url http://127.0.0.1:8765
+  --manager MANAGER_ACCOUNT --developer MACHINE_ACCOUNT
 ```
 
-The first hidden prompt requests the manager token. After verifying identity,
-manager permission, protection and effective CODEOWNERS, the second prompt
-requests the separate service registration credential from
-`config/registration-token`. The command sends the verified repository name
-and identities, authenticated with the registration credential. It never sends
-the manager token to the service. Omit `--service-url` to verify without
-registration. HTTP connections to non-loopback hosts are rejected by the
-verification command. For remote services use HTTPS or SSH forwarding.
+This command uses the manager token locally. Continue to verify detailed branch
+policy on a trusted machine when protection changes. The worker independently
+authenticates its machine token, checks write access, absence of administrator
+privileges, repository state and visible protection on the default and existing
+main/master branches.
 
-Alternatively, open **Repositories** in the web UI, enter `OWNER/REPO` under
-**Add a repository directly** and submit the form. This requires the management
-credential and skips the manager identity and permission checks, detailed branch
-protection verification and CODEOWNERS verification. Use trusted verification
-to confirm those policies. HTTP clients can use `POST /api/v1/repositories/direct`
-with the management credential and a JSON body containing `repository`.
+The worker inventories repositories at startup using the authenticated
+`GET /user/repos` endpoint with ownership, collaboration and organization
+membership affiliations, for both public and private repositories. Public
+repositories outside those affiliations are excluded. The default discovery
+interval is 60 seconds, separate from the issue and notification intervals.
+The repository page shows access, effective permissions, monitoring state,
+last discovery and the local execution opt-in. Type in the column filters to
+search the displayed inventory immediately. Use the two checkboxes at the
+right of each row to disable monitoring or allow unrestricted execution.
+Use **Refresh repositories**
+to request discovery immediately. Full paginated responses are collected and
+validated before updating the database. A failed refresh retains the last
+successful inventory. API cooldowns defer discovery and issue polling.
+A dedicated access scheduler services repository and invitation deadlines even
+while Codex is running. Changes to a running repository's name revoke its old
+name immediately, with job history migration deferred until the turn ends.
 
-Both registration methods queue admission for the running service.
-The worker independently verifies its machine identity, accepts matching
-invitations only for approved repositories, then checks write permission,
-absence of admin permission, repository state and visible protection on the
-default and main/master branches. The repository page shows pending, ready or
-blocked admission and errors. The service repeats observable protection and
-eligibility checks during discovery and before execution and publication.
-Since machine credentials cannot inspect detailed branch policy, repeat the
-trusted verification periodically and whenever repository protection changes.
+### Blacklist and execution settings
 
-Remove a repository through the UI or API. Removal revokes eligibility and
-cancels its pending job states. A running Codex process is allowed to finish
-locally, but the worker will refuse further publication. A removal racing with
-an already initiated Git push or GitHub mutation takes effect after that
-operation returns. Checkouts and job history are retained. Re-register the
-repository to resume work.
+Newly accessible repositories are eligible by default once their admission
+checks pass. Repositories with insufficient access, administrator privileges,
+unprotected branches or inaccessible status cannot start jobs. The local
+blacklist is independent of permission status. Check **Disable monitoring** to blacklist
+a repository and clear it to remove the repository from the blacklist.
+Blacklisting takes effect immediately, retains queued jobs, history and
+checkouts, and prevents new discovery and claims. Running Codex processes can
+finish locally. Subsequent publication is prevented; revocation is serialized
+with each irreversible GitHub write or Git push. Existing assignment and
+deduplication rules continue to apply after re-enabling monitoring.
+
+Repository IDs identify inventory entries across transfers, renames and access
+loss. Repositories are never removed from GitHub by local monitoring changes.
+New repositories use the workspace-write Codex sandbox when issue execution
+is enabled for the instance. Operators can explicitly enable unrestricted
+execution in the repository page for repositories they trust, provided the
+instance was initialized with `--allow-unrestricted`. Invitation acceptance
+and repository discovery never enable that repository opt-in automatically.
+PR reviews remain read-only.
+
+### Migration and initial synchronization
+
+On first startup after upgrading, the service adds inventory fields to the
+existing SQLite state and reconciles prior watchlist entries by name with
+GitHub repository IDs, including old names that GitHub redirects after a transfer.
+Ambiguous legacy name collisions are reported and require reconciliation before
+monitoring can resume. Existing approvals retain their repository execution
+opt-in, job history, results and checkout paths. The old watchlist physically
+deleted removed entries, so exclusions deleted by older versions cannot be
+recovered reliably. Use the dashboard blacklist to record those exclusions
+again. Existing access without a watchlist entry becomes eligible.
+
+The first discovery uses the same assigned-open-issue baseline and current
+review-request reconciliation as normal polling. Existing publication
+fingerprints and review markers identify completed turns. Historical comments
+are collected as context for currently eligible, unpublished work and are
+never treated as individual new jobs. Manager feedback changing a published
+fingerprint remains legitimate pending work. Previously processed notifications
+and local job history remain in SQLite. New monitoring and re-enabling use
+this same baseline.
+
+The schema and invitation authorization change advance managed state
+compatibility to generation 2. A generation 1 managed A/B installation must
+be stopped and upgraded offline, with a consistent backup of its state
+directory and checkout data. Record the current service home, listener and
+enablement, then uninstall the old managed integration using its existing
+`systemd uninstall` command (this stops the service and preserves its data).
+After backing up the private data directory, install the new wheel using
+`pipx install --force NEW_WHEEL` and reinstall the integration with the saved
+home and listener options. Restore the desired enablement and start the service;
+do not reinitialize the credentials. The existing managed updater intentionally
+rejects cross-generation activation and rollback. Restart the upgraded service
+against the existing data directory to perform the migration. Future managed
+updates within generation 2 can use the normal update procedure.
+
+The legacy registration endpoints and `verify --service-url` remain available
+for existing clients as inventory refresh requests. Registration does not grant
+access, clear a blacklist or approve invitations. The legacy delete endpoint
+now blacklists the repository locally.
+
+### Repository invitations
+
+Under **Settings**, the invitation manager role and automatic acceptance are
+both disabled by default. Enable the manager role on only one AWS instance per
+authenticated GitHub account. Each instance has its own persistent settings
+and blacklist and independently applies normal issue and review assignment
+rules. The invitation manager role has no effect on job routing.
+
+The invitation polling interval defaults to 60 seconds. Pending repository
+invitations appear in Settings along with inviter, repository, permission,
+creation time and trust status. Use **Refresh invitations** to request a new
+list. The manager instance can accept an invitation or decline it after
+explicit confirmation. With automatic acceptance enabled, it accepts only
+invitations whose current inviter's immutable GitHub user ID is on the trusted
+inviter list. Trust is independent of repository ownership. Unknown or
+untrusted invitations remain pending. A manual acceptance never adds trust.
+The trusted list accepts GitHub usernames, resolves them to account IDs, and
+deduplicates across username changes. Removing a trusted user affects future
+automatic acceptance only. Invitation history records processing time,
+automatic/manual decisions, withdrawals or external processing that can no
+longer be distinguished, and errors.
+
+Successful acceptance requests immediate inventory discovery. API failures
+leave pending invitations available for retry; the worker re-fetches the
+current invitation before acting so a withdrawn or previously processed
+invitation cannot be processed again. Organization membership invitations
+are outside this workflow.
+
+Automatic acceptance expands the set of repositories whose content Codex may
+read. Only trust inviters whose judgment you trust, restrict access to the
+management credential, and review repository protections before granting
+unrestricted execution. The registration credential and manager-side
+verification cannot accept invitations or modify trust settings.
+
+```mermaid
+flowchart TD
+    Start[Startup or discovery deadline] --> Inventory[Fetch complete authenticated repository list]
+    Manual[Dashboard refresh] --> Inventory
+    Inventory --> Complete{Complete refresh?}
+    Complete -->|No| Retain[Keep last successful inventory and retry later]
+    Complete -->|Yes| Reconcile[Reconcile GitHub IDs and access]
+    Reconcile --> Admission{Write access, protected branches and monitoring enabled?}
+    Admission -->|Yes| Poll[Existing assignment and notification discovery]
+    Admission -->|No| Block[Retain inventory and job history; block claims]
+    Invitation[Invitation deadline or refresh] --> Pending[Fetch pending repository invitations]
+    Pending --> Trust{Manager role and automatic acceptance and trusted inviter?}
+    Trust -->|No| Review[Display pending invitation]
+    Trust -->|Yes| Current[Revalidate invitation identity]
+    Review -->|Authorized manual decision| Current
+    Current --> Decision[Accept or explicitly decline]
+    Decision --> History[Record outcome]
+    History -->|Accepted| Inventory
+```
 
 ## Work through issues and review requests
 
@@ -236,7 +339,8 @@ to load the latest desired configuration if another session changes it.
 The dashboard's **Repository reconciliation** panel shows the current or most
 recent full reconciliation, including its processed/total repository count,
 percentage, current repository and operation, elapsed time, new jobs, GitHub
-requests and HTTP 304 responses. Expand **Repository details** to inspect
+requests and HTTP 304 responses. The counters exclude concurrent repository
+inventory and invitation discovery requests. Expand **Repository details** to inspect
 pending, running, completed, skipped and failed repositories, their cumulative
 processing time, newly queued jobs and any redacted error or skip reason.
 A pending repository may already have completed targeted investigations and
@@ -308,7 +412,7 @@ Adjust or remove the labels and write a new manager comment to try again.
 
 ```mermaid
 flowchart TD
-    Claim[Claim issue job] --> Refresh[Refresh issue and eligibility]
+    Claim[Claim issue job from monitored inventory] --> Refresh[Refresh issue and eligibility]
     Refresh --> Resolve[Resolve current labels and defaults]
     Resolve --> Validate{Configuration valid?}
     Validate -->|No| Reject[Record failed job and publish error]
@@ -376,10 +480,18 @@ management bearer credential (or HTTP Basic with a CSRF header for mutation).
 | GET | /jobs/{id}/logs/stream | Incremental redacted log, optional opaque cursor |
 | GET | /session | Current CSRF token for authenticated browser actions |
 | POST | /jobs/{id}/retries | Queue eligible failed job |
-| GET | /repositories | Repository admission states |
-| POST | /repositories | Approve repository with separate registration credential |
-| POST | /repositories/direct | Register directly with management authentication |
-| DELETE | /repositories/{owner}/{repo} | Revoke approval |
+| GET | /repositories | Discovered inventory, access, permission and blacklist states |
+| POST | /repositories | Legacy registration and inventory refresh with separate registration credential |
+| POST | /repositories/direct | Legacy direct registration and inventory refresh |
+| DELETE | /repositories/{owner}/{repo} | Blacklist locally |
+| POST | /repositories/refresh | Request immediate repository discovery |
+| PATCH | /repository-identities/{id}/monitoring | Set `enabled` to change blacklist by immutable ID |
+| PATCH | /repository-identities/{id}/unrestricted | Explicit per-repository execution opt-in |
+| GET | /invitations | Pending invitations, processing history and trusted identities |
+| POST | /invitations/refresh | Request immediate invitation refresh |
+| POST | /invitations/{id}/decision | Set `accept`; declining requires `confirmed: true` |
+| POST | /trusted-inviters | Resolve and trust a GitHub `login` |
+| DELETE | /trusted-inviters/{id} | Remove trust by immutable user ID |
 | GET | /config | Identity and desired/effective runtime settings |
 | PATCH | /config | Validated partial runtime configuration |
 | POST | /polls | Request a poll, respecting cooldowns |
@@ -416,18 +528,21 @@ management -X PATCH -H 'Content-Type: application/json' -d '{"paused":false}' "$
 management "$base/jobs/1/logs?limit=8192"
 management -X POST "$base/jobs/1/retries"
 management "$base/repositories"
-management -X POST -H 'Content-Type: application/json' -d '{"repository":"OWNER/REPO"}' "$base/repositories/direct"
+management -X POST "$base/repositories/refresh"
 management -X DELETE "$base/repositories/OWNER/REPO"
 ```
 
 Change runtime fields `interval`, `reconciliation_interval`,
-`notification_overlap` (positive integer seconds), `agent_id`, `model` and
+`notification_overlap`, `repository_discovery_interval`, `invitation_poll_interval`
+(positive integer seconds), `invitation_manager_enabled`, `auto_accept_enabled`
+(booleans), `agent_id`, `model` and
 `reasoning_effort` (minimal/low/medium/high/xhigh). Null clears model, effort or
 agent ID. Model/effort are passed to subsequent Codex invocations as CLI
 options. Settings are persisted, with effective settings and pending updates
 displayed separately while a job is busy. Pausing prevents the next job claim
 while discovery can continue. Multiple poll requests coalesce. A request
-received during Codex is handled after its turn and any rate-limit cooldown.
+to poll issues received during Codex is handled after its turn and any rate-limit
+cooldown. Repository and invitation refreshes run on the independent access scheduler.
 The service uses a heartbeat and independent SQLite read connections while
 the execution thread is blocked, so status, history and logs stay available.
 
@@ -490,7 +605,7 @@ through REST.
 | `heartbeat.changed` | Heartbeat changed. `heartbeat` contains the Unix timestamp. |
 | `jobs.changed` | Job history, state, context or association changed. Optional `job_ids` narrows the change. |
 | `job.log.changed` | Redacted Codex output was flushed. Optional `log_job_ids` narrows the change. |
-| `repositories.changed` | Registration, removal or admission state changed. |
+| `repositories.changed` | Repository inventory, blacklist or admission state changed. |
 | `configuration.changed` | Desired or effective runtime settings changed. |
 
 An event can omit job IDs when a change affects multiple jobs or a burst
@@ -767,7 +882,7 @@ worker reaches quiescence, writes are blocked during activation. The helper
 stops the service and acquires the worker lease before taking the backup.
 
 The candidate is started with the same service home, credentials, queue,
-repository registry and checkouts. It cannot claim jobs or poll GitHub while
+repository inventory and checkouts. It cannot claim jobs or poll GitHub while
 the gate is set. The helper checks `/api/v1/health`, `/api/v1/version` and the
 authenticated status on the local listener, with bounded timeouts, including
 systemd MainPID, expected installation prefix, version, commit and worker
@@ -776,7 +891,7 @@ cleared. The previous installation remains available until its inactive slot
 is reused for another update.
 
 Managed activation requires the same explicit startup protocol and persistent
-state generation, currently both `1`. Versions predating this mechanism or
+state generation, currently protocol `1` and state `2`. Versions predating this mechanism or
 advertising a different generation are rejected before stopping AWS. The
 helper also compares the actual SQLite schema and `user_version` before and
 after candidate startup. The existing schema is initialized by `Queue` and
@@ -841,10 +956,9 @@ older snapshot over newer shared state merely to change software versions.
    original directory untouched and do not start both workers on the same
    machine-account assignments.
 2. Install and initialize the new service in its own directory, verify each
-   repository with the trusted command and start it. Use the browser or API
-   to pause while checking admission and recovered job history. To pause
-   before registration, start the service with no repositories, then pause
-   it before registering.
+   repository with the trusted command and start it. Ensure issue assignments
+   are appropriate before startup because repositories are discovered automatically.
+   Use the browser or API to pause while checking admission and recovered job history.
 3. Eligible issue publications and associated workflow branches/PRs can be
    recovered from GitHub, as can still-relevant standalone review markers.
    Manager feedback added after the most recent publication triggers one new
@@ -949,13 +1063,12 @@ layout to avoid including stale files in the wheel.
 
 The CLI uses `simple-python-app` 0.4.1 for command registration and dispatch.
 Existing commands, options, exit codes, credential prompts, service data
-directories and the systemd unit work with this release. Existing service state and configuration need no migration for this release.
+directories and the systemd unit work with this release. The inventory migration extends the existing SQLite database while retaining job and event history.
 Managed activation requires versions that advertise the compatible startup and state contract.
 
 Tests use local HTTP servers for the real PyGithub adapter, fake GitHub representations
 for workflow tests, temporary Git repositories and a fake Codex executable.
-The end-to-end service test registers a repository through the authenticated
-HTTP API, discovers an issue, runs the executable, checks a responsive browser
+The end-to-end service test discovers an accessible repository and assigned issue, runs the executable, checks a responsive browser
 and API during execution, publishes the result, restarts, recovers in a fresh
 database and processes one follow-up turn. Other coverage includes
 authentication, CSRF, admission, revocation during execution, settings,
@@ -965,6 +1078,12 @@ changes, coalescing, disconnection, recovery and incremental redacted logs.
 Managed-update tests use fake systemd, pipx, GitHub ref and local health
 responses plus real temporary SQLite databases and the fake Codex executable.
 No actual user service, pipx installation or lingering setting is modified.
+Inventory tests exercise authenticated paginated discovery, local ID reconciliation,
+blacklist persistence, repository name reuse and invitation decisions with fake
+GitHub responses. Development entry points are `Inventory.discover`,
+`Inventory.refresh_invitations` and `Inventory.process`; scheduler deadlines
+and management operations are coordinated by `Runtime`. Browser and REST
+mutations share the same runtime methods and management authorization.
 The [disposable VM acceptance procedure](tests/disposable_vm.md) covers the
 boot and UI activation checks that require a real guest.
 

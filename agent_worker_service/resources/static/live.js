@@ -110,7 +110,60 @@ function showHeartbeat() {
     }
 }
 
+// Column filters are local to the browser and survive live inventory updates.
+function filterRepositories(table) {
+    const filters = [...table.querySelectorAll('[data-repository-filter]')]
+        .map(input => input.value.trim().toLowerCase());
+    let matches = 0;
+    table.querySelectorAll('[data-repository-row]').forEach(row => {
+        row.hidden = !filters.every((filter, index) => {
+            const cell = row.cells[index];
+            const value = cell.dataset.filterValue ?? cell.textContent;
+            return value.toLowerCase().includes(filter);
+        });
+        if (!row.hidden) matches++;
+    });
+    table.querySelector('[data-repository-empty]').hidden = matches > 0;
+}
+
+const pendingRepositoryActions = new Set();
+
+function prepareRepositoryTable(region, previous = null) {
+    const table = region.querySelector('[data-repository-table]');
+    if (!table) return;
+    table.dataset.interactive = 'true';
+    table.querySelector('[data-repository-filters]').hidden = false;
+    const previousFilters = previous?.querySelectorAll('[data-repository-filter]');
+    table.querySelectorAll('[data-repository-filter]').forEach((input, index) => {
+        if (previousFilters?.[index]) input.value = previousFilters[index].value;
+    });
+    table.querySelectorAll('[data-repository-toggle]').forEach(checkbox => {
+        checkbox.hidden = false;
+        if (!checkbox.disabled && pendingRepositoryActions.has(checkbox.form.getAttribute('action'))) {
+            checkbox.disabled = true;
+            checkbox.dataset.pending = 'true';
+        }
+    });
+    filterRepositories(table);
+}
+
+prepareRepositoryTable(document);
+document.addEventListener('input', event => {
+    if (event.target.matches('[data-repository-filter]')) {
+        filterRepositories(event.target.closest('[data-repository-table]'));
+    }
+});
+document.addEventListener('change', event => {
+    const checkbox = event.target;
+    if (!checkbox.matches('[data-repository-toggle]')) return;
+    checkbox.form.elements.enabled.value = String(
+        checkbox.checked === (checkbox.dataset.enabledWhenChecked === 'true')
+    );
+    checkbox.form.requestSubmit();
+});
+
 function replaceRegion(current, next) {
+    prepareRepositoryTable(next, current);
     // Keep details open and restore table scrolling and keyboard focus.
     const active = document.activeElement;
     const focusable = 'a, button, input, select, summary, [tabindex]';
@@ -326,10 +379,17 @@ async function connect() {
 // submit through the same HTTP handlers and let invalidations refresh the UI.
 document.addEventListener('submit', async event => {
     const form = event.target;
-    if (form.method !== 'post' || socket?.readyState !== WebSocket.OPEN) return;
+    const repositoryToggle = form.querySelector('[data-repository-toggle]');
+    if (form.method !== 'post' || (!repositoryToggle && socket?.readyState !== WebSocket.OPEN)) return;
     event.preventDefault();
-    if (form.dataset.submitting) return;
+    const action = form.getAttribute('action');
+    if (form.dataset.submitting || pendingRepositoryActions.has(action)) return;
     form.dataset.submitting = 'true';
+    if (repositoryToggle) {
+        pendingRepositoryActions.add(action);
+        repositoryToggle.disabled = true;
+        repositoryToggle.dataset.pending = 'true';
+    }
     const values = formValues(form);
     const send = () => fetch(form.action, {method: 'POST', body: new FormData(form), headers: {'X-Live-Action': '1'}});
     try {
@@ -352,16 +412,27 @@ document.addEventListener('submit', async event => {
         const path = new URL(form.action).pathname;
         if (path.includes('/software/') && form.elements.confirmed) form.elements.confirmed.checked = false;
         const topics = path.includes('/software/') ? ['software.changed'] :
-            path.includes('/settings') ? ['configuration.changed'] :
+            (path.includes('/settings') || path.includes('/invitation') || path.includes('/trusted-inviter')) ? ['configuration.changed'] :
             path.includes('/retry/') ? ['jobs.changed'] :
             path.includes('/reconcile') ? ['reconciliation.changed'] :
-            path.includes('/repository') || path.includes('/remove/') ? ['repositories.changed'] : ['worker.changed'];
-        refreshTopics(topics);
+            path.includes('/repository') || path.includes('/monitoring') || path.includes('/remove/') ? ['repositories.changed'] : ['worker.changed'];
+        if (!repositoryToggle) refreshTopics(topics);
     } catch (error) {
+        if (repositoryToggle) repositoryToggle.checked = repositoryToggle.defaultChecked;
         actionError.textContent = error.message;
         actionError.hidden = false;
     } finally {
         delete form.dataset.submitting;
+        if (repositoryToggle) {
+            pendingRepositoryActions.delete(action);
+            document.querySelectorAll('[data-repository-toggle][data-pending]').forEach(checkbox => {
+                if (checkbox.form.getAttribute('action') === action) {
+                    checkbox.disabled = false;
+                    delete checkbox.dataset.pending;
+                }
+            });
+            regions.find(region => region.name === 'repository-table')?.refresh.request();
+        }
     }
 });
 

@@ -26,6 +26,7 @@ RESULT_SCHEMA = {
 def run_codex(
     workdir: Path, context: dict[str, Any], directory: Path, manager: str, *,
     model: str | None = None, reasoning_effort: str | None = None,
+    sandbox: str = "danger-full-access",
     redactor: Redactor | None = None, log_changed: Callable[[], None] | None = None,
 ) -> dict[str, str]:
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -77,7 +78,7 @@ def run_codex(
     code = None
     try:
         code = run_process(
-            ["codex", "--sandbox", "danger-full-access", "--ask-for-approval", "never", "exec",
+            ["codex", "--sandbox", sandbox, "--ask-for-approval", "never", "exec",
              "--json", *codex_options(model, reasoning_effort), "--output-schema", str(schema),
              "--output-last-message", str(answer), "-"],
             cwd=workdir, input=prompt, log_path=log_path, timeout=7200, redactor=redactor,
@@ -134,9 +135,11 @@ class LocalExecutor:
     def issue(self, workdir: Path, context: dict, directory: Path, config: dict) -> dict:
         if not config.get("allow_unrestricted"):
             raise RuntimeError("Unrestricted Codex execution requires explicit opt-in in service init")
+        options = self.options(config, directory)
+        if not config.get("repository_unrestricted", True):
+            options["sandbox"] = "workspace-write"
         try:
-            return self.redactor.value(run_codex(workdir, context, directory, config["manager"],
-                **self.options(config, directory)))
+            return self.redactor.value(run_codex(workdir, context, directory, config["manager"], **options))
         finally:
             self.clean_output(directory)
 

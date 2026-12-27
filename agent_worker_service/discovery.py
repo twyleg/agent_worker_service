@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from agent_worker_service import github_review
 from agent_worker_service.context import collect_context, eligible_issue, is_workflow_pull
 from agent_worker_service.github_client import RateLimitError
-from agent_worker_service.protection import authenticate, check_repository
+from agent_worker_service.protection import authenticate
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
 
@@ -25,7 +25,7 @@ class Discovery:
     def registered_repo(self, name: str) -> str | None:
         if not isinstance(name, str):
             raise ValueError("Invalid repository name in GitHub collection")
-        return next((repo for repo in self.config["repositories"] if repo.lower() == name.lower()), None)
+        return next((repo for repo in self.config["repositories"] if repo.lower() == name.lower() and self.repository_allowed(repo)), None)
 
     def discover_responsibilities(self) -> None:
         started = time.monotonic()
@@ -93,9 +93,10 @@ class Discovery:
             cancelled = self.queue.db.execute(
                 "UPDATE jobs SET state='cancelled' WHERE kind='issue' AND state NOT IN ('cancelled', 'superseded', 'done', 'reviewed') "
                 "AND NOT EXISTS (SELECT 1 FROM responsibilities WHERE responsibilities.repo=jobs.repo AND responsibilities.issue=jobs.issue)"
+                + (" AND repo IN (SELECT name FROM repositories WHERE state='ready' AND blacklisted=0)" if "original_names" in self.config else "")
             ).rowcount
             for row in self.queue.db.execute("SELECT DISTINCT repo FROM jobs WHERE kind='review'").fetchall():
-                if row[0] not in self.config["repositories"]:
+                if row[0] not in self.config["repositories"] and "original_names" not in self.config:
                     cancelled += self.queue.db.execute(
                         "UPDATE jobs SET state='cancelled' WHERE repo=? AND kind='review' AND state NOT IN ('cancelled', 'superseded', 'done', 'reviewed')",
                         (row[0],),
@@ -372,7 +373,7 @@ class Discovery:
                 continue  # A failed pull target remains pending until the next poll.
             try:
                 if repo not in checked:
-                    check_repository(self.github, repo)
+                    self.verify_repository(repo)
                     checked.add(repo)
                 if kind == "issue":
                     queued += self.investigate_issue_once(repo, number, collected, reconcile)
@@ -441,7 +442,7 @@ class Discovery:
             self.reconciliation.operation(repo, "Checking repository access")
             try:
                 if repo not in checked:
-                    check_repository(self.github, repo)
+                    self.verify_repository(repo)
                     checked.add(repo)
                 self.reconciliation.operation(repo, "Listing open pull requests")
                 pulls = self.github.items(f"repos/{repo}/pulls?state=open")
@@ -518,10 +519,10 @@ class Discovery:
             len(self.config["repositories"]),
             f"assigned_agent:{self.config['agent_id']}" if self.config.get("agent_id") is not None else "default",
         )
-        LOGGER.info("Registered repositories being polled: %s", ", ".join(self.config["repositories"]) or "none")
+        LOGGER.info("Accessible repositories being polled: %s", ", ".join(self.config["repositories"]) or "none")
         if not self.config["repositories"]:
             LOGGER.warning(
-                "No repositories registered. Adding a GitHub collaborator does not register a project; run 'agent-worker-service verify OWNER/REPO' on a trusted machine"
+                "No eligible repositories in the current inventory"
             )
         if not self.authenticated:
             self.reconciliation.operation(None, "Authenticating with GitHub")

@@ -231,12 +231,6 @@ class Reconciliation:
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
             run = copy.deepcopy(self.run)
-            if run["state"] == "running":
-                requests, conditional = self.counters()
-                run.update(
-                    github_discovery_requests=requests - self.baseline[0],
-                    conditional_responses=conditional - self.baseline[1],
-                )
         now = run.get(
             "finished_at",
             run.get("last_progress_at") if run.get("recovered_at") else time.time(),
