@@ -548,3 +548,24 @@ def test_failed_issue_comment_page_cannot_recover_older_publication(tmp_path: Pa
             assert queue.db.execute("SELECT COUNT(*) FROM investigations").fetchone()[0] == 0
         finally:
             queue.db.close()
+
+
+def test_authenticated_repository_discovery_pagination_and_failure():
+    fail = False
+
+    def respond(path, query, headers):
+        assert path == "/user/repos"
+        assert query["affiliation"] == ["owner,collaborator,organization_member"]
+        assert query["visibility"] == ["all"]
+        if query["page"] == ["1"]:
+            return 200, {"Link": '</user/repos?page=2>; rel="next"'}, [{"id": 1, "private": False}]
+        if fail:
+            return 500, {}, {"message": "failed"}
+        return 200, {}, [{"id": 2, "private": True}]
+
+    with server(respond) as (github, requests):
+        assert github.get_accessible_repositories() == [{"id": 1, "private": False}, {"id": 2, "private": True}]
+        fail = True
+        with pytest.raises(RuntimeError, match="HTTP 500"):
+            github.get_accessible_repositories()
+        assert len(requests) == 4

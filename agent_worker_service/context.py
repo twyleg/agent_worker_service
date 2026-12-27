@@ -223,6 +223,10 @@ def collect_context(
         "reviews": [event(item) for item in discussion],
         "publication": latest_publication(comments, config["developer"], pull),
     }
+    original = config.get("original_names", {}).get(repo, repo)
+    if original != repo or repo in config.get("original_url_names", {}):
+        context["fingerprint_repository"] = original
+        context["fingerprint_url_repository"] = config.get("original_url_names", {}).get(repo, original)
     reopened = [event for event in github.items(f"repos/{repo}/issues/{number}/timeline") if event.get("event") == "reopened"]
     if reopened:
         identifier = reopened[-1].get("id") or reopened[-1].get("node_id")
@@ -237,11 +241,20 @@ def collect_context(
 def fingerprint(context: dict[str, Any]) -> str:
     if context.get("kind") == "review":
         relevant = {key: context[key] for key in ("kind", "repository", "head_sha", "base_sha", "request_id")}
+        relevant["repository"] = context.get("fingerprint_repository", context["repository"])
         relevant["number"] = context["issue"]["number"]
         return hashlib.sha256(json.dumps(relevant, sort_keys=True).encode()).hexdigest()
     # PR creation and publishing replies are outcomes. Exclude their metadata
     # and keep the digest compatible with the original issue context format.
     relevant = {key: context[key] for key in ("repository", "manager", "issue", "comments", "reviews", "reopened") if key in context}
+    original = context.get("fingerprint_repository")
+    if original:
+        relevant["repository"] = original
+        relevant["issue"] = dict(relevant["issue"])
+        url = relevant["issue"].get("html_url")
+        if url:
+            url_name = context.get("fingerprint_url_repository", original)
+            relevant["issue"]["html_url"] = f"https://github.com/{url_name}/issues/{relevant['issue']['number']}"
     if context.get("manager"):
         for field in ("comments", "reviews"):
             relevant[field] = [item for item in by_manager(context[field], context["manager"]) if item.get("state") in (None, "CHANGES_REQUESTED", "COMMENTED")]

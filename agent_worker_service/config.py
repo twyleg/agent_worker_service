@@ -14,6 +14,10 @@ class RuntimeSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     interval: int = Field(default=10, ge=1, le=86400)
     reconciliation_interval: int = Field(default=600, ge=1, le=604800)
+    repository_discovery_interval: int = Field(default=60, ge=1, le=86400)
+    invitation_poll_interval: int = Field(default=60, ge=1, le=86400)
+    invitation_manager_enabled: bool = False
+    auto_accept_enabled: bool = False
     notification_overlap: int = Field(default=60, ge=1, le=86400)
     agent_id: str | None = Field(default=None, max_length=200)
     model: str | None = Field(default=None, max_length=200)

@@ -19,6 +19,7 @@ LOGGER = logging.getLogger("agent_worker_service.workflow")
 class Queue:
     def __init__(self, path: Path, notify: Notify = ignore_change) -> None:
         self.notify = notify
+        self.enforce_inventory = False
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = path
         self.db = sqlite3.connect(path, timeout=5)
@@ -144,6 +145,9 @@ class Queue:
         repo, issue, digest = context["repository"], context["issue"]["number"], fingerprint(context)
         with self.job_changes():
             self.db.execute("BEGIN IMMEDIATE")
+            if self.enforce_inventory:
+                if not self.db.execute("SELECT 1 FROM repositories WHERE name=? AND state='ready' AND blacklisted=0", (repo,)).fetchone():
+                    return False
             if context.get("kind") == "review":
                 for completed in self.db.execute("SELECT context FROM jobs WHERE repo=? AND issue=? AND kind='review' AND state='reviewed'", (repo, issue)):
                     previous = json.loads(completed["context"])

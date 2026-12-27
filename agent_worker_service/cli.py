@@ -90,7 +90,7 @@ class Application(SubcommandApplication):
         verify.parser.add_argument("--manager", required=True)
         verify.parser.add_argument("--developer", required=True)
         verify.parser.add_argument("--token-stdin", action="store_true", help="Read manager token from standard input")
-        verify.parser.add_argument("--service-url", help="After verification, register through this authenticated API")
+        verify.parser.add_argument("--service-url", help="After verification, request repository discovery through this authenticated API")
 
         systemd = self.root_command.add_subcommand("systemd", "Manage the systemd user service", "Manage the systemd user service")
         install = systemd.add_subcommand("install", "Install the managed unit and launcher", handler=self.systemd_install)
@@ -233,7 +233,7 @@ class Application(SubcommandApplication):
             raise RuntimeError("Could not reach service registration API") from None
         if response.status_code != 202:
             raise RuntimeError(f"Service rejected repository registration (HTTP {response.status_code})")
-        print(f"{repo}: registration queued; check the service repository page for machine access validation")
+        print(f"{repo}: inventory refresh requested; check the service repository page for machine access validation")
         return 0
 
 

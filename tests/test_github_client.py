@@ -118,7 +118,7 @@ def api_server() -> Iterator[tuple[str, list[tuple[str, str, Any, str | None]]]]
             if status != 204:
                 self.wfile.write(json.dumps(result).encode())
 
-        do_GET = do_POST = do_PATCH = do_PUT = respond
+        do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = respond
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -168,6 +168,8 @@ def test_real_pygithub_pagination_and_workflow_operations(api_server: Any) -> No
         github.api("repos/owner/project/collaborators/developer", "PUT", {"permission": "push"})
         assert github.items("user/repository_invitations")[0]["id"] == 7
         github.api("user/repository_invitations/7", "PATCH")
+        github.api("user/repository_invitations/7", "DELETE")
+        assert any(method == "DELETE" and path == "/user/repository_invitations/7" for method, path, _, _ in requests)
         assert all(auth == "token test-token-sensitive" for _, _, _, auth in requests)
         assert github.rate_limits == {"remaining": 4999, "limit": 5000, "reset": 2000000000}
         assert any(method == "POST" and body == {"reviewers": ["manager"]} for method, _, body, _ in requests)

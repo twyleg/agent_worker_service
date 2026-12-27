@@ -5,6 +5,7 @@ import base64
 import binascii
 import contextlib
 import hmac
+import json
 import math
 import re
 import secrets
@@ -56,10 +57,31 @@ class SettingsPatch(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     interval: int | None = Field(default=None, ge=1, le=86400)
     reconciliation_interval: int | None = Field(default=None, ge=1, le=604800)
+    repository_discovery_interval: int | None = Field(default=None, ge=1, le=86400)
+    invitation_poll_interval: int | None = Field(default=None, ge=1, le=86400)
+    invitation_manager_enabled: bool | None = None
+    auto_accept_enabled: bool | None = None
     notification_overlap: int | None = Field(default=None, ge=1, le=86400)
     agent_id: str | None = Field(default=None, max_length=200)
     model: str | None = Field(default=None, max_length=200)
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = None
+
+
+class Monitoring(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    enabled: bool
+
+
+class InvitationDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    accept: bool
+    confirmed: bool = False
+
+
+class TrustedInviter(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    login: str
+    expected_id: int | None = None
 
 
 class Pause(BaseModel):
@@ -243,7 +265,14 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         return service.redactor.value(value)
 
     def repositories():
-        return public([{key: value for key, value in item.items() if key != "generation"} for item in service.store.repositories()])
+        items = []
+        for record in service.store.repositories():
+            item = {key: value for key, value in record.items() if key != "generation"}
+            item["name_reused"] = item["name"].startswith("@")
+            item["name"] = item["last_name"] or item["name"]
+            item["permissions"] = json.loads(item["permissions"]) if item["permissions"] else None
+            items.append(item)
+        return public(items)
 
     def configuration():
         status = service.status()
@@ -252,7 +281,7 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
 
     @api.get("/health")
     def health():
-        if not service.thread or not service.thread.is_alive():
+        if not service.thread or not service.thread.is_alive() or not service.access_thread or not service.access_thread.is_alive():
             return JSONResponse({"status": "unavailable"}, status_code=503)
         return {"status": "ok"}
 
@@ -331,6 +360,54 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     def remove_repository(owner: str, repo: str):
         service.remove(f"{owner}/{repo}")
 
+    @api.post("/repositories/refresh", status_code=202, dependencies=[Depends(mutation)])
+    def refresh_repositories():
+        service.request_repository_refresh()
+        return {"status": "queued"}
+
+    @api.patch("/repositories/{owner}/{repo}/monitoring", dependencies=[Depends(mutation)])
+    def monitoring(owner: str, repo: str, body: Monitoring):
+        service.set_monitoring(f"{owner}/{repo}", body.enabled)
+        return {"enabled": body.enabled}
+
+    @api.patch("/repositories/{owner}/{repo}/unrestricted", dependencies=[Depends(mutation)])
+    def repository_execution(owner: str, repo: str, body: Monitoring):
+        service.set_unrestricted(f"{owner}/{repo}", body.enabled)
+        return {"enabled": body.enabled}
+
+    @api.patch("/repository-identities/{identifier}/monitoring", dependencies=[Depends(mutation)])
+    def monitoring_by_id(identifier: int, body: Monitoring):
+        service.set_monitoring(identifier, body.enabled)
+        return {"enabled": body.enabled}
+
+    @api.patch("/repository-identities/{identifier}/unrestricted", dependencies=[Depends(mutation)])
+    def execution_by_id(identifier: int, body: Monitoring):
+        service.set_unrestricted(identifier, body.enabled)
+        return {"enabled": body.enabled}
+
+    @api.get("/invitations", dependencies=[Depends(management)])
+    def invitation_list():
+        return public({"invitations": service.inventory.invitations(), "trusted": service.inventory.trusted()})
+
+    @api.post("/invitations/refresh", status_code=202, dependencies=[Depends(mutation)])
+    def refresh_invitations():
+        service.request_invitation_refresh()
+        return {"status": "queued"}
+
+    @api.post("/invitations/{identifier}/decision", dependencies=[Depends(mutation)])
+    def invitation_decision(identifier: int, body: InvitationDecision):
+        service.process_invitation(identifier, body.accept, body.confirmed)
+        return {"status": "processed"}
+
+    @api.post("/trusted-inviters", dependencies=[Depends(mutation)])
+    def trust_inviter(body: TrustedInviter):
+        service.trust_inviter(body.login, body.expected_id)
+        return {"status": "saved"}
+
+    @api.delete("/trusted-inviters/{identifier}", status_code=204, dependencies=[Depends(mutation)])
+    def untrust_inviter(identifier: int):
+        service.untrust_inviter(identifier)
+
     @api.get("/config", dependencies=[Depends(management)])
     def get_config():
         return configuration()
@@ -399,7 +476,7 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         "jobs.html": {"history-table"},
         "job.html": {"job-state", "job-transitions", "job-context"},
         "repositories.html": {"repository-table"},
-        "settings.html": {"settings-desired", "settings-effective", "software-update"},
+        "settings.html": {"settings-desired", "settings-effective", "software-update", "invitation-table"},
     }
 
     def render(request: Request, template: str, **data) -> Response:
@@ -426,7 +503,8 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
             return render(request, "dashboard.html", **dashboard_usage())
         if fragment == "recent-jobs":
             return render(request, "dashboard.html", history=jobs(offset=0, limit=8))
-        data = {"status": service.status(), "repos": repositories()}
+        data = {"status": service.status(), "repos": repositories(), "last_discovery": service.inventory.last_discovery(),
+                "allow_unrestricted": service.identity.allow_unrestricted}
         if not request.headers.get("X-Live-Fragment"):
             data["history"] = jobs(offset=0, limit=8)
         return render(request, "dashboard.html", **data)
@@ -444,8 +522,16 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         return render(request, "job.html", **data)
 
     @app.get("/repositories", response_class=HTMLResponse, dependencies=[Depends(browser)])
-    def repo_page(request: Request) -> Response:
-        data = {"repos": repositories()}
+    def repo_page(request: Request, search: str = "", status: str = "all") -> Response:
+        repos = [row for row in repositories() if search.lower() in row["name"].lower()]
+        if status == "monitored":
+            repos = [row for row in repos if row["state"] == "ready" and not row["blacklisted"]]
+        elif status == "blacklisted":
+            repos = [row for row in repos if row["blacklisted"]]
+        elif status in ("insufficient", "inaccessible", "blocked"):
+            repos = [row for row in repos if row["state"] == status]
+        data = {"repos": repos, "last_discovery": service.inventory.last_discovery(),
+                "search": search, "filter_status": status, "allow_unrestricted": service.identity.allow_unrestricted}
         if not request.headers.get("X-Live-Fragment"):
             data["config"] = configuration()
         return render(request, "repositories.html", **data)
@@ -470,7 +556,9 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
                         update_data["selected"] = match
                 except (ValueError, UpdateError) as error:
                     update_data["ref_error"] = service.redactor.text(str(error))
-        return render(request, "settings.html", config=configuration(), **catalog, **update_data)
+        return render(request, "settings.html", config=configuration(),
+                      invitations=public(service.inventory.invitations()), trusted=public(service.inventory.trusted()),
+                      **catalog, **update_data)
 
     @app.post("/actions/software/install", dependencies=[Depends(browser_mutation)])
     def browser_software_install(request: Request, source: Annotated[RefSource, Form()],
@@ -518,6 +606,52 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         service.remove(f"{owner}/{repo}")
         return redirect(request, "/repositories")
 
+    @app.post("/actions/repository-refresh", dependencies=[Depends(browser_mutation)])
+    def browser_repository_refresh(request: Request) -> Response:
+        service.request_repository_refresh()
+        return redirect(request, "/repositories")
+
+    @app.post("/actions/monitoring/{owner}/{repo}", dependencies=[Depends(browser_mutation)])
+    def browser_monitoring(request: Request, owner: str, repo: str, enabled: Annotated[bool, Form()]) -> Response:
+        service.set_monitoring(f"{owner}/{repo}", enabled)
+        return redirect(request, "/repositories")
+
+    @app.post("/actions/repository-execution/{owner}/{repo}", dependencies=[Depends(browser_mutation)])
+    def browser_execution(request: Request, owner: str, repo: str, enabled: Annotated[bool, Form()]) -> Response:
+        service.set_unrestricted(f"{owner}/{repo}", enabled)
+        return redirect(request, "/repositories")
+
+    @app.post("/actions/monitoring-id/{identifier}", dependencies=[Depends(browser_mutation)])
+    def browser_monitoring_id(request: Request, identifier: int, enabled: Annotated[bool, Form()]) -> Response:
+        service.set_monitoring(identifier, enabled)
+        return redirect(request, "/repositories")
+
+    @app.post("/actions/repository-execution-id/{identifier}", dependencies=[Depends(browser_mutation)])
+    def browser_execution_id(request: Request, identifier: int, enabled: Annotated[bool, Form()]) -> Response:
+        service.set_unrestricted(identifier, enabled)
+        return redirect(request, "/repositories")
+
+    @app.post("/actions/invitations/refresh", dependencies=[Depends(browser_mutation)])
+    def browser_invitation_refresh(request: Request) -> Response:
+        service.request_invitation_refresh()
+        return redirect(request, "/settings")
+
+    @app.post("/actions/invitations/{identifier}/decision", dependencies=[Depends(browser_mutation)])
+    def browser_invitation_decision(request: Request, identifier: int, accept: Annotated[bool, Form()],
+                                    confirmed: Annotated[bool, Form()] = False) -> Response:
+        service.process_invitation(identifier, accept, confirmed)
+        return redirect(request, "/settings")
+
+    @app.post("/actions/trusted-inviters", dependencies=[Depends(browser_mutation)])
+    def browser_trust_inviter(request: Request, login: Annotated[str, Form()], expected_id: Annotated[int | None, Form()] = None) -> Response:
+        service.trust_inviter(login, expected_id)
+        return redirect(request, "/settings")
+
+    @app.post("/actions/trusted-inviters/{identifier}/remove", dependencies=[Depends(browser_mutation)])
+    def browser_untrust_inviter(request: Request, identifier: int) -> Response:
+        service.untrust_inviter(identifier)
+        return redirect(request, "/settings")
+
     @app.post("/actions/settings/model", dependencies=[Depends(browser_mutation)])
     def browser_model(request: Request, model: Annotated[str, Form(max_length=200)] = "") -> Response:
         service.patch({"model": model or None})
@@ -526,9 +660,20 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     @app.post("/actions/settings", dependencies=[Depends(browser_mutation)])
     def browser_settings(request: Request, interval: Annotated[int, Form()], reconciliation_interval: Annotated[int, Form()],
                          notification_overlap: Annotated[int, Form()], agent_id: Annotated[str, Form()] = "",
-                         model: Annotated[str, Form()] = "", reasoning_effort: Annotated[str, Form()] = "") -> Response:
-        service.patch(dict(interval=interval, reconciliation_interval=reconciliation_interval, notification_overlap=notification_overlap,
-                           agent_id=agent_id or None, model=model or None, reasoning_effort=reasoning_effort or None))
+                         model: Annotated[str, Form()] = "", reasoning_effort: Annotated[str, Form()] = "",
+                         repository_discovery_interval: Annotated[int | None, Form()] = None,
+                         invitation_poll_interval: Annotated[int | None, Form()] = None,
+                         invitation_manager_enabled: Annotated[bool, Form()] = False,
+                         auto_accept_enabled: Annotated[bool, Form()] = False) -> Response:
+        changes = dict(interval=interval, reconciliation_interval=reconciliation_interval, notification_overlap=notification_overlap,
+                       agent_id=agent_id or None, model=model or None, reasoning_effort=reasoning_effort or None)
+        if repository_discovery_interval is not None:
+            changes["repository_discovery_interval"] = repository_discovery_interval
+        if invitation_poll_interval is not None:
+            changes.update(invitation_poll_interval=invitation_poll_interval,
+                           invitation_manager_enabled=invitation_manager_enabled,
+                           auto_accept_enabled=auto_accept_enabled)
+        service.patch(changes)
         return redirect(request, "/settings")
 
     return app
