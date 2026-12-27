@@ -8,6 +8,7 @@ ExecStart=%h/.local/bin/agent-worker-service serve
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=3h
+KillMode=mixed
 UMask=0077
 
 [Install]

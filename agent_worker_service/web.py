@@ -23,13 +23,15 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from agent_worker_service import __version__, API_VERSION
+from agent_worker_service import API_VERSION, __version__
 from agent_worker_service.codex_usage import read_models, read_usage, usage_buckets
 from agent_worker_service.config import Paths
 from agent_worker_service.context import validate_identity, validate_repo
 from agent_worker_service.live import ChangeHub
 from agent_worker_service.log_stream import read_log
+from agent_worker_service.managed_update import UpdateError, mutations_blocked
 from agent_worker_service.runtime import Runtime
+from agent_worker_service.software import RefSource, SoftwareUpdates, available_refs
 from agent_worker_service.store import Conflict, Missing
 
 ASSETS = Path(__file__).parent / "resources"
@@ -65,6 +67,20 @@ class Pause(BaseModel):
     paused: bool
 
 
+class SoftwareInstall(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source: RefSource
+    ref: str = Field(min_length=1, max_length=1024)
+    sha: str = Field(min_length=40, max_length=40)
+    confirmed: bool
+
+
+class SoftwareRollback(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    selection: str = Field(min_length=1, max_length=64)
+    confirmed: bool
+
+
 def same_origin(socket: WebSocket) -> bool:
     """Use the public Host and the scheme established by the trusted proxy."""
     origins = socket.headers.getlist("origin")
@@ -89,6 +105,7 @@ def same_origin(socket: WebSocket) -> bool:
 def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) -> FastAPI:
     paths = paths or Paths()
     service = runtime or Runtime(paths)
+    software = SoftwareUpdates(paths)
     csrf = secrets.token_urlsafe(32)
     # The browser may know its management password. Use a service-only key
     # for cursors so clients cannot forge offsets that bypass line redaction.
@@ -147,6 +164,10 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     async def conflict(request, error):
         return JSONResponse({"detail": service.redactor.text(str(error))}, status_code=409)
 
+    @app.exception_handler(UpdateError)
+    async def update_error(request, error):
+        return JSONResponse({"detail": service.redactor.text(str(error))}, status_code=409)
+
     @app.exception_handler(ValueError)
     async def invalid(request, error):
         if isinstance(error, ValidationError):
@@ -199,6 +220,8 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     def mutation(request: Request, mode=Depends(management)):
         if mode == "basic" and not hmac.compare_digest(request.headers.get("X-CSRF-Token", "").encode(), csrf.encode()):
             raise HTTPException(403, "CSRF token missing or invalid")
+        if mutations_blocked(paths.root):
+            raise HTTPException(409, "Service changes are paused for software activation")
 
     def browser(request: Request, _basic=Depends(basic)):
         return authenticate_management(request)
@@ -206,11 +229,15 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     def browser_mutation(request: Request, token: Annotated[str, Form()], _mode=Depends(browser)):
         if not hmac.compare_digest(token.encode(), csrf.encode()):
             raise HTTPException(403, "CSRF token missing or invalid")
+        if mutations_blocked(paths.root):
+            raise HTTPException(409, "Service changes are paused for software activation")
 
     def registration(request: Request, _bearer=Depends(bearer)):
         scheme, value = credential(request)
         if scheme != "bearer" or not hmac.compare_digest(value.encode(), service.registration_token.encode()):
             raise HTTPException(403, "Separate repository registration credential required")
+        if mutations_blocked(paths.root):
+            raise HTTPException(409, "Service changes are paused for software activation")
 
     def public(value):
         return service.redactor.value(value)
@@ -232,6 +259,26 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     @api.get("/version")
     def version():
         return {"version": __version__, "api_version": API_VERSION}
+
+    @api.get("/software", dependencies=[Depends(management)])
+    def software_status():
+        return public(software.status())
+
+    @api.get("/software/refs", dependencies=[Depends(management)])
+    def software_refs(source: RefSource):
+        return public(available_refs(source))
+
+    @api.post("/software/install", status_code=202, dependencies=[Depends(mutation)])
+    def software_install(body: SoftwareInstall):
+        result = software.install(body.source, body.ref, body.sha, body.confirmed)
+        service.notify("software.changed")
+        return public(result)
+
+    @api.post("/software/rollback", status_code=202, dependencies=[Depends(mutation)])
+    def software_rollback(body: SoftwareRollback):
+        result = software.rollback(body.selection, body.confirmed)
+        service.notify("software.changed")
+        return public(result)
 
     @api.get("/status", dependencies=[Depends(management)])
     def status():
@@ -352,7 +399,7 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         "jobs.html": {"history-table"},
         "job.html": {"job-state", "job-transitions", "job-context"},
         "repositories.html": {"repository-table"},
-        "settings.html": {"settings-desired", "settings-effective"},
+        "settings.html": {"settings-desired", "settings-effective", "software-update"},
     }
 
     def render(request: Request, template: str, **data) -> Response:
@@ -404,10 +451,39 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         return render(request, "repositories.html", **data)
 
     @app.get("/settings", response_class=HTMLResponse, dependencies=[Depends(browser)])
-    def settings(request: Request) -> Response:
+    def settings(request: Request, source: RefSource | None = None, selected: str | None = Query(None, max_length=1065)) -> Response:
         fragment = request.headers.get("X-Live-Fragment")
+        if fragment == "software-update":
+            return render(request, "settings.html", software=software_status(), source=source)
         catalog = settings_models() if fragment in (None, "settings-desired") else {}
-        return render(request, "settings.html", config=configuration(), **catalog)
+        update_data = {}
+        if fragment is None:
+            update_data = {"software": software_status(), "source": source, "refs": [], "selected": None}
+            if source:
+                try:
+                    update_data["refs"] = software_refs(source)
+                    if selected:
+                        sha, _, ref = selected.partition(":")
+                        match = {"ref": ref, "sha": sha}
+                        if match not in update_data["refs"]:
+                            raise ValueError("The selected ref moved. Select its current commit and confirm again.")
+                        update_data["selected"] = match
+                except (ValueError, UpdateError) as error:
+                    update_data["ref_error"] = service.redactor.text(str(error))
+        return render(request, "settings.html", config=configuration(), **catalog, **update_data)
+
+    @app.post("/actions/software/install", dependencies=[Depends(browser_mutation)])
+    def browser_software_install(request: Request, source: Annotated[RefSource, Form()],
+                                 ref: Annotated[str, Form(max_length=1024)], sha: Annotated[str, Form(max_length=40)],
+                                 confirmed: Annotated[bool, Form()] = False) -> Response:
+        software_install(SoftwareInstall(source=source, ref=ref, sha=sha, confirmed=confirmed))
+        return redirect(request, "/settings")
+
+    @app.post("/actions/software/rollback", dependencies=[Depends(browser_mutation)])
+    def browser_software_rollback(request: Request, selection: Annotated[str, Form(max_length=64)],
+                                  confirmed: Annotated[bool, Form()] = False) -> Response:
+        software_rollback(SoftwareRollback(selection=selection, confirmed=confirmed))
+        return redirect(request, "/settings")
 
     @app.post("/actions/poll", dependencies=[Depends(browser_mutation)])
     def browser_poll(request: Request) -> Response:

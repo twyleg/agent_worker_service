@@ -174,6 +174,15 @@ const regions = [...document.querySelectorAll('[data-live]')].map(region => {
         }
         localizeResetTimes(next);
         replaceRegion(current, next);
+        if (name === 'software-update') {
+            const selection = document.querySelector('[data-software-selection]');
+            if (selection) {
+                selection.hidden = next.dataset.installAvailable !== 'true';
+                if (selection.hidden && selection.querySelector('[name="confirmed"]')) {
+                    selection.querySelector('[name="confirmed"]').checked = false;
+                }
+            }
+        }
     });
     return {name, topics: region.dataset.topics.split(' '), refresh, dashboardQuery};
 });
@@ -340,7 +349,9 @@ document.addEventListener('submit', async event => {
             if (form.elements.repository) form.elements.repository.value = '';
         }
         const path = new URL(form.action).pathname;
-        const topics = path.includes('/settings') ? ['configuration.changed'] :
+        if (path.includes('/software/') && form.elements.confirmed) form.elements.confirmed.checked = false;
+        const topics = path.includes('/software/') ? ['software.changed'] :
+            path.includes('/settings') ? ['configuration.changed'] :
             path.includes('/retry/') ? ['jobs.changed'] :
             path.includes('/repository') || path.includes('/remove/') ? ['repositories.changed'] : ['worker.changed'];
         refreshTopics(topics);

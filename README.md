@@ -18,6 +18,8 @@ Install from a release wheel or from this repository.
 pipx install ./dist/agent_worker_service-VERSION-py3-none-any.whl  # Substitute the wheel's version
 # Or, from the source checkout:
 pipx install .
+# Or install an exact upstream revision (replace COMMIT_SHA):
+# pipx install "git+https://github.com/twyleg/agent_worker_service.git@COMMIT_SHA"
 agent-worker-service --version
 agent-worker-service init --developer MACHINE_ACCOUNT --manager MANAGER_ACCOUNT --allow-unrestricted
 agent-worker-service serve
@@ -281,6 +283,10 @@ management bearer credential (or HTTP Basic with a CSRF header for mutation).
 | POST | /polls | Request a poll, respecting cooldowns |
 | PATCH | /worker | Set paused state |
 | GET | /usage | Codex rate limits or unavailable reason |
+| GET | /software | Running version, active and retained installations, update prerequisites and transaction |
+| GET | /software/refs?source=tags or branches | Public upstream refs and exact commit SHAs |
+| POST | /software/install | Confirm and queue installation of a selected source, ref and SHA |
+| POST | /software/rollback | Confirm and queue activation of the retained installation |
 
 Examples from a client with access to the service management token file.
 The shell function writes the authorization header to curl's stdin rather
@@ -295,6 +301,8 @@ management() {
 curl -fsS "$base/health"
 curl -fsS "$base/version"
 management "$base/status"
+management "$base/software"
+management "$base/software/refs?source=tags"
 management "$base/jobs?state=failed&limit=10"
 management -X POST "$base/polls"
 management -X PATCH -H 'Content-Type: application/json' -d '{"paused":true}' "$base/worker"
@@ -435,30 +443,253 @@ Use a trusted test repository and the same management login on multiple pages.
 7. Repeat through an HTTPS proxy. Confirm `wss://`, authenticated live updates
    and reconnect after a restart.
 
-## Optional systemd user unit
+## Systemd user service
 
-The package includes `resources/systemd/agent-worker-service.service`. Copy the
-packaged unit to `~/.config/systemd/user/agent-worker-service.service`. The
-checkout path is shown below. The default ExecStart assumes pipx's executable
-is in `~/.local/bin`. Adjust the PATH for Codex if needed and the ExecStart
-`--home` option for nondefault storage.
+Install the service through pipx as the non-root Linux account that will run
+AWS. A regular virtual environment also supports basic systemd management.
+For installation during provisioning, before initialization or a user login,
+run the install command alone. It installs the packaged unit, stable launcher
+and standalone update helper. The CLI reports a deferred daemon reload if the
+user manager is unavailable.
 
 ```bash
-mkdir -p ~/.config/systemd/user
-cp agent_worker_service/resources/systemd/agent-worker-service.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now agent-worker-service.service
-systemctl --user status agent-worker-service.service
-journalctl --user -u agent-worker-service.service -f
+agent-worker-service systemd install
+agent-worker-service init --developer MACHINE_ACCOUNT --manager MANAGER_ACCOUNT --allow-unrestricted
+agent-worker-service systemd install --enable-linger --enable --start
+agent-worker-service systemd status
 ```
 
-To run after logout, configure user lingering with the machine administrator if
-required. Exactly one process holds the state-directory lock. Avoid multiple
-Uvicorn workers or multiple service processes using the same state directory.
-A graceful SIGTERM stops accepting work, lets the active turn and publication
-finish or retains its state for safe retry, then releases the lock. The user
-unit allows three hours for shutdown (Codex turns have a two-hour limit plus
-Git/GitHub operations).
+The options operate independently. `--enable-linger` asks logind to start the
+current account's user manager at boot and keep it running after logout.
+`--enable` enables the unit for automatic startup and `--start` starts it now.
+Without these flags, installation leaves enablement and the running service
+alone. The Linux account needs permission to enable its own lingering. If
+local logind policy denies that operation, arrange lingering through the
+machine administrator before enabling the unit. AWS and the updater run as the
+service account.
+
+Fresh installations listen on `127.0.0.1:8765`. In a VM with a published port,
+configure the listener explicitly, restricting access to the trusted management
+network with a firewall and using HTTPS for remote browser and API access.
+
+```bash
+agent-worker-service systemd install --host 0.0.0.0 --port 8765 --enable-linger --enable --start
+# For a different service home, put the global option before the subcommand:
+agent-worker-service --home '/srv/my worker' systemd install --enable --start
+```
+
+Initialize the selected home and install Git and the authenticated Codex CLI
+before enabling or starting. Repeating installation preserves omitted settings
+and never restarts the running service. If the CLI reports a pending restart,
+apply the changed listener or home when convenient with
+`systemctl --user restart agent-worker-service.service`. The unit is in
+`${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/agent-worker-service.service`.
+The stable launcher, helper and integration manifest are in
+`${XDG_CONFIG_HOME:-$HOME/.config}/agent-worker-service/systemd/`.
+Manually installed units must be moved aside by their owner before installing
+this integration. Existing user drop-ins are preserved. Effective drop-ins
+and unapplied unit changes make managed software activation unavailable.
+
+```bash
+systemctl --user status agent-worker-service.service
+journalctl --user -u agent-worker-service.service -f
+agent-worker-service systemd status
+agent-worker-service systemd uninstall
+```
+
+Uninstall stops and disables the owned service before removing its unit and
+launcher. If the stop fails, fix the failure and retry. The CLI preserves
+AWS home, credentials, checkouts, job logs, pipx installations, user drop-ins,
+other user services and lingering. The user manager can therefore continue
+running other services at boot. An active or interrupted update blocks changes
+to the managed integration until it is recovered.
+
+Exactly one worker holds the state-directory lock. A graceful SIGTERM stops
+new work and lets active Codex execution and publication finish. The unit
+uses `KillMode=mixed` so the main process can finish its child work, retains the
+three-hour shutdown timeout, restart-on-failure policy and restrictive umask.
+
+## Managed software updates
+
+A compatible pipx installation managed by the unit above can switch versions
+from **Settings → Software update**. Ordinary virtualenv installations can
+still use the systemd CLI. The Settings panel displays the running process's
+own version, Git ref and commit when known, the committed active installation,
+the retained previous installation, prerequisites and the last transaction.
+Versioneer supplies build metadata and pipx's installed PEP 610 direct-source
+metadata records the actual upstream revision. Unavailable provenance is
+reported as unknown.
+
+1. Select **GitHub releases / tags** or **Development branches** and load refs.
+2. Select a ref from the dropdown and review its resolved commit and GitHub link.
+3. Confirm the exact SHA and choose **Install selected version**. A development
+   branch can execute code with all permissions of the Linux service account.
+   Review the commit before installing. The service rechecks the ref and
+   rejects a changed selection. It installs only the confirmed SHA from the
+   official public upstream repository.
+4. Observe progress. The original process remains available while pipx builds
+   the candidate. At activation the service drains, stops and starts the
+   candidate. The dashboard may disconnect briefly and reconnect automatically.
+5. After success, choose **Restore previous version** and confirm the retained
+   installation to roll back without downloading it again.
+
+Ref requests use the public GitHub API with pagination and bounded timeouts.
+They run on demand using no machine GitHub credentials. A rate limit or network
+failure is reported so the operator can try again. Only the management
+credential can list update state and refs or initiate an action, with the
+existing CSRF requirement for browser authentication. The REST install body
+contains `source` (`tags` or `branches`), `ref`, `sha` and `confirmed: true`.
+For rollback, send the retained installation's `selection` from
+`GET /api/v1/software` and `confirmed: true`. Concurrent requests are rejected.
+There are no automatic or GitHub-activity-triggered updates.
+
+### A/B architecture
+
+```mermaid
+flowchart TD
+    Manager[systemd user manager] --> Unit[Agent Worker Service unit]
+    Unit --> Launcher[Stable managed launcher]
+    Launcher -->|Active target| A[Slot A pipx environment]
+    Launcher -.->|Atomic switch| B[Slot B pipx environment]
+    A --> Home[Persistent AWS home]
+    B --> Home
+    Manager --> Helper[Transient update helper]
+    Helper --> Record[Private transaction and operation lock]
+    Helper --> A
+    Helper --> B
+    Helper --> Launcher
+    Helper -->|Drain gate and SQLite backup| Home
+```
+
+Installation adopts the current suitable pipx environment without rebuilding
+it. The other slot is created on demand using pipx's `--suffix=-slot-b` (or
+`-slot-a` when appropriate). Only an owned inactive slot can be reused. The
+service checks pipx metadata, expected paths and ownership before modifying a
+slot, rejects collisions with unrelated installations, and compares actual
+candidate provenance with the requested SHA. Replacing an owned inactive
+installation uses pipx uninstall followed by a clean install to avoid forced
+overwrites of unrelated exposed commands. If installation fails, the active
+slot stays available and an absent inactive slot can be recreated on retry.
+The initial pipx environment may
+have no suffix. Its normal pipx app link continues to refer to that environment.
+Script entry points belonging to pipx are never repointed to the other slot.
+
+Invoke the active CLI through the managed launcher when SSH access is needed,
+regardless of which slot is active.
+
+```bash
+managed="${XDG_CONFIG_HOME:-$HOME/.config}/agent-worker-service/systemd"
+"$managed/agent-worker-service" --version
+"$managed/agent-worker-service" systemd status
+```
+
+Do not manually upgrade, inject into or uninstall either recorded pipx
+installation while managed mode is in use. Manual changes can invalidate
+ownership or compatibility and disable updates. To return to normal pipx
+management, uninstall the systemd integration first, inspect the retained pipx
+environments and manage them explicitly. To adopt a different installation,
+reinstall the integration using that installation's own CLI. Running
+`systemd install` through the active managed launcher refreshes the packaged
+helper and unit with ownership checks. Resolve modified files or unfamiliar
+slot collisions locally before retrying. Uninstalling the integration does not
+remove pipx environments or the transaction log.
+
+### Activation and recovery
+
+```mermaid
+flowchart TD
+    Request[Confirm ref and SHA] --> Stage[Stage inactive installation]
+    Stage --> Check{Compatible CLI and exact provenance?}
+    Check -->|No| Failed[Report staging failure; keep active service]
+    Check -->|Yes| Drain[Gate new job claims; finish current publication]
+    Drain --> Stop[Graceful systemd stop and worker lease check]
+    Stop --> Backup[Consistent SQLite backup and activation record]
+    Backup --> Switch[Atomically switch launcher]
+    Switch --> Start[Start candidate with persistent gate]
+    Start --> Verify{Health, version, PID, readiness and schema match?}
+    Verify -->|Yes| Commit[Commit active slot; reopen gate]
+    Verify -->|No| Restore[Stop candidate; restore transaction snapshot and launcher]
+    Restore --> VerifyOld{Previous installation healthy?}
+    VerifyOld -->|Yes| RolledBack[Record rollback; reopen gate]
+    VerifyOld -->|No| Recovery[Retain gate; require local recovery]
+```
+
+The independent systemd user transient unit runs the standard-library-only
+helper under the system Python, outside the two installation environments and
+outside the service's cgroup. The interprocess operation lock serializes
+requests, staging, rollback and integration changes. The worker's separate
+claim lock synchronizes its next job claim with a persistent maintenance gate.
+The operator's pause preference remains in SQLite. During draining, current
+work and publication can finish, including repository revocation. After the
+worker reaches quiescence, writes are blocked during activation. The helper
+stops the service and acquires the worker lease before taking the backup.
+
+The candidate is started with the same service home, credentials, queue,
+repository registry and checkouts. It cannot claim jobs or poll GitHub while
+the gate is set. The helper checks `/api/v1/health`, `/api/v1/version` and the
+authenticated status on the local listener, with bounded timeouts, including
+systemd MainPID, expected installation prefix, version, commit and worker
+readiness. Only after verification is the active slot committed and the gate
+cleared. The previous installation remains available until its inactive slot
+is reused for another update.
+
+Managed activation requires the same explicit startup protocol and persistent
+state generation, currently both `1`. Versions predating this mechanism or
+advertising a different generation are rejected before stopping AWS. The
+helper also compares the actual SQLite schema and `user_version` before and
+after candidate startup. The existing schema is initialized by `Queue` and
+`Store` using idempotent creation and legacy migrations. Future changes that
+break the startup contract or shared state compatibility must increment the
+corresponding value in `managed_update.COMPATIBILITY` and establish a new
+migration/recovery procedure before they can be deployed through managed mode.
+
+The helper uses SQLite's backup API after the service has stopped, including
+committed WAL contents. A failed, uncommitted activation may restore only its
+own backup, before work resumes. A deliberate rollback following a successful
+update runs the same drain and validation sequence against current shared
+state. It does not restore an older snapshot, preserving jobs, repositories
+and configuration written since the update. Incompatible rollback is refused.
+For an incompatible migration, stop the service and retain a private backup
+of the entire current home before arranging a compatible manual migration.
+
+Update records and the bounded redacted `update.log` are stored in the managed
+directory, outside both slots. `activation.sqlite3` is the latest transaction's
+private SQLite backup. It is not a general-purpose historical backup. A helper
+crash or VM reboot leaves the durable transaction and gate in place. If the
+launcher was switched before interruption, even a boot-started candidate stays
+paused until recovery. Recovery restores the prior slot and verifies it, or
+verifies an already committed activation before reopening the gate. If recovery
+fails, the gate stays closed and the failure is recorded.
+
+Use these commands as the service account when the dashboard is unavailable.
+
+```bash
+"$managed/agent-worker-service" systemd status
+journalctl --user -u agent-worker-service-update.service
+cat "$managed/update.log"
+"$managed/agent-worker-service" systemd recover --confirm
+"$managed/agent-worker-service" systemd rollback --confirm
+```
+
+If the managed launcher cannot execute, the copied helper works independently.
+Use the base Python recorded under `python` in `installation.json` (normally
+`/usr/bin/python3`). The recovery and rollback requests still launch a transient
+systemd user unit.
+
+```bash
+/usr/bin/python3 -I "$managed/update-helper.py" status
+/usr/bin/python3 -I "$managed/update-helper.py" request-recovery --confirm
+/usr/bin/python3 -I "$managed/update-helper.py" request-rollback --confirm
+```
+
+Inspect `update.json`, `update.log` and the unit's journal if recovery reports
+failure. Repair the underlying service, pipx ownership, unit or disk error and
+retry recovery. Keep the persistent gate and transaction record while the
+active slot is uncertain. After a successful activation, a manual rollback
+must pass the same compatibility and ownership checks. If neither slot is
+usable, preserve the current AWS home, the recorded backup and the helper
+state for offline recovery with a known compatible wheel. Never restore an
+older snapshot over newer shared state merely to change software versions.
 
 ## Upgrade, backup, rollback and old-worker cutover
 
@@ -478,7 +709,7 @@ Git/GitHub operations).
    turn. Local-only unpublished changes, failed Codex outputs, prior queue
    transitions and deferred investigations in old local state cannot be
    recovered from GitHub. Save and resolve those manually before cutover.
-4. For regular upgrades, pause, stop via systemd or SIGTERM, wait until the
+4. For manual upgrades outside managed mode, pause, stop via systemd or SIGTERM, wait until the
    worker has exited, and make a private backup of the entire data directory
    with the database, WAL files, configuration, logs and checkouts. Backup
    contains credentials. Keep it access-restricted. Save the installed wheel.
@@ -569,15 +800,15 @@ The build configuration remains in `pyproject.toml`, with a minimal `setup.py`
 for Versioneer's setuptools hooks.
 
 Packaged resources live under `agent_worker_service/resources/`, with
-`templates/`, `static/` and `systemd/` subdirectories. Existing installed
-systemd units can continue to be used during an upgrade. Start with a clean
+`templates/`, `static/` and `systemd/` subdirectories. Existing manually installed systemd units can continue to be used for manual upgrades.
+Move them aside before adopting the managed integration. Start with a clean
 generated `build/` directory when rebuilding a checkout with the old resource
 layout to avoid including stale files in the wheel.
 
 The CLI uses `simple-python-app` 0.4.1 for command registration and dispatch.
 Existing commands, options, exit codes, credential prompts, service data
-directories and the systemd unit work with this release. Upgrade with the
-normal procedure above. No service state or configuration migration is needed.
+directories and the systemd unit work with this release. Existing service state and configuration need no migration for this release.
+Managed activation requires versions that advertise the compatible startup and state contract.
 
 Tests use local HTTP servers for the real PyGithub adapter, fake GitHub representations
 for workflow tests, temporary Git repositories and a fake Codex executable.
@@ -589,6 +820,11 @@ authentication, CSRF, admission, revocation during execution, settings,
 redaction, pause/resume, retries and duplicate-worker locking. Reactive tests
 cover WebSocket authentication, origin checks, simultaneous clients, committed
 changes, coalescing, disconnection, recovery and incremental redacted logs.
+Managed-update tests use fake systemd, pipx, GitHub ref and local health
+responses plus real temporary SQLite databases and the fake Codex executable.
+No actual user service, pipx installation or lingering setting is modified.
+The [disposable VM acceptance procedure](tests/disposable_vm.md) covers the
+boot and UI activation checks that require a real guest.
 
 Live compatibility checks still require a real GitHub machine/manager account
 and a real authenticated Codex installation, including actual invitation

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import threading
 import time
 from logging.handlers import RotatingFileHandler
@@ -11,13 +12,17 @@ from typing import Any
 from agent_worker_service.changes import Notify, ignore_change
 from agent_worker_service.config import Identity, Paths
 from agent_worker_service.executor import Executor, LocalExecutor
-from .git_operations import exclusive
-from .github_client import GitHub, RateLimitError
-from .protection import authenticate, check_repository
-from .queue import Queue
-from .redaction import Redactor
-from .store import Store
-from .workflow import RepositoryRemoved, Worker
+from agent_worker_service.git_operations import exclusive
+from agent_worker_service.github_client import GitHub, RateLimitError
+from agent_worker_service.managed_update import (
+    Managed, UpdateError, claim_lock, frozen, managed_directory,
+)
+from agent_worker_service.protection import authenticate, check_repository
+from agent_worker_service.queue import Queue
+from agent_worker_service.redaction import Redactor
+from agent_worker_service.store import Store
+from agent_worker_service.systemd import RUNNING_SOFTWARE
+from agent_worker_service.workflow import RepositoryRemoved, Worker
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
 
@@ -50,6 +55,7 @@ class Runtime:
         self.admission_lock = threading.RLock()
         self.wake = threading.Event()
         self.stopping = threading.Event()
+        self.update_quiescent = threading.Event()
         self.poll_requested = False
         self.worker: Worker | None = None
         self.thread: threading.Thread | None = None
@@ -94,10 +100,35 @@ class Runtime:
             self.lease = None
 
     def beat(self):
+        previous_freeze = frozen(self.paths.root)
+        previous_update = None
         while not self.stopping.wait(5):
             if self.thread and self.thread.is_alive():
                 self.heartbeat = time.time()
                 self.notify("heartbeat.changed")
+            current_freeze = frozen(self.paths.root)
+            if current_freeze and not self.update_quiescent.is_set():
+                self.wake.set()
+            if current_freeze != previous_freeze:
+                previous_freeze = current_freeze
+                self.wake.set()
+                self.notify("worker.changed")
+            update = self.update_stamp()
+            if update != previous_update:
+                previous_update = update
+                self.notify("software.changed")
+
+    def update_stamp(self) -> tuple | None:
+        directory = managed_directory()
+        try:
+            managed = Managed(directory)
+            if managed.home != self.paths.root:
+                return None
+            stamp = managed.transaction_path.stat().st_mtime_ns
+            helper = managed.helper_state(timeout=2) if managed.pending() else None
+            return stamp, helper
+        except (OSError, ValueError, UpdateError, KeyError, TypeError):
+            return None
 
     def request_poll(self):
         with self.lock:
@@ -191,7 +222,7 @@ class Runtime:
                 result = dict(worker.snapshot)
         else:
             result = {"phase": "starting", "active_job": None, "errors": {}}
-        paused = self.store.paused()
+        paused = self.store.paused() or frozen(self.paths.root)
         result.update(
             heartbeat=self.heartbeat,
             paused=paused and not result.get("active_job"),
@@ -200,6 +231,9 @@ class Runtime:
             queue=self.store.counts(),
             recent_errors=self.store.recent_errors(),
             running=bool(self.thread and self.thread.is_alive()),
+            pid=os.getpid(),
+            software=RUNNING_SOFTWARE,
+            update_quiescent=self.update_quiescent.is_set() and frozen(self.paths.root),
             desired_config=self.store.settings().model_dump(),
         )
         if self.failure:
@@ -214,7 +248,7 @@ class Runtime:
         try:
             github = self.github if self.github is not None else GitHub(self.machine_token)
             github.retry_at = max(getattr(github, "retry_at", 0), queue.setting("rate_retry_at", 0))
-            queue.recover_running(self.redactor)
+            recover_pending = True
             settings = self.store.settings().model_dump()
             executor = self.executor or LocalExecutor(self.redactor, self.notify)
             worker = Worker({**self.identity.model_dump(), **settings, "repositories": []}, github, queue,
@@ -225,6 +259,20 @@ class Runtime:
             worker.publish_status()
             while not self.stopping.is_set():
                 self.wake.clear()
+                with claim_lock(self.paths.root):
+                    maintenance = frozen(self.paths.root)
+                    if maintenance:
+                        self.update_quiescent.set()
+                    else:
+                        self.update_quiescent.clear()
+                        if recover_pending:
+                            queue.recover_running(self.redactor)
+                            recover_pending = False
+                if maintenance:
+                    worker.phase = "software update paused"
+                    worker.publish_status()
+                    self.wake.wait(1)
+                    continue
                 settings = self.store.settings().model_dump()
                 manual = False
                 try:
@@ -261,9 +309,10 @@ class Runtime:
                             self.notify("worker.changed")
 
                 job = None
-                with self.lock:
+                with self.lock, claim_lock(self.paths.root):
                     blocked = set(worker.errors)
                     if (not self.stopping.is_set() and not self.store.paused()
+                            and not frozen(self.paths.root)
                             and not (blocked & {"poll", "responsibility"})
                             and settings == self.store.settings().model_dump()):
                         blocked.update(row["repo"] for row in queue.summary() if not self.allowed(row["repo"]))
