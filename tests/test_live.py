@@ -5,6 +5,8 @@ import asyncio
 import base64
 import json
 import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -26,14 +28,15 @@ ORIGIN = {"Origin": "http://testserver"}
 BASIC = {"Authorization": "Basic " + base64.b64encode(f"admin:{MANAGEMENT}".encode()).decode()}
 
 
-def receive(socket, topic: str, *, job_id: int | None = None) -> dict:
+def receive(socket, topic: str, *, job_id: int | None = None,
+            ready: Callable[[], bool] | None = None) -> dict:
     # The test client's portal receives messages asynchronously. Bound failures
     # so a missing invalidation fails the test instead of hanging the suite.
     if not hasattr(socket, "pending_events"):
         socket.pending_events = {}
 
-    async def next_event():
-        with anyio.fail_after(5):
+    async def next_event(timeout: float) -> dict:
+        with anyio.fail_after(timeout):
             while topic not in socket.pending_events:
                 message = await socket._send_rx.receive()
                 if message["type"] != "websocket.send":
@@ -43,7 +46,13 @@ def receive(socket, topic: str, *, job_id: int | None = None) -> dict:
                     socket.pending_events[name] = event
             return socket.pending_events.pop(topic)
 
-    event = socket.portal.call(next_event)
+    deadline = time.monotonic() + 5
+    while True:
+        event = socket.portal.call(next_event, deadline - time.monotonic())
+        if ready is None or ready():
+            break
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Timed out waiting for {topic} and its expected state")
     if job_id is not None:
         key = {"job.log.changed": "log_job_ids", "job.activity.changed": "activity_job_ids",
                "job.changes.changed": "changes_job_ids"}.get(topic, "job_ids")
@@ -86,9 +95,10 @@ def test_multiple_clients_receive_committed_changes_and_reconnect(service_paths:
                 client.post("/api/v1/repositories/refresh", headers=AUTH)
                 receive(first, "repositories.changed")
                 receive(second, "repositories.changed")
-                receive(first, "jobs.changed")
-                receive(second, "jobs.changed")
-                assert state(client, "queued")
+                # Inventory refresh also invalidates history and can do so before
+                # the responsibility poll has discovered and queued the issue.
+                for socket in (first, second):
+                    receive(socket, "jobs.changed", ready=lambda: state(client, "queued") is not None)
                 assert client.get("/api/v1/repositories", headers=AUTH).json()[0]["state"] == "ready"
                 history = client.get("/api/v1/jobs?state=queued", headers=AUTH).json()
                 assert history["total"] == 1 and history["items"][0]["state"] == "queued"

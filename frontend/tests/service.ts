@@ -76,6 +76,7 @@ export async function service(page: Page) {
     issue_url: 'https://github.com/example/project/issues/9',
     kind: 'issue',
     state: 'queued',
+    scheduling_reason: undefined as string | undefined,
     context: { comments: [{ body: '<img src=x>' }] },
     transitions: [],
     retryable: false,

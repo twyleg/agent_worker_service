@@ -181,8 +181,9 @@ def test_sdk_404_is_preserved_without_response_or_token_leak(api_server: Any) ->
     base, _ = api_server
     github = adapter(base)
     try:
-        with pytest.raises(RuntimeError, match="HTTP 404") as error:
+        with pytest.raises(client.GitHubHTTPError, match="HTTP 404") as error:
             github.api("repos/owner/project/contents/.github/CODEOWNERS?ref=main")
+        assert error.value.status == 404
         assert "test-token-sensitive" not in str(error.value)
         assert "Not Found with" not in str(error.value)
         assert "GET /repos/owner/project/contents/.github/CODEOWNERS" in str(error.value)

@@ -58,6 +58,14 @@ class RateLimitError(RuntimeError):
     """No API calls may be made before the client's retry_at epoch."""
 
 
+class GitHubHTTPError(RuntimeError):
+    """A GitHub HTTP failure with a sanitized message."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 def matches_agent(resource: dict[str, Any], agent_id: str | None) -> bool:
     labels = resource.get("labels")
     if not isinstance(labels, list):
@@ -165,7 +173,8 @@ class GitHub:
             # Identify the logical operation, excluding query strings, request
             # bodies and headers, which can contain task data or credentials.
             endpoint = urlsplit(path).path
-            raise RuntimeError(
+            raise GitHubHTTPError(
+                error.status,
                 f"GitHub operation {method} /{endpoint.lstrip('/')} failed (HTTP {error.status}); check token permissions and repository settings"
             ) from None
         except RequestException:

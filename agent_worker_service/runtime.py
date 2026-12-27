@@ -17,7 +17,7 @@ from agent_worker_service.activity import read_activity
 from agent_worker_service.changes import Notify, ignore_change
 from agent_worker_service.codex_app_server import CodexAppServerClient, ExecutionLimitActive, Incompatible, ProtocolError
 from agent_worker_service.codex_conversation import read_record
-from agent_worker_service.config import Identity, Paths
+from agent_worker_service.config import Identity, Paths, RuntimeSettings
 from agent_worker_service.executor import Executor, LocalExecutor
 from agent_worker_service.git_operations import exclusive
 from agent_worker_service.github_client import GitHub, RateLimitError
@@ -347,21 +347,70 @@ class Runtime:
             queue.db.close()
             self.notify("worker.changed")
 
+    def scheduling_blocker(self, settings: RuntimeSettings) -> str | None:
+        if self.failure:
+            return "The worker stopped after an error"
+        if self.stopping.is_set():
+            return "The worker is stopping"
+        if self.store.paused():
+            return "Execution is paused"
+        if frozen(self.paths.root):
+            return "Waiting for software maintenance"
+        if getattr(self.github, "retry_at", 0) > time.time():
+            return "Waiting for the GitHub API cooldown"
+        if self.blocked & {"poll", "responsibility"}:
+            return "GitHub discovery failed"
+        if not self.execution_settings or settings.agent_id != self.execution_settings["agent_id"]:
+            return "Waiting for discovery to refresh issue responsibilities"
+        return None
+
+    def execution_blocker(self) -> str | None:
+        if self.executor is not None:
+            return None
+        if not self.codex or not self.codex.ready.is_set():
+            return "Waiting for the Codex connection"
+        if self.codex.execution_retry_at > time.time():
+            return "Waiting for the Codex execution cooldown"
+        return None
+
     def claim_job(self, queue: Queue) -> bool:
         with claim_lock(self.paths.root), self.admission_lock, self.lock:
-            if (self.stopping.is_set() or self.failure or self.store.paused() or frozen(self.paths.root)
-                    or not self.execution_settings or self.blocked & {"poll", "responsibility"}
-                    or getattr(self.github, "retry_at", 0) > time.time()):
-                return False
             settings = self.store.settings()
-            if settings.agent_id != self.execution_settings["agent_id"]:
-                return False  # Wait for discovery to refresh routing and responsibilities.
+            if self.scheduling_blocker(settings):
+                return False
+            assert self.execution_settings is not None
             config = {**self.execution_settings, **settings.model_dump()}
-            available = self.executor is not None or bool(
-                self.codex and self.codex.ready.is_set() and self.codex.execution_retry_at <= time.time()
-            )
             return self.scheduler.claim(queue, config, self.execution_generations, self.blocked,
-                                        execution_available=available)
+                                        execution_available=self.execution_blocker() is None)
+
+    def jobs(self, *, state: str | None, repo: str | None, kind: str | None, offset: int, limit: int) -> dict[str, Any]:
+        history = self.store.jobs(state=state, repo=repo, kind=kind, offset=offset, limit=limit)
+        queued = [job for job in history["items"] if job["state"] == "queued"]
+        if not queued:
+            return history
+        with self.lock:
+            settings = self.store.settings()
+            blocker = self.scheduling_blocker(settings)
+            generations = self.execution_generations
+            blocked = self.blocked
+            occupied = self.scheduler.repositories()
+            execution_blocker = self.execution_blocker()
+        if blocker:
+            for job in queued:
+                job["scheduling_reason"] = blocker
+            return history
+
+        queue = Queue(self.paths.database, initialize=False)
+        try:
+            reasons = queue.scheduling_reasons(
+                [job["id"] for job in queued], generations, blocked, occupied,
+                slots_full=len(occupied) >= settings.max_concurrent_jobs, execution_blocker=execution_blocker,
+            )
+        finally:
+            queue.db.close()
+        for job in queued:
+            job["scheduling_reason"] = reasons.get(job["id"], "Waiting for the scheduler")
+        return history
 
     def execute_slot(self, slot: ExecutionSlot) -> None:
         job = slot.job

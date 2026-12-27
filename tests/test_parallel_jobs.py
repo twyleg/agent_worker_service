@@ -174,6 +174,8 @@ def test_runtime_increases_decreases_and_drains_while_discovery_continues(
                     "repository": {"full_name": FIRST},
                 })
             wait_for(lambda: any(job["id"] != oldest and job["state"] == "queued" for job in jobs(client)))
+            queued = next(job for job in jobs(client) if job["state"] == "queued")
+            assert queued["scheduling_reason"] == "Another job owns this repository"
             assert active(client)[0]["state"] == "superseded"
             assert client.post("/api/v1/repository-identities/1/reconciliation", headers=AUTH).status_code == 202
             assert status(client)["reconciliation"]["pending"] == [FIRST]
@@ -189,6 +191,8 @@ def test_runtime_increases_decreases_and_drains_while_discovery_continues(
             client.post("/api/v1/repositories/refresh", headers=AUTH)
             wait_for(lambda: len(jobs(client)) == 4)
             assert len(turns(trace)) == 1
+            queued = next(job for job in jobs(client) if job["repo"] == SECOND)
+            assert queued["scheduling_reason"] == "All execution slots are occupied"
             assert client.patch("/api/v1/config", headers=AUTH, json={"max_concurrent_jobs": 2}).status_code == 200
             wait_for(lambda: len(turns(trace)) == 2)
             occupying = active(client)
@@ -392,6 +396,8 @@ def test_atomic_claim_and_repository_lock_outlive_database_cancellation(tmp_path
     store = Store(tmp_path / "queue.sqlite3")
     queue = Queue(store.path, initialize=False)
     generations = seed_jobs(store, queue)
+    with queue.db:
+        queue.investigate(FIRST, 18, "closure")
     entered = {identifier: threading.Event() for identifier in (1, 2, 3)}
     finish = {identifier: threading.Event() for identifier in (1, 2, 3)}
 
@@ -412,6 +418,7 @@ def test_atomic_claim_and_repository_lock_outlive_database_cancellation(tmp_path
         assert scheduler.claim(queue, config, generations, set(), execution_available=True)
         assert entered[1].wait(3) and entered[3].wait(3)
         assert [slot["job_id"] for slot in scheduler.snapshot()] == [1, 3]
+        assert queue.db.execute("SELECT kind FROM investigations").fetchone()[0] == "closure"
         queue.cancel(FIRST, 1, "issue")
         finish[3].set()
         wait_for(lambda: not scheduler.owns(3))
