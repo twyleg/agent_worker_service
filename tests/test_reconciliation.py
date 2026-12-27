@@ -13,7 +13,7 @@ from test_service import AUTH, REPO, FakeGitHub, connect, service_paths, wait_fo
 
 from agent_worker_service.config import Paths
 from agent_worker_service.github_client import RateLimitError
-from agent_worker_service.store import Conflict, Store
+from agent_worker_service.store import RECONCILIATION_LOG_LIMIT, Conflict, Store
 
 ACTION = "/api/v1/repository-identities/1/reconciliation"
 
@@ -33,7 +33,11 @@ def test_reconcile_only_selected_repository(environment: Any, monkeypatch: pytes
     monkeypatch.setattr(github, "items", items)
     github.comments[1] = [{"id": 100, "body": "Missed feedback", "user": {"login": "manager"}}]
     before = list(github.discovery_calls)
-    worker.reconcile(REPO)
+    log: list[str] = []
+    worker.reconcile(REPO, log=log.append)
+    assert any("Issue #1 resolved: 1 newly queued jobs" in line for line in log)
+    assert any("All pending investigations resolved" in line for line in log)
+    assert not any("#9" in line for line in log)
     assert github.discovery_calls == before
     assert all(call.args[0].startswith(f"repos/{REPO}") for call in api.call_args_list + items.call_args_list)
     assert queue.next()["id"] != original["id"]
@@ -51,7 +55,9 @@ def test_runtime_migration_and_reconciliation_restart(tmp_path: Path) -> None:
         }),))
         db.execute("INSERT INTO repositories(name, generation, state, error, approved_at, github_id) "
                    "VALUES (?, 'gen', 'ready', '', 1, 1)", (REPO,))
+        db.execute("ALTER TABLE repositories DROP COLUMN reconciliation_log")
     store = Store(path)
+    assert store.repositories()[0]["reconciliation_log"] == ""
     assert store.settings().interval == 23
     assert store.settings().notification_overlap == 42
     assert store.settings().model == "chosen"
@@ -61,7 +67,9 @@ def test_runtime_migration_and_reconciliation_restart(tmp_path: Path) -> None:
     store.request_reconciliation(1)
     store.request_reconciliation(1)
     assert store.claim_reconciliation()["github_id"] == 1
+    store.log_reconciliation(1, "Investigating issue #1")
     store.request_reconciliation(1)
+    assert store.repositories()[0]["reconciliation_log"].count("Reconciliation requested") == 1
     assert store.claim_reconciliation() is None
     store = Store(path)
     store.recover_reconciliations()
@@ -69,9 +77,16 @@ def test_runtime_migration_and_reconciliation_restart(tmp_path: Path) -> None:
     store.finish_reconciliation(1)
     successful = Store(path).repositories()[0]["last_reconciliation"]
     assert successful is not None
+    log = Store(path).repositories()[0]["reconciliation_log"]
+    assert "Investigating issue #1" in log
+    assert "Interrupted by service restart" in log
+    assert "Reconciliation completed successfully" in log
     store.request_reconciliation(1)
     store.claim_reconciliation()
     store.finish_reconciliation(1, "failed")
+    log = Store(path).repositories()[0]["reconciliation_log"]
+    assert "Investigating issue #1" not in log
+    assert "Failed: failed" in log
     assert Store(path).repositories()[0]["last_reconciliation"] == successful
     store.request_reconciliation(1)
     store.set_monitoring(1, False)
@@ -89,6 +104,11 @@ def test_runtime_migration_and_reconciliation_restart(tmp_path: Path) -> None:
     with store.connection() as db:
         db.execute("UPDATE repositories SET state='ready' WHERE github_id=1")
     assert store.claim_reconciliation()["github_id"] == 1
+    store.log_reconciliation(1, "x" * RECONCILIATION_LOG_LIMIT)
+    store.finish_reconciliation(1)
+    log = store.repositories()[0]["reconciliation_log"]
+    assert len(log) == RECONCILIATION_LOG_LIMIT
+    assert log.endswith("Reconciliation completed successfully\n")
 
 
 def test_manual_reconciliation_rate_limit_failure_success_and_polling(service_paths: Paths, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
@@ -106,7 +126,7 @@ def test_manual_reconciliation_rate_limit_failure_success_and_polling(service_pa
                 failure[0] = ""
                 raise RateLimitError("API cooldown")
             if failure[0] == "failed":
-                raise RuntimeError("HTTP 403")
+                raise RuntimeError("HTTP 403 ghp_secret_example")
             if failure[0] == "temporary":
                 failure[0] = ""
                 raise RuntimeError("GitHub API connection failed; check connectivity and retry")
@@ -125,16 +145,22 @@ def test_manual_reconciliation_rate_limit_failure_success_and_polling(service_pa
         wait_for(lambda: repository().get("reconciliation_error") == "API cooldown")
         assert repository()["reconciliation_status"] == "queued"
         assert repository()["last_reconciliation"] is None
+        assert "Retry pending: API cooldown" in repository()["reconciliation_log"]
         assert len(scans) == 1
         assert client.post(ACTION, headers=AUTH).status_code == 202
         wait_for(lambda: repository().get("reconciliation_status") == "succeeded")
         timestamp = repository()["last_reconciliation"]
+        assert "Retry pending: API cooldown" in repository()["reconciliation_log"]
+        assert "Reconciliation completed successfully" in repository()["reconciliation_log"]
         assert len(scans) == 2
         failure[0] = "failed"
         assert client.post(ACTION, headers=AUTH).status_code == 202
         wait_for(lambda: repository().get("reconciliation_status") == "failed")
         assert repository()["last_reconciliation"] == timestamp
         assert "HTTP 403" in repository()["reconciliation_error"]
+        assert "Failed: HTTP 403 [redacted]" in repository()["reconciliation_log"]
+        assert "ghp_secret_example" not in repository()["reconciliation_log"]
+        assert "API cooldown" not in repository()["reconciliation_log"]
         fragment = client.get("/repositories", headers=AUTH | {"X-Live-Fragment": "repository-table"}).text
         assert "Reconciliation error" in fragment and "HTTP 403" in fragment
         assert "Failed" in fragment and "Latest reconciliation result" in fragment

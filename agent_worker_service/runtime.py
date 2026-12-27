@@ -180,7 +180,10 @@ class Runtime:
                                              time.time() + worker.config["interval"])
             return True
         try:
-            worker.reconcile(repo, collected, checked, processed_pulls)
+            worker.reconcile(
+                repo, collected, checked, processed_pulls,
+                log=lambda message: self.store.log_reconciliation(identifier, self.redactor.text(message)),
+            )
         except RateLimitError as error:
             worker.errors["poll"] = self.redactor.text(str(error))
             worker.phase = "rate-limit cooldown"

@@ -270,6 +270,12 @@ polling cannot recover may require manual repository reconciliation.
 On the Repositories page, expand an accessible, monitored repository using
 its chevron and select **Reconcile**. The expanded details show the last
 successful reconciliation, current operation, elapsed time, result and errors.
+The monitoring and unrestricted execution checkboxes are available directly
+in the overview, with descriptions on the column icons. The expanded
+reconciliation log updates live with timestamped investigation steps, job
+counts, retry information and the final outcome. The latest request's log
+is retained across restarts and retries (up to 65,536 characters) and
+replaced when a new request is accepted.
 The worker re-investigates that repository's eligible issues and open pull
 requests, using existing job deduplication and assignment checks.
 Requests queue behind active Codex jobs, coalesce per repository, and resume

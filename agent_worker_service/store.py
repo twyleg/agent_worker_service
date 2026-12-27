@@ -6,14 +6,23 @@ import json
 import sqlite3
 import time
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 from agent_worker_service.changes import Notify, ignore_change
 from agent_worker_service.config import RuntimeSettings
 from agent_worker_service.context import validate_repo
-from agent_worker_service.queue import Queue
 from agent_worker_service.execution_stats import aggregate
+from agent_worker_service.queue import Queue
+
+
+# Keep the latest request's diagnostic output bounded for live dashboard refreshes.
+RECONCILIATION_LOG_LIMIT = 65536
+
+
+def reconciliation_log_line(message: str) -> str:
+    timestamp = datetime.now(UTC).isoformat(timespec="seconds")
+    return f"{timestamp} {message}\n"
 
 
 class Conflict(ValueError):
@@ -72,6 +81,7 @@ class Store:
                     ("reconciliation_result", "TEXT"),
                     ("reconciliation_result_error", "TEXT NOT NULL DEFAULT ''"),
                     ("reconciliation_retry_at", "REAL NOT NULL DEFAULT 0"),
+                    ("reconciliation_log", "TEXT NOT NULL DEFAULT ''"),
                 ):
                     if name not in columns:
                         queue.db.execute(f"ALTER TABLE repositories ADD COLUMN {name} {definition}")
@@ -129,7 +139,11 @@ class Store:
 
     def recover_reconciliations(self) -> None:
         with self.connection() as db:
-            changed = db.execute("UPDATE repositories SET reconciliation_status='queued' WHERE reconciliation_status='running'").rowcount
+            changed = db.execute(
+                "UPDATE repositories SET reconciliation_status='queued', "
+                "reconciliation_log=substr(reconciliation_log || ?, -?) WHERE reconciliation_status='running'",
+                (reconciliation_log_line("Interrupted by service restart; queued for retry"), RECONCILIATION_LOG_LIMIT),
+            ).rowcount
         if changed:
             self.notify("repositories.changed")
             self.notify("worker.changed")
@@ -148,8 +162,9 @@ class Store:
                 return
             db.execute(
                 "UPDATE repositories SET reconciliation_status='queued', reconciliation_requested=?, "
-                "reconciliation_started=NULL, reconciliation_error='', reconciliation_retry_at=0 WHERE github_id=?",
-                (time.time(), identifier),
+                "reconciliation_started=NULL, reconciliation_error='', reconciliation_retry_at=0, "
+                "reconciliation_log=? WHERE github_id=?",
+                (time.time(), reconciliation_log_line("Reconciliation requested; waiting for worker"), identifier),
             )
         self.notify("repositories.changed")
         self.notify("worker.changed")
@@ -166,21 +181,34 @@ class Store:
             if record is None:
                 return None
             db.execute("UPDATE repositories SET reconciliation_status='running', reconciliation_started=?, "
-                       "reconciliation_error='' WHERE github_id=?", (time.time(), record["github_id"]))
+                       "reconciliation_error='', reconciliation_log=substr(reconciliation_log || ?, -?) WHERE github_id=?",
+                       (time.time(), reconciliation_log_line("Reconciliation started"), RECONCILIATION_LOG_LIMIT, record["github_id"]))
         self.notify("repositories.changed")
         self.notify("worker.changed")
         return dict(record)
 
+    def log_reconciliation(self, identifier: int, message: str) -> None:
+        with self.connection() as db:
+            changed = db.execute(
+                "UPDATE repositories SET reconciliation_log=substr(reconciliation_log || ?, -?) "
+                "WHERE github_id=? AND reconciliation_status='running'",
+                (reconciliation_log_line(message), RECONCILIATION_LOG_LIMIT, identifier),
+            ).rowcount
+        if changed:
+            self.notify("repositories.changed")
+
     def finish_reconciliation(self, identifier: int, error: str = "", retry_at: float = 0) -> None:
         now = time.time()
         status = "queued" if retry_at else "failed" if error else "succeeded"
+        message = f"Retry pending: {error}" if retry_at else f"Failed: {error}" if error else "Reconciliation completed successfully"
         with self.connection() as db:
             db.execute(
                 "UPDATE repositories SET reconciliation_status=?, reconciliation_error=?, reconciliation_retry_at=?, "
                 "reconciliation_finished=?, reconciliation_result=?, reconciliation_result_error=?, "
-                "last_reconciliation=CASE WHEN ?='succeeded' THEN ? ELSE last_reconciliation END "
+                "last_reconciliation=CASE WHEN ?='succeeded' THEN ? ELSE last_reconciliation END, "
+                "reconciliation_log=substr(reconciliation_log || ?, -?) "
                 "WHERE github_id=? AND reconciliation_status='running'",
-                (status, error, retry_at, now, "retry pending" if retry_at else status, error, status, now, identifier),
+                (status, error, retry_at, now, "retry pending" if retry_at else status, error, status, now, reconciliation_log_line(message), RECONCILIATION_LOG_LIMIT, identifier),
             )
         self.notify("repositories.changed")
         self.notify("worker.changed")
@@ -211,9 +239,10 @@ class Store:
                            (int(not enabled), uuid.uuid4().hex, value))
             if not enabled:
                 db.execute(f"UPDATE repositories SET reconciliation_status='failed', reconciliation_error='Monitoring disabled', "
-                           f"reconciliation_finished=?, reconciliation_result='failed', reconciliation_result_error='Monitoring disabled' "
+                           f"reconciliation_finished=?, reconciliation_result='failed', reconciliation_result_error='Monitoring disabled', "
+                           f"reconciliation_log=substr(reconciliation_log || ?, -?) "
                            f"WHERE {field}=? AND reconciliation_status IN ('queued','running')",
-                           (time.time(), value))
+                           (time.time(), reconciliation_log_line("Failed: Monitoring disabled"), RECONCILIATION_LOG_LIMIT, value))
         self.notify("repositories.changed")
         self.notify("worker.changed")
         self.notify("jobs.changed")

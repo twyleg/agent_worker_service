@@ -43,9 +43,9 @@ button:disabled,select:disabled{opacity:.6;cursor:default}
 .repository-table{table-layout:fixed}
 .repository-table th:nth-child(1){width:32%}
 .repository-table th:nth-child(2){width:12%}
-.repository-table th:nth-child(3){width:19%}
-.repository-table th:nth-child(4){width:22%}
-.repository-table th:nth-child(5){width:15%}
+.repository-table th:nth-child(3){width:20%}
+.repository-table th:nth-child(4){width:18%}
+.repository-table th:nth-child(5),.repository-table th:nth-child(6){width:9%}
 .repository-table th,.repository-table td{padding:.5rem;overflow-wrap:anywhere;vertical-align:middle}
 .repository-table th{vertical-align:bottom}
 .repository-table .state{white-space:normal}
@@ -77,6 +77,7 @@ button:disabled,select:disabled{opacity:.6;cursor:default}
   .repository-table [data-repository-row] td,.repository-table [data-repository-filters] th{display:block;width:auto;border:0}
   .repository-table [data-repository-row] td:first-child,.repository-table [data-repository-filters] th:first-child{grid-column:1/-1}
   .repository-table [data-repository-row]{border-bottom:1px solid var(--line);padding:.35rem 0}
+  .repository-table [data-repository-filters] th[data-label]::before,
   .repository-table [data-repository-row] td[data-label]::before{content:attr(data-label);display:block;font-size:.8rem;color:var(--muted)}
   .repository-table [data-repository-row] .repository-toggle{text-align:left}
   .repository-table [data-repository-details],.repository-table [data-repository-extra-filters],.repository-table [data-repository-empty]{display:block}
@@ -84,3 +85,8 @@ button:disabled,select:disabled{opacity:.6;cursor:default}
   .repository-detail-grid{grid-template-columns:minmax(0,1fr)}
 }
 @media(max-width:480px){.repository-detail-grid dl{grid-template-columns:minmax(0,1fr);gap:.2rem}}
+
+.repository-table .repository-headings .repository-toggle span{font-size:1.15rem;cursor:help}
+.repository-reconciliation-log{min-width:0;margin-top:1rem}
+.repository-reconciliation-log h3{margin:.5rem 0}
+.repository-reconciliation-log pre{margin:0;max-height:20rem;min-height:0}

@@ -317,6 +317,10 @@ def test_reconciliation_queues_during_codex_and_updates_live(
                 assert 'aria-controls="repository-details-id-1"' in fragment
                 assert 'data-repository-details="id-1"' in fragment
                 assert "Queued" in fragment and "Waiting for worker" in fragment
+                assert 'title="Disable monitoring"' in fragment
+                assert 'title="Allow unrestricted execution"' in fragment
+                assert 'data-column="unrestricted"' in fragment.split('data-repository-details="id-1"')[0]
+                assert "Reconciliation requested; waiting for worker" in fragment
                 assert "data-repository-reconcile disabled" in fragment
                 assert not scan_started.is_set()
                 assert len(trace.read_text().splitlines()) == 1
@@ -330,6 +334,8 @@ def test_reconciliation_queues_during_codex_and_updates_live(
                 fragment = client.get("/repositories", headers=AUTH | {"X-Live-Fragment": "repository-table"}).text
                 assert "worker.changed" in fragment
                 assert "Scan open pull requests" in fragment
+                assert 'data-reconciliation-log="id-1"' in fragment
+                assert "Repository verified" in fragment
                 assert "data-repository-reconcile disabled" in fragment
                 assert '<progress aria-label="Reconciliation in progress' in fragment
                 assert client.post(action, headers=BASIC | {"X-Live-Action": "1"}, data={"token": csrf}).status_code == 204
@@ -342,6 +348,8 @@ def test_reconciliation_queues_during_codex_and_updates_live(
                 receive(socket, "repositories.changed")
                 fragment = client.get("/repositories", headers=AUTH | {"X-Live-Fragment": "repository-table"}).text
                 assert "Completed (succeeded)" in fragment and "Reconcile" in fragment
+                assert "Reconciliation completed successfully" in fragment
+                assert "All pending investigations resolved" in fragment
                 assert "Latest reconciliation result" in fragment and "Last successful reconciliation" in fragment
                 assert "data-repository-reconcile disabled" not in fragment
                 assert "<progress" not in fragment

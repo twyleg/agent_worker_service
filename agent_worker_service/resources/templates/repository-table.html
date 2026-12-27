@@ -5,22 +5,24 @@
 <table class="repository-table" data-repository-table>
 <thead>
 <tr class="repository-headings">
-{% for heading in ['Repository', 'Visibility', 'Permissions', 'Monitoring status', 'Disable monitoring'] %}
+{% for heading in ['Repository', 'Visibility', 'Permissions', 'Monitoring status'] %}
 <th scope="col">{{ heading }}</th>
 {% endfor %}
+<th scope="col" class="repository-toggle" aria-label="Disable monitoring"><span title="Disable monitoring" aria-hidden="true">⏸</span></th>
+<th scope="col" class="repository-toggle" aria-label="Allow unrestricted execution"><span title="Allow unrestricted execution" aria-hidden="true">🔓</span></th>
 </tr>
 <tr data-repository-filters hidden>
-{% for column, heading in [('name', 'Repository'), ('visibility', 'Visibility'), ('permissions', 'Permissions'), ('status', 'Monitoring status'), ('blacklisted', 'Disable monitoring')] %}
-<th><input type="search" name="filter-{{ column }}" aria-label="Filter {{ heading }}" placeholder="{{ 'Disabled? Yes / No' if column == 'blacklisted' else heading }}" data-repository-filter></th>
+{% for column, heading in [('name', 'Repository'), ('visibility', 'Visibility'), ('permissions', 'Permissions'), ('status', 'Monitoring status'), ('blacklisted', 'Disable monitoring'), ('unrestricted', 'Allow unrestricted execution')] %}
+<th data-label="{{ heading }}"><input type="search" name="filter-{{ column }}" title="Filter {{ heading }}" aria-label="Filter {{ heading }}" placeholder="{{ 'Yes / No' if column in ('blacklisted', 'unrestricted') else heading }}" data-repository-filter></th>
 {% endfor %}
 </tr>
 <tr data-repository-extra-filters hidden>
-<td colspan="5">
+<td colspan="6">
 <details>
 <summary>Additional filters</summary>
 <div class="repository-detail-grid">
-{% for column, heading in [('last-seen', 'Last seen'), ('unrestricted', 'Allow unrestricted execution'), ('reconciled', 'Last reconciliation'), ('reconciliation-status', 'Reconciliation status')] %}
-<label>{{ heading }}<input type="search" name="filter-{{ column }}" placeholder="{{ 'Yes / No' if column == 'unrestricted' else 'Filter…' }}" data-repository-filter></label>
+{% for column, heading in [('last-seen', 'Last seen'), ('reconciled', 'Last reconciliation'), ('reconciliation-status', 'Reconciliation status')] %}
+<label>{{ heading }}<input type="search" name="filter-{{ column }}" placeholder="Filter…" data-repository-filter></label>
 {% endfor %}
 </div>
 </details>
@@ -52,23 +54,23 @@
 <noscript><button class="secondary">{{ 'Enable monitoring' if repo.blacklisted else 'Disable monitoring' }}</button></noscript>
 </form>
 </td>
-</tr>
-<tr data-repository-details="{{ key }}" id="repository-details-{{ key }}">
-<td colspan="5">
-<div class="repository-detail-grid">
-<dl>
-<dt>Last seen</dt><dd data-column="last-seen">{{ last_seen }}</dd>
-{% if repo.error %}<dt>Monitoring error</dt><dd class="error">{{ repo.error }}</dd>{% endif %}
-<dt>Last successful reconciliation</dt><dd data-column="reconciled">{{ reconciled }}</dd>
-<dt>Allow unrestricted execution</dt>
-<dd class="repository-toggle" data-column="unrestricted" data-filter-value="{{ 'Yes' if repo.unrestricted else 'No' }}">
+<td class="repository-toggle" data-column="unrestricted" data-label="Allow unrestricted execution" data-filter-value="{{ 'Yes' if repo.unrestricted else 'No' }}">
 <form method="post" action="/actions/{% if repo.github_id %}repository-execution-id/{{ repo.github_id }}{% else %}repository-execution/{{ repo.name }}{% endif %}">
 <input type="hidden" name="token" value="{{ csrf }}">
 <input type="hidden" name="enabled" value="{{ 'false' if repo.unrestricted else 'true' }}">
 <input type="checkbox" data-repository-toggle data-enabled-when-checked="true" aria-label="Allow unrestricted execution for {{ repo.name }}" {% if repo.unrestricted %}checked{% endif %} {% if not allow_unrestricted and not repo.unrestricted %}disabled title="Unrestricted execution is disabled for this instance"{% endif %} hidden>
 <noscript><button class="secondary" {% if not allow_unrestricted and not repo.unrestricted %}disabled{% endif %}>{{ 'Revoke unrestricted execution' if repo.unrestricted else 'Allow unrestricted execution' }}</button></noscript>
 </form>
-</dd>
+</td>
+</tr>
+<tr data-repository-details="{{ key }}" id="repository-details-{{ key }}">
+<td colspan="6">
+<div class="repository-detail-grid">
+<dl>
+<dt>Last seen</dt><dd data-column="last-seen">{{ last_seen }}</dd>
+{% if repo.error %}<dt>Monitoring error</dt><dd class="error">{{ repo.error }}</dd>{% endif %}
+<dt>Last successful reconciliation</dt><dd data-column="reconciled">{{ reconciled }}</dd>
+
 </dl>
 <section class="repository-reconciliation" aria-label="Reconciliation for {{ repo.name }}">
 <dl>
@@ -86,10 +88,16 @@
 </form>{% endif %}
 </section>
 </div>
+{% if repo.reconciliation_log %}
+<section class="repository-reconciliation-log">
+<h3>Reconciliation log</h3>
+<pre class="log" data-reconciliation-log="{{ key }}" tabindex="0" aria-label="Reconciliation log for {{ repo.name }}">{{ repo.reconciliation_log }}</pre>
+</section>
+{% endif %}
 </td>
 </tr>
 {% endfor %}
-<tr data-repository-empty {% if repos %}hidden{% endif %}><td colspan="5">No matching repositories.</td></tr>
+<tr data-repository-empty {% if repos %}hidden{% endif %}><td colspan="6">No matching repositories.</td></tr>
 </tbody>
 </table>
 </div>

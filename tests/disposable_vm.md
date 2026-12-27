@@ -134,7 +134,11 @@ errors. Destroy the disposable VM after collecting redacted evidence.
 With a monitored repository and a Codex job in progress, open Repositories,
 expand the repository row and select **Reconcile**. Verify that the button is
 disabled while queued or running, the operation and elapsed time update live,
-and the expanded row and filters survive updates. Check both themes and a
+and the expanded row and filters survive updates. Verify both checkboxes
+are accessible in the collapsed row, with descriptive header tooltips.
+Check that the reconciliation log appears below the details, updates live,
+includes investigation results and failures, and remains available after
+completion or restart. Check both themes and a
 narrow browser viewport for horizontal overflow. Verify that the request is
 queued until the running job finishes, repeated requests coalesce, and the
 dashboard shows the repository,

@@ -201,8 +201,9 @@ function replaceRegion(current, next) {
         const formAction = active.closest('form')?.getAttribute('action');
         const href = active.getAttribute('href');
         const repositoryKey = active.dataset.repositoryExpand;
+        const reconciliationLogKey = active.dataset.reconciliationLog;
         focusTarget = replacements.find(node => node.tagName === active.tagName &&
-            (repositoryKey ? node.dataset.repositoryExpand === repositoryKey : active.name ? node.name === active.name : href ? node.getAttribute('href') === href :
+            (repositoryKey ? node.dataset.repositoryExpand === repositoryKey : reconciliationLogKey ? node.dataset.reconciliationLog === reconciliationLogKey : active.name ? node.name === active.name : href ? node.getAttribute('href') === href :
                 formAction && node.closest('form')?.getAttribute('action') === formAction));
         focusTarget ||= replacements[peers.indexOf(active)];
     }
@@ -212,8 +213,16 @@ function replaceRegion(current, next) {
     });
     const scrolls = [...current.querySelectorAll('.table-wrap')].map(node => [node.scrollLeft, node.scrollTop]);
     if (current.outerHTML === next.outerHTML) return;
+    const reconciliationScrolls = new Map([...current.querySelectorAll('[data-reconciliation-log]')].map(log => [
+        log.dataset.reconciliationLog,
+        {top: log.scrollTop, following: log.scrollHeight - log.clientHeight - log.scrollTop <= 8},
+    ]));
     const [x, y] = [window.scrollX, window.scrollY];
     current.replaceWith(next);
+    next.querySelectorAll('[data-reconciliation-log]').forEach(log => {
+        const previous = reconciliationScrolls.get(log.dataset.reconciliationLog);
+        log.scrollTop = !previous || previous.following ? log.scrollHeight : previous.top;
+    });
     next.querySelectorAll('.table-wrap').forEach((node, index) => {
         if (scrolls[index]) [node.scrollLeft, node.scrollTop] = scrolls[index];
     });
