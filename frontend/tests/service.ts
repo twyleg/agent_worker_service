@@ -1,6 +1,12 @@
 import { expect, type Page, type WebSocketRoute } from '@playwright/test'
 import { resolve } from 'node:path'
-import type { ActivitySnapshot, ChangeSet, ExecutionAttempt, ResourceUsage } from '../src/api/types'
+import type {
+  ActivitySnapshot,
+  ChangeSet,
+  ExecutionAttempt,
+  ResourceUsage,
+  Usage,
+} from '../src/api/types'
 
 const bundle = resolve('../agent_worker_service/resources/frontend')
 export const sha = 'a'.repeat(40)
@@ -80,6 +86,9 @@ export async function service(page: Page) {
     swap: { used_bytes: 0, total_bytes: 0 },
     disk: { used_bytes: 40 * 1024 ** 3, total_bytes: 100 * 1024 ** 3 },
   }
+  const usage: Usage = {
+    usage: { rateLimits: { primary: { usedPercent: 42, windowDurationMins: 300 } } },
+  }
   const state = {
     status,
     config,
@@ -87,6 +96,7 @@ export async function service(page: Page) {
     repo,
     software,
     resourceUsage,
+    usage,
     total: 32,
     log: 'first\n'.repeat(200),
     cursor: '1',
@@ -153,7 +163,7 @@ export async function service(page: Page) {
     }
     const responses: Record<string, unknown> = {
       session: { csrf: 'current-token' },
-      version: { version: '1.0' },
+      version: { version: '1.0', build_time: '2026-12-27T15:56:28Z' },
       status,
       config,
       software,
@@ -176,7 +186,7 @@ export async function service(page: Page) {
         cursor: state.cursor,
         reset: !url.searchParams.get('cursor'),
       },
-      usage: { usage: { rateLimits: { primary: { usedPercent: 42, windowDurationMins: 300 } } } },
+      usage: state.usage,
       'resource-usage': state.resourceUsage,
       models: { models: ['model-a'] },
       invitations: { trusted: [], invitations: [] },

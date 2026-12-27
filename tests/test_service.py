@@ -386,7 +386,9 @@ def test_lost_pr_response_retry_reuses_completed_result(service_paths, fake_code
 def test_authentication_validation_csrf_and_assets(service_paths, monkeypatch):
     github = FakeGitHub()
     with connect(service_paths, github) as client:
-        assert client.get("/api/v1/version").json() == {"api_version": "v1", "version": __version__}
+        assert client.get("/api/v1/version").json() == {
+            "api_version": "v1", "version": __version__, "build_time": web.BUILD_TIME,
+        }
         assert client.get("/api/v1/status").status_code == 401
         assert client.get("/api/v1/status", headers=REGISTER).status_code == 401
         assert client.post("/api/v1/repositories", headers=AUTH, json=REGISTRATION_BODY).status_code == 403

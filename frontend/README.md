@@ -53,8 +53,8 @@ For visual comparisons see [the migration screenshots](../docs/frontend/README.m
   the relevant topics, coalesces bursts, serializes reads and cancels work
   on unmount or a URL change. Sync refreshes mounted resources on reconnect.
   Heartbeats update directly. App Server connection and active turn changes
-  invalidate worker status. Codex rate-limit notifications invalidate usage,
-  which also retains its separate minute timer.
+  invalidate worker status. The header and dashboard share the Codex usage
+  resource, which refreshes on rate-limit notifications and every minute.
 - `src/pages/` holds workflow views. Job filters and offsets live in the URL.
   Settings track a draft and its original desired values separately from the
   latest configuration. Save sends only changed fields. A changed baseline

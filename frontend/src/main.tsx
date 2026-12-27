@@ -4,35 +4,52 @@ import { useEffect, useState } from 'react'
 import 'bootstrap/dist/css/bootstrap.min.css'
 import 'bootstrap-icons/font/bootstrap-icons.css'
 import './style.css'
-import { useConnection, useResource, invalidate } from './api/live'
+import { useConnection, useResource } from './api/live'
+import { CodexUsageSummary, useCodexUsage } from './components/CodexUsage'
+import { stamp } from './components/Common'
 import { Dashboard } from './pages/Dashboard'
 import { Jobs, JobDetails } from './pages/Jobs'
 import { Repositories } from './pages/Repositories'
 import { SettingsPage } from './pages/Settings'
+
+const themeModes = [
+  { value: 'light', label: 'Light', icon: 'sun' },
+  { value: 'system', label: 'System', icon: 'display' },
+  { value: 'dark', label: 'Dark', icon: 'moon-stars' },
+]
+
 function Theme() {
   const root = document.documentElement
-  const [mode, set] = useState(root.dataset.preference)
+  const [mode, setMode] = useState(root.dataset.preference ?? 'system')
+
+  function changeTheme(next: string) {
+    setMode(next)
+    root.dataset.preference = next
+    window.dispatchEvent(new Event('themechange'))
+    try {
+      localStorage.setItem('agent-worker-theme', next)
+    } catch {}
+  }
+
   return (
-    <label className="d-flex align-items-center gap-2 text-body-secondary">
-      Theme
-      <select
-        className="form-select form-select-sm w-auto"
-        value={mode}
-        onChange={(event) => {
-          const next = event.target.value
-          set(next)
-          root.dataset.preference = next
-          window.dispatchEvent(new Event('themechange'))
-          try {
-            localStorage.setItem('agent-worker-theme', next)
-          } catch {}
-        }}
-      >
-        <option value="system">System</option>
-        <option value="light">Light</option>
-        <option value="dark">Dark</option>
-      </select>
-    </label>
+    <div className="btn-group btn-group-sm" role="radiogroup" aria-label="Theme">
+      {themeModes.map(({ value, label, icon }) => (
+        <div className="btn-group" key={value}>
+          <input
+            className="btn-check"
+            type="radio"
+            name="theme"
+            id={'theme-' + value}
+            checked={mode === value}
+            onChange={() => changeTheme(value)}
+          />
+          <label className="btn btn-sm btn-outline-secondary" htmlFor={'theme-' + value} title={label}>
+            <i className={'bi bi-' + icon} aria-hidden="true" />
+            <span className="visually-hidden">{label}</span>
+          </label>
+        </div>
+      ))}
+    </div>
   )
 }
 const pages = {
@@ -43,7 +60,10 @@ const pages = {
 }
 function App() {
   const status = useConnection()
-  const version = useResource<{ version: string }>('version')
+  const version = useResource<{ version: string; build_time?: string | null }>('version')
+  const usage = useCodexUsage()
+  const buildTime = version.data?.build_time
+  const connected = status === 'Connected'
   const { pathname } = useLocation()
   useEffect(() => {
     const title =
@@ -53,7 +73,7 @@ function App() {
   }, [pathname])
   return (
     <>
-      <header className="border-bottom">
+      <header className="sticky-top border-bottom">
         <div className="container d-flex align-items-center flex-wrap">
           <Link className="brand" to="/">
             Agent Worker <span>Service</span>
@@ -65,19 +85,39 @@ function App() {
               </NavLink>
             ))}
           </nav>
-          <small role="status" className={status === 'Connected' ? 'accent' : 'text-warning-emphasis'}>
-            {status} ·{' '}
-            <button className="btn btn-link p-0" onClick={() => invalidate('sync')}>
-              Refresh
-            </button>
-          </small>
-          <Theme />
-          <small className="ms-lg-auto">v{version.data?.version ?? '…'}</small>
+          <div className="header-controls d-flex align-items-center gap-3 ms-lg-auto">
+            <span
+              role="status"
+              title={status}
+              className={connected ? 'accent' : 'text-warning-emphasis'}
+            >
+              <i
+                className={
+                  'bi ' +
+                  (connected ? 'bi-wifi' : status === 'Connecting…' ? 'bi-wifi-1' : 'bi-wifi-off')
+                }
+                aria-hidden="true"
+              />
+              <span className="visually-hidden">{status}</span>
+            </span>
+            <Theme />
+            <CodexUsageSummary resource={usage} />
+            <small>
+              <span className="d-block">v{version.data?.version ?? '…'}</span>
+              {buildTime ? (
+                <time dateTime={buildTime} title={'Built ' + stamp(buildTime)}>
+                  {stamp(buildTime)}
+                </time>
+              ) : (
+                version.data && <span>Build time unavailable</span>
+              )}
+            </small>
+          </div>
         </div>
       </header>
       <main className="container">
         <Routes>
-          <Route path="/" element={<Dashboard />} />
+          <Route path="/" element={<Dashboard usage={usage} />} />
           <Route path="/jobs" element={<Jobs />} />
           <Route path="/jobs/:id" element={<JobDetails />} />
           <Route path="/repositories" element={<Repositories />} />

@@ -3,10 +3,6 @@ import type { Details, ExecutionAttempt } from '../api/types'
 import { stamp, State } from './Common'
 import { RunningTime } from './Activity'
 
-function date(value?: string) {
-  const seconds = value ? Date.parse(value) / 1000 : NaN
-  return Number.isFinite(seconds) ? stamp(seconds) : '—'
-}
 const tokenLabels: Record<string, string> = {
   input_tokens: 'Input tokens',
   cached_input_tokens: 'Cached input tokens',
@@ -46,9 +42,9 @@ function Attempt({
         <dt>Effective reasoning effort</dt>
         <dd>{attempt.effective_reasoning_effort || 'Unknown'}</dd>
         <dt>Started</dt>
-        <dd>{date(attempt.started_at)}</dd>
+        <dd>{stamp(attempt.started_at)}</dd>
         <dt>Finished</dt>
-        <dd>{date(attempt.finished_at)}</dd>
+        <dd>{stamp(attempt.finished_at)}</dd>
         <dt>Duration</dt>
         <dd>
           {attempt.duration_seconds != null ? (

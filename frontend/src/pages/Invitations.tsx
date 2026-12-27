@@ -73,7 +73,7 @@ export function InvitationManager({ enabled }: { enabled: boolean }) {
                   {invite.inviter || 'Unknown'} · {invite.trusted ? 'Trusted' : 'Untrusted'}
                 </td>
                 <td>{invite.permission || 'Unknown'}</td>
-                <td>{invite.created_at || 'Unknown'}</td>
+                <td>{stamp(invite.created_at, 'Unknown')}</td>
                 <td>
                   {invite.state} {invite.processed_at && stamp(invite.processed_at)}{' '}
                   {invite.automatic != null && (invite.automatic ? 'Automatic' : 'Manual')}{' '}

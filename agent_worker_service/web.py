@@ -38,6 +38,15 @@ from agent_worker_service.store import Conflict, Missing
 
 ASSETS = Path(__file__).parent / "resources"
 
+def _read_build_time() -> str | None:
+    try:
+        return (ASSETS.parent / "build-time.txt").read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return None
+
+
+BUILD_TIME = _read_build_time()
+
 bearer = HTTPBearer(auto_error=False)
 basic = HTTPBasic(auto_error=False)
 
@@ -289,8 +298,8 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         return {"status": "ok"}
 
     @api.get("/version")
-    def version():
-        return {"version": __version__, "api_version": API_VERSION}
+    def version() -> dict[str, str | None]:
+        return {"version": __version__, "api_version": API_VERSION, "build_time": BUILD_TIME}
 
     @api.get("/software", dependencies=[Depends(management)])
     def software_status():

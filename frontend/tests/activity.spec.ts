@@ -3,6 +3,8 @@ import { resolve } from 'node:path'
 import type { ActivityEntry, ActivitySnapshot, ChangeSet } from '../src/api/types'
 import { service } from './service'
 
+test.use({ timezoneId: 'America/Los_Angeles' })
+
 function fixture(state: Awaited<ReturnType<typeof service>>['state']) {
   const start = Date.now() / 1000 - 272
   const scope = { attempt: 1, thread_id: 'thread-activity', turn_id: 'turn-activity' }
@@ -204,12 +206,18 @@ function fixture(state: Awaited<ReturnType<typeof service>>['state']) {
 test('structured activity, incremental updates, tabs, reconnect and dashboard', async ({ page }) => {
   const { state, reads, sockets, send } = await service(page)
   const base = fixture(state)
+  const completed = '2026-12-27T02:03:04.000Z'
+  state.activity.entries[0].started_at = null
+  state.activity.entries[0].completed_at = Date.parse(completed) / 1000
   await page.goto('/jobs/1')
   await expect(page.getByRole('tab', { name: 'Activity' })).toHaveAttribute('aria-selected', 'true')
   await expect(page.getByRole('heading', { name: 'Implementation plan' })).toBeVisible()
   await expect(page.getByText('persistent Codex client', { exact: true })).toBeVisible()
   await expect(page.getByRole('tabpanel', { name: 'Activity' }).getByText('24,800')).toBeVisible()
   await expect(page.getByText('Running pytest tests/test_activity.py', { exact: true })).toBeVisible()
+  const time = page.locator(`time[datetime="${completed}"]`)
+  await expect(time).toHaveText('18:03:04')
+  await expect(time).toHaveAttribute('title', '26.12.2026 18:03:04')
   const command = page.locator('.activity-entry').filter({ hasText: 'pytest tests/test_activity.py' })
   await command.locator('summary').click()
   await expect(command.getByText('collecting tests…')).toBeVisible()
@@ -267,6 +275,14 @@ test('structured activity, incremental updates, tabs, reconnect and dashboard', 
   await expect(page.locator('.active-job-summary')).toContainText(
     'Running pytest tests/test_activity.py',
   )
+  const action = page.locator('.active-job-action')
+  const originalHeight = (await action.boundingBox())?.height
+  const longSummary = 'Running a command with a long argument '.repeat(30).trim()
+  state.activity.current!.summary = longSummary
+  send('job.activity.changed')
+  await expect(action).toHaveAttribute('title', longSummary)
+  expect(await action.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true)
+  expect((await action.boundingBox())?.height).toBe(originalHeight)
   await page.locator('.active-job-summary a').click()
   await expect(page.getByRole('tab', { name: 'Activity' })).toHaveAttribute('aria-selected', 'true')
 })
@@ -327,7 +343,7 @@ test('historical jobs and safe Markdown in both themes', async ({ page }) => {
   await expect(page.locator('.activity-markdown pre code')).toContainText('print("test")')
   await expect(page.locator('.activity-markdown img')).toHaveCount(0)
   await expect(page.locator('.activity-markdown a')).not.toHaveAttribute('href', /javascript:/)
-  await page.getByLabel('Theme').selectOption('dark')
+  await page.locator('label[for="theme-dark"]').click()
   await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'dark')
   await page.setViewportSize({ width: 360, height: 740 })
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360)
@@ -388,7 +404,7 @@ test('capture rendered activity views', async ({ page }) => {
       .join('\n') + '\n'
   await page.setViewportSize({ width: 1366, height: 950 })
   await page.goto('/jobs/1')
-  await page.getByLabel('Theme').selectOption('light')
+  await page.locator('label[for="theme-light"]').click()
   await expect(page.getByText('Running pytest tests/test_activity.py', { exact: true })).toBeVisible()
   const command = page.locator('.activity-entry').filter({ hasText: 'pytest tests/test_activity.py' })
   await command.locator('summary').click()
@@ -403,14 +419,14 @@ test('capture rendered activity views', async ({ page }) => {
     fullPage: true,
     animations: 'disabled',
   })
-  await page.getByLabel('Theme').selectOption('dark')
+  await page.locator('label[for="theme-dark"]').click()
   await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'dark')
   await page.screenshot({
     path: `${destination}/activity-timeline-dark.png`,
     fullPage: true,
     animations: 'disabled',
   })
-  await page.getByLabel('Theme').selectOption('light')
+  await page.locator('label[for="theme-light"]').click()
   await page.getByRole('tab', { name: 'Changes' }).click()
   await page.locator('.change-file').first().locator('summary').click()
   await expect(page.locator('.diff-add').first()).toBeVisible()

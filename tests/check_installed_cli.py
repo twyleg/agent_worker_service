@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 from contextlib import chdir
+from datetime import UTC, datetime
 from importlib.metadata import version
 from importlib.resources import files
 from importlib.util import find_spec
@@ -38,6 +39,8 @@ def main() -> None:
         check_cli([sys.executable, "-m", "agent_worker_service"], home)
 
         package = files("agent_worker_service")
+        build_time = package.joinpath("build-time.txt").read_text(encoding="ascii").strip()
+        assert datetime.fromisoformat(build_time).tzinfo == UTC
         for asset in (
             "frontend/index.html", "frontend/theme.js",
             "systemd/agent-worker-service.service",

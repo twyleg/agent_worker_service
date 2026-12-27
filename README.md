@@ -135,8 +135,11 @@ membership affiliations, for both public and private repositories. Public
 repositories outside those affiliations are excluded. The default discovery
 interval is 60 seconds, separate from the issue and notification intervals.
 The repository page shows access, effective permissions, monitoring state,
-last discovery and the local execution opt-in. Type in the column filters to
-search the displayed inventory immediately. Use the two checkboxes at the
+last discovery and the local execution opt-in. The column filters update the
+inventory immediately. Open the visibility, permissions or monitoring dropdown
+to select multiple values. A repository must match at least one selection in
+each filtered column. A dropdown with no selections shows all values.
+Use the two checkboxes at the
 right of each row to enable monitoring or allow unrestricted execution.
 Use **Refresh repositories**
 to request discovery immediately. Full paginated responses are collected and
@@ -359,9 +362,12 @@ Publication of already validated results can continue independently.
 The Resource usage panel shows CPU utilization across all logical CPUs, used
 memory and swap, and disk usage for the filesystem that contains the service
 directory. It refreshes every five seconds while the dashboard is open.
-The dashboard also retrieves the Codex service account's 5-hour and weekly usage
-limits on load and every minute, showing used percentages and reset times in
-the browser's local time zone. Unreported limits are marked unavailable.
+The sticky header shows Codex service account usage on every page. It shows
+the weekly percentage and includes the 5-hour percentage when available.
+The dashboard's Codex usage panel also shows reset times. Both views refresh
+on load, every minute and when Codex reports a rate-limit change. The web
+interface displays dates and times as `DD.MM.YYYY HH:mm:ss` in the browser's
+local time zone.
 Settings groups configuration into General, Codex, GitHub and Software Update.
 General shows read-only identity and editable worker settings. GitHub groups
 discovery, trusted inviters and invitations. Monitoring and manual reconciliation
@@ -1205,8 +1211,11 @@ convention. Untagged checkouts report a development version including the
 commit hash. Use a full Git checkout with tags when building releases.
 The build embeds the calculated version in the wheel and source distribution,
 so installed packages can report their version independently of Git.
-The build configuration remains in `pyproject.toml`, with a minimal `setup.py`
-for Versioneer's setuptools hooks.
+`/api/v1/version` also returns `build_time`, the wheel build timestamp in UTC.
+The header displays it in browser-local time below the version. Wheel builds honor
+`SOURCE_DATE_EPOCH` when set. Source and editable installs return `null`.
+The build configuration remains in `pyproject.toml`, with `setup.py` providing
+Versioneer's setuptools hooks and recording the wheel build timestamp.
 
 ### Frontend development
 
