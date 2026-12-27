@@ -145,6 +145,18 @@ test('history follows URL and coalesces changes without resetting filters', asyn
   send('jobs.changed')
   await expect(page.getByText('No jobs yet.')).toBeVisible()
 })
+test('job history updates the scheduling reason while a job stays queued', async ({ page }) => {
+  const { state, send } = await service(page)
+  state.job.scheduling_reason = 'Execution is paused'
+  await page.goto('/jobs')
+  await expect(page.getByText('Execution is paused')).toBeVisible()
+  state.job.scheduling_reason = 'All execution slots are occupied'
+  send('worker.changed')
+  await expect(page.getByText('All execution slots are occupied')).toBeVisible()
+  state.job.state = 'running'
+  send('jobs.changed')
+  await expect(page.getByText('All execution slots are occupied')).toHaveCount(0)
+})
 test('direct job access, scoped cursor updates and scroll follow', async ({ page }) => {
   const { state, reads, sockets, send } = await service(page)
   await page.goto('/jobs/1')

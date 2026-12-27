@@ -333,7 +333,7 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     @api.get("/jobs", dependencies=[Depends(management)])
     def jobs(state: str | None = None, repo: str | None = None, kind: Literal["issue", "review"] | None = None,
              offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)):
-        return public(service.store.jobs(state=state, repo=repo, kind=kind, offset=offset, limit=limit))
+        return public(service.jobs(state=state, repo=repo, kind=kind, offset=offset, limit=limit))
 
     @api.get("/jobs/{job_id}", dependencies=[Depends(management)])
     def job(job_id: int):

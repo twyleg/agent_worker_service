@@ -55,6 +55,9 @@ export function JobTable({ history }: { history: History }) {
               <td>{job.kind}</td>
               <td>
                 <State value={job.state} />
+                {job.state === 'queued' && job.scheduling_reason && (
+                  <small className="d-block text-body-secondary">{job.scheduling_reason}</small>
+                )}
               </td>
             </tr>
           ))}
@@ -73,7 +76,10 @@ export function Jobs() {
   const query = new URLSearchParams({ limit: '30' })
   for (const key of ['repo', 'state', 'offset', 'kind'])
     if (params.get(key)) query.set(key, params.get(key)!)
-  const resource = useResource<History>('jobs?' + query, 'jobs.changed')
+  const resource = useResource<History>(
+    'jobs?' + query,
+    'jobs.changed worker.changed repositories.changed configuration.changed',
+  )
   const history = resource.data
   function page(offset: number) {
     const next = new URLSearchParams(params)

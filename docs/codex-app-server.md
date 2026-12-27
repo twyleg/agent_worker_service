@@ -96,9 +96,10 @@ sequenceDiagram
 
 `Runtime.schedule` runs independently of the discovery and reconciliation
 loop. It reads the effective repository registry and live capacity before
-each claim. `JobScheduler` reserves an `ExecutionSlot` by immutable repository
-ID before launching its thread, including when SQLite later marks the job
-cancelled or superseded. `JobExecution` receives its own configuration snapshot
+each claim. `JobScheduler` reserves an `ExecutionSlot` by immutable GitHub
+repository ID, resource type and number before launching its thread. The slot
+keeps that reservation if SQLite later marks the job cancelled or superseded.
+`JobExecution` receives its own configuration snapshot
 and opens a thread-owned queue connection against the shared WAL database.
 Transactions cover claims and local updates. Codex, Git and network operations
 run outside those transactions. Status reads the active slots and persisted
@@ -107,9 +108,10 @@ lease, GitHub client, App Server supervisor and WebSocket change hub per service
 
 `Runtime.run` continues responsibility and notification polling with the same
 schedule as slots start and finish. `Inventory.discover` rechecks access and
-defers renaming active repository history until cleanup. Manual reconciliation
-is serial and skips occupied repository IDs. Pause and the managed update gate
-prevent claims without interrupting turns. During a normal shutdown, the
+defers repository history migration until all of that repository's slots drain.
+Manual reconciliations run one at a time and can inspect repositories with
+active jobs. Pause and the managed update gate prevent claims without
+interrupting turns. During a normal shutdown, the
 scheduler drains every slot before the App Server is closed. Managed update
 quiescence also waits for pending publication work inside any occupied slot.
 
@@ -444,16 +446,17 @@ installed Codex version and account pass the concurrent-turn procedure.
    thread and turn IDs, configuration, timelines and logs. Record the single
    App Server PID for both turns. Check the distinct file changes and scoped
    token measurements on each job's detail page.
-4. Assign another issue to one occupied repository. Confirm that it remains
-   queued through publication and cleanup of the first job for that
-   repository. While both jobs are active, request a manual poll and confirm
-   that discovery continues. Reconcile an idle monitored repository if one
-   is available.
-5. Pause the worker during the overlap. Confirm that the active count
-   decreases as each job finishes publication. Check that the queued job only
-   starts after Resume. Repeat with a limit reduction from two to one and
-   confirm that neither running turn is interrupted.
-6. Review both PRs and record the CLI version, overlap, sandbox behavior,
+4. While both jobs are active, raise the limit to three and assign another
+   issue to one of those repositories. Confirm that the third job starts in
+   its own checkout. Request a manual poll and reconcile that repository
+   while its jobs are still active.
+5. Add manager feedback to one of the active issues and wait for discovery
+   to queue its follow-up. Confirm that the superseded turn does not publish
+   and that the follow-up waits for its checkout to be released. Pause the
+   worker during the overlap and confirm that the active count decreases as
+   each job exits. Check that the queued job starts after Resume. Repeat
+   with a reduced limit and confirm that running turns finish normally.
+6. Review the resulting PRs and record the CLI version, overlap, sandbox behavior,
    account limitations and any interrupted turns. If the installed server
    fails to sustain independent turns, set the limit back to one while
    investigating. A pool of persistent servers would require separate

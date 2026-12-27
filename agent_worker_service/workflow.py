@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -52,6 +53,18 @@ from agent_worker_service.redaction import Redactor
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
 
+ResourceLocation = tuple[int | str, str, int]
+
+
+def unguarded_context(*resources: ResourceLocation) -> AbstractContextManager[None]:
+    return contextlib.nullcontext()
+
+
+def workflow_branch_issue(ref: str) -> int | None:
+    match = re.fullmatch(r"agent-worker/issue-([1-9]\d*)", ref)
+    return int(match[1]) if match else None
+
+
 class RepositoryRemoved(RuntimeError):
     """The repository approval was revoked during an operation."""
 
@@ -67,7 +80,7 @@ class WorkflowOperations:
         cleanup_guard: Callable[[str], Any] | None = None,
         unrestricted_allowed: Callable[[str], bool] | None = None,
         admission_failed: Callable[[str, str, str], None] | None = None,
-        context_guard: Callable[[str], Any] | None = None,
+        context_guard: Callable[..., AbstractContextManager[None]] = unguarded_context,
         eligibility_guard: Callable[[], Any] | None = None,
         progress: Callable[..., None] | None = None,
     ) -> None:
@@ -83,11 +96,12 @@ class WorkflowOperations:
         self.cleanup_guard = cleanup_guard
         self.unrestricted_allowed = unrestricted_allowed
         self.admission_failed = admission_failed
-        self.context_guard = context_guard or (lambda repo: contextlib.nullcontext())
+        self.context_guard = context_guard
         self.eligibility_guard = eligibility_guard or contextlib.nullcontext
         self.progress = progress or (lambda **fields: None)
         self.errors: dict[str, str] = {}
         self.agent: dict[str, Any] | None = None
+        self.verification_blockers: set[str] = set()
 
     def repository_allowed(self, repo: str) -> bool:
         return repo in self.config["repositories"] and self.allowed(repo)
@@ -161,9 +175,9 @@ class WorkflowOperations:
 
     def workflow_issue(self, repo: str, pull: dict[str, Any]) -> int | None:
         head = pull.get("head") or {}
-        branch = re.fullmatch(r"agent-worker/issue-(\d+)", head.get("ref", ""))
-        if branch and is_workflow_pull(self.config, repo, pull, int(branch[1])):
-            return int(branch[1])
+        number = workflow_branch_issue(head.get("ref") or "")
+        if number is not None and is_workflow_pull(self.config, repo, pull, number):
+            return number
         return None
 
     def ensure_workflow_assignment(self, repo: str, pull: dict[str, Any], *, strict: bool = False) -> None:
@@ -222,7 +236,7 @@ class JobExecution(WorkflowOperations):
         return False
 
     def refresh_issue(self, job: sqlite3.Row) -> dict[str, Any] | None:
-        with self.context_guard(job["repo"]):
+        with self.context_guard((job["repo"], "issue", job["issue"])):
             if self.queue.execution_only and self.queue.state(job["id"]) != "running":
                 return None
             return self.collect_current_issue(job)
@@ -530,6 +544,11 @@ class JobExecution(WorkflowOperations):
                 return
             LOGGER.info("Job=%s Codex finished: result=%s elapsed=%.1fs", job["id"], result["status"], time.monotonic() - started)
         self.progress(phase="publishing")
+        with self.context_guard((repo, "issue", number)):
+            self.publish_issue(job, result, path, branch, base)
+
+    def publish_issue(self, job: sqlite3.Row, result: dict[str, Any], path: Path, branch: str, base: str) -> None:
+        repo, number = job["repo"], job["issue"]
         # Revalidate assignment, PR lifecycle and protections after a long run.
         LOGGER.info("Job=%s rechecking assignment, feedback and branch protection before publication", job["id"])
         if not self.repository_allowed(repo):
@@ -614,19 +633,15 @@ class JobExecution(WorkflowOperations):
             self.queue.update(job, "cancelled")
             return
         self.verify_repository(repo, refresh_agent=True)
-        reviews = self.github.items(f"repos/{repo}/pulls/{number}/reviews")
-        if github_review.published(task, reviews, self.config["developer"]):
-            LOGGER.info("Review job=%s already published; skipping duplicate", job["id"])
-            self.queue.update(job, "reviewed")
-            return
-        current = github_review.context(self.github, self.config, repo, self.github.api(f"repos/{repo}/pulls/{number}"))
-        if current is None:
-            self.queue.update(job, "cancelled")
-            return
-        if fingerprint(current) != job["fingerprint"]:
-            self.queue.update(job, "superseded")
-            self.queue.enqueue(current)
-            return
+        with self.context_guard((repo, "review", number)):
+            reviews = self.github.items(f"repos/{repo}/pulls/{number}/reviews")
+            if github_review.published(task, reviews, self.config["developer"]):
+                LOGGER.info("Review job=%s already published; skipping duplicate", job["id"])
+                self.queue.update(job, "reviewed")
+                return
+            pull = self.github.api(f"repos/{repo}/pulls/{number}")
+            if self.refresh_review(job, pull) is None:
+                return
         path = self.checkout_path(repo, f"review-pr-{number}")
         self.progress(checkout=str(path))
         if not path.exists():
@@ -655,15 +670,11 @@ class JobExecution(WorkflowOperations):
             if not self.repository_allowed(repo):
                 self.queue.update(job, "cancelled")
                 return
-            pull = self.github.api(f"repos/{repo}/pulls/{number}")
-            current = github_review.context(self.github, self.config, repo, pull)
-            if current is None:
-                self.queue.update(job, "cancelled")
-                return
-            if fingerprint(current) != job["fingerprint"]:
-                self.queue.update(job, "superseded")
-                self.queue.enqueue(current)
-                return
+            with self.context_guard((repo, "review", number)):
+                pull = self.github.api(f"repos/{repo}/pulls/{number}")
+                current = self.refresh_review(job, pull)
+                if current is None:
+                    return
             self.verify_repository(repo, refresh_agent=True)
             review_task = dict(current, existing_reviews=reviews, inline_comments=self.github.items(f"repos/{repo}/pulls/{number}/comments"))
             LOGGER.info("Review job=%s starting Codex: PR=%s#%s head=%s output=%s", job["id"], repo, number, task["head_sha"], directory / "codex.log")
@@ -720,8 +731,32 @@ class JobExecution(WorkflowOperations):
         self.progress(phase="publishing")
         if self.git("git", "status", "--porcelain", cwd=path) or self.git("git", "rev-parse", "HEAD", cwd=path) != task["head_sha"]:
             raise RuntimeError("Review changed the checkout; refusing publication")
-        with self.context_guard(repo):
-            self.publish_review(job, task, result, files)
+        self.publish_review(job, task, result, files)
+
+    def refresh_review(self, job: sqlite3.Row, pull: dict[str, Any]) -> dict[str, Any] | None:
+        if self.queue.execution_only and self.queue.state(job["id"]) != "running":
+            return None
+        current = github_review.context(self.github, self.config, job["repo"], pull)
+        if current is None:
+            self.queue.update(job, "cancelled")
+            return None
+        if fingerprint(current) != job["fingerprint"]:
+            self.queue.update(job, "superseded")
+            self.queue.enqueue(current)
+            return None
+        return current
+
+    @staticmethod
+    def review_branch_resources(repo: str, pull: dict[str, Any]) -> set[ResourceLocation]:
+        resources = set()
+        for side in ("head", "base"):
+            revision = pull.get(side) or {}
+            issue = workflow_branch_issue(revision.get("ref") or "")
+            remote = revision.get("repo") or {}
+            branch_repo = remote.get("id") or remote.get("full_name") or (repo if side == "base" else None)
+            if issue is not None and branch_repo:
+                resources.add((branch_repo, "issue", issue))
+        return resources
 
     def publish_review(self, job: sqlite3.Row, task: dict[str, Any], result: dict[str, Any],
                        files: list[dict[str, Any]]) -> None:
@@ -730,14 +765,24 @@ class JobExecution(WorkflowOperations):
             self.queue.update(job, "cancelled")
             return
         self.verify_repository(repo, refresh_agent=True)
-        latest = github_review.context(self.github, self.config, repo, self.github.api(f"repos/{repo}/pulls/{number}"))
-        if latest is None:
-            self.queue.update(job, "cancelled")
-            return
-        if fingerprint(latest) != job["fingerprint"]:
-            self.queue.update(job, "superseded")
-            self.queue.enqueue(latest)
-            return
+        with self.context_guard((repo, "review", number)):
+            path = f"repos/{repo}/pulls/{number}"
+            pull = self.github.api(path)
+            branches = self.review_branch_resources(repo, pull)
+            # Issue publication can move a reviewed head or base. Re-read the
+            # PR under the same locks held by issue publishers.
+            with self.context_guard(*branches):
+                if branches:
+                    pull = self.github.api(path)
+                    if self.review_branch_resources(repo, pull) != branches:
+                        self.queue.update(job, "queued")
+                        return
+                if self.refresh_review(job, pull) is not None:
+                    self.submit_review(job, task, result, files)
+
+    def submit_review(self, job: sqlite3.Row, task: dict[str, Any], result: dict[str, Any],
+                      files: list[dict[str, Any]]) -> None:
+        repo, number = job["repo"], job["issue"]
         summary, comments = github_review.publication(result, files)
         body = summary + f"\n\nReviewed commit `{task['head_sha']}`.\n\n" + github_review.marker(task)
         LOGGER.info("Review job=%s publishing COMMENT review for PR=%s#%s inline_findings=%s", job["id"], repo, number, len(comments))
@@ -747,8 +792,7 @@ class JobExecution(WorkflowOperations):
             self.queue.investigate(repo, number, "pull")
         self.write(repo, f"repos/{repo}/pulls/{number}/reviews", "POST", {"commit_id": task["head_sha"], "body": body, "comments": comments})
         self.queue.update(job, "reviewed")
-        with self.queue.db:
-            self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind='pull'", (repo, number))
+        self.queue.resolve_investigation(repo, number, "pull")
 
 
 class DiscoveryWorker(Discovery, WorkflowOperations):

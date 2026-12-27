@@ -190,17 +190,15 @@ class Store:
         self.notify("repositories.changed")
         self.notify("worker.changed")
 
-    def claim_reconciliation(self, active_repositories: set[int] | None = None) -> dict | None:
+    def claim_reconciliation(self) -> dict | None:
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            records = db.execute(
+            record = db.execute(
                 "SELECT * FROM repositories WHERE reconciliation_status='queued' AND state='ready' "
                 "AND blacklisted=0 AND github_id IS NOT NULL AND reconciliation_retry_at<=? "
                 "AND NOT EXISTS (SELECT 1 FROM repositories WHERE reconciliation_status='running') "
-                "ORDER BY reconciliation_requested, github_id", (time.time(),),
-            )
-            blocked = active_repositories or set()
-            record = next((row for row in records if row["github_id"] not in blocked), None)
+                "ORDER BY reconciliation_requested, github_id LIMIT 1", (time.time(),),
+            ).fetchone()
             if record is None:
                 return None
             db.execute("UPDATE repositories SET reconciliation_status='running', reconciliation_started=?, "

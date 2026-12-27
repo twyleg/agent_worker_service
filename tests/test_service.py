@@ -79,8 +79,10 @@ def run_turn(params, thread_id, turn_id):
     event("item/commandExecution/outputDelta", dict(scope, itemId="command", delta="secret test-management-secret\n"))
     if mode == "disconnect":
         os._exit(9)
-    repo_gate = gate.with_name(gate.name + "-" + Path(params["cwd"]).parent.name)
-    while not gate.exists() and not repo_gate.exists():
+    checkout = Path(params["cwd"])
+    repo_gate = gate.with_name(gate.name + "-" + checkout.parent.name)
+    resource_gate = gate.with_name(repo_gate.name + "-" + checkout.name)
+    while not gate.exists() and not repo_gate.exists() and not resource_gate.exists():
         if turn_id in cancelled:
             turn["status"] = "interrupted"
             save()

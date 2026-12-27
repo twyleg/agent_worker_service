@@ -12,12 +12,13 @@ from collections.abc import Callable, Iterator
 from functools import partial
 from logging.handlers import RotatingFileHandler
 from typing import Any
+from weakref import WeakValueDictionary
 
 from agent_worker_service.activity import read_activity
 from agent_worker_service.changes import Notify, ignore_change
 from agent_worker_service.codex_app_server import CodexAppServerClient, ExecutionLimitActive, Incompatible, ProtocolError
 from agent_worker_service.codex_conversation import read_record
-from agent_worker_service.config import Identity, Paths
+from agent_worker_service.config import Identity, Paths, RuntimeSettings
 from agent_worker_service.executor import Executor, LocalExecutor
 from agent_worker_service.git_operations import exclusive
 from agent_worker_service.github_client import GitHub, RateLimitError
@@ -31,7 +32,7 @@ from agent_worker_service.redaction import Redactor
 from agent_worker_service.scheduler import ExecutionSlot, JobScheduler
 from agent_worker_service.store import Conflict, Store
 from agent_worker_service.systemd import RUNNING_SOFTWARE
-from agent_worker_service.workflow import DiscoveryWorker, JobExecution, RepositoryRemoved
+from agent_worker_service.workflow import DiscoveryWorker, JobExecution, RepositoryRemoved, ResourceLocation
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
 
@@ -85,7 +86,7 @@ class Runtime:
         self.execution_settings: dict[str, Any] | None = None
         self.execution_generations: dict[str, str] = {}
         self.blocked: set[str] = set()
-        self.context_locks: dict[str, Any] = {}
+        self.context_locks: WeakValueDictionary[tuple[str, str, int], threading.RLock] = WeakValueDictionary()
         self.context_locks_guard = threading.Lock()
         self.heartbeat: float | None = None
         self.failure = ""
@@ -220,7 +221,7 @@ class Runtime:
         with claim_lock(self.paths.root), self.admission_lock:
             if frozen(self.paths.root) or self.stopping.is_set():
                 return False
-            record = self.store.claim_reconciliation(self.scheduler.repositories())
+            record = self.store.claim_reconciliation()
         if record is None:
             return False
         repo = record["name"]
@@ -286,9 +287,25 @@ class Runtime:
             self.store.retry(job_id)
             self.wake.set()
 
-    def context_guard(self, repo: str):
+    @contextlib.contextmanager
+    def context_guard(self, *resources: ResourceLocation) -> Iterator[None]:
+        # A PR operation may lock issue branches after locking the PR. Issue
+        # locks are taken in key order. All precede the publication gate and
+        # any database write. Codex execution holds none of these locks.
+        keys = set()
+        for repo, kind, number in resources:
+            if isinstance(repo, int):
+                repository = f"@{repo}"
+            else:
+                identifier = self.store.repository_identity(repo)
+                repository = f"@{identifier}" if identifier is not None else repo.lower()
+            keys.add((repository, kind, number))
         with self.context_locks_guard:
-            return self.context_locks.setdefault(repo, threading.RLock())
+            locks = [self.context_locks.setdefault(key, threading.RLock()) for key in sorted(keys)]
+        with contextlib.ExitStack() as stack:
+            for lock in locks:
+                stack.enter_context(lock)
+            yield
 
     def allowed(self, repo: str):
         return self.store.allowed(repo, self.generations.get(repo))
@@ -321,7 +338,7 @@ class Runtime:
         with self.lock:
             self.execution_settings = dict(worker.config)
             self.execution_generations = self.generations
-            self.blocked = set(worker.errors)
+            self.blocked = (worker.errors.keys() & {"poll", "responsibility"}) | worker.verification_blockers
         self.scheduler_wake.set()
 
     def schedule(self) -> None:
@@ -343,21 +360,70 @@ class Runtime:
             queue.db.close()
             self.notify("worker.changed")
 
+    def scheduling_blocker(self, settings: RuntimeSettings) -> str | None:
+        if self.failure:
+            return "The worker stopped after an error"
+        if self.stopping.is_set():
+            return "The worker is stopping"
+        if self.store.paused():
+            return "Execution is paused"
+        if frozen(self.paths.root):
+            return "Waiting for software maintenance"
+        if getattr(self.github, "retry_at", 0) > time.time():
+            return "Waiting for the GitHub API cooldown"
+        if self.blocked & {"poll", "responsibility"}:
+            return "GitHub discovery failed"
+        if not self.execution_settings or settings.agent_id != self.execution_settings["agent_id"]:
+            return "Waiting for discovery to refresh issue responsibilities"
+        return None
+
+    def execution_blocker(self) -> str | None:
+        if self.executor is not None:
+            return None
+        if not self.codex or not self.codex.ready.is_set():
+            return "Waiting for the Codex connection"
+        if self.codex.execution_retry_at > time.time():
+            return "Waiting for the Codex execution cooldown"
+        return None
+
     def claim_job(self, queue: Queue) -> bool:
         with claim_lock(self.paths.root), self.admission_lock, self.lock:
-            if (self.stopping.is_set() or self.failure or self.store.paused() or frozen(self.paths.root)
-                    or not self.execution_settings or self.blocked & {"poll", "responsibility"}
-                    or getattr(self.github, "retry_at", 0) > time.time()):
-                return False
             settings = self.store.settings()
-            if settings.agent_id != self.execution_settings["agent_id"]:
-                return False  # Wait for discovery to refresh routing and responsibilities.
+            if self.scheduling_blocker(settings):
+                return False
+            assert self.execution_settings is not None
             config = {**self.execution_settings, **settings.model_dump()}
-            available = self.executor is not None or bool(
-                self.codex and self.codex.ready.is_set() and self.codex.execution_retry_at <= time.time()
-            )
             return self.scheduler.claim(queue, config, self.execution_generations, self.blocked,
-                                        execution_available=available)
+                                        execution_available=self.execution_blocker() is None)
+
+    def jobs(self, *, state: str | None, repo: str | None, kind: str | None, offset: int, limit: int) -> dict[str, Any]:
+        history = self.store.jobs(state=state, repo=repo, kind=kind, offset=offset, limit=limit)
+        queued = [job for job in history["items"] if job["state"] == "queued"]
+        if not queued:
+            return history
+        with self.lock:
+            settings = self.store.settings()
+            blocker = self.scheduling_blocker(settings)
+            generations = self.execution_generations
+            blocked = self.blocked
+            occupied = self.scheduler.resources()
+            execution_blocker = self.execution_blocker()
+        if blocker:
+            for job in queued:
+                job["scheduling_reason"] = blocker
+            return history
+
+        queue = Queue(self.paths.database, initialize=False)
+        try:
+            reasons = queue.scheduling_reasons(
+                [job["id"] for job in queued], generations, blocked, occupied,
+                slots_full=len(occupied) >= settings.max_concurrent_jobs, execution_blocker=execution_blocker,
+            )
+        finally:
+            queue.db.close()
+        for job in queued:
+            job["scheduling_reason"] = reasons.get(job["id"], "Waiting for the scheduler")
+        return history
 
     def execute_slot(self, slot: ExecutionSlot) -> None:
         job = slot.job
@@ -388,7 +454,8 @@ class Runtime:
                 return (allowed(repo) and queue.state(job["id"]) in states
                         and (not slot.progress.get("unrestricted") or unrestricted(repo)))
 
-            with self.context_guard(name), self.guard(name, allowed=publishable):
+            resource = (name, job["kind"], job["issue"])
+            with self.context_guard(resource), self.guard(name, allowed=publishable):
                 yield
 
         try:
@@ -744,6 +811,7 @@ class Runtime:
                                 worker.next_responsibility = 0
                                 worker.errors = {key: value for key, value in worker.errors.items()
                                                  if key in registered}
+                                worker.verification_blockers.intersection_update(registered)
                             worker.config.update(settings)
                             with self.lock:
                                 manual = self.poll_requested

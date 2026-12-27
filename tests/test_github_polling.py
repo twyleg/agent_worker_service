@@ -306,6 +306,62 @@ def test_issue_closure_reason_controls_recent_job_state(environment: Any, reason
     assert github.posts == []
 
 
+@pytest.mark.parametrize("http_status", [404, 410])
+@pytest.mark.parametrize("reconcile", [False, True])
+def test_unavailable_historical_issue_resolves_closure(
+    environment: Any,  # noqa: F811 (shared pytest fixture)
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    http_status: int, reconcile: bool,
+) -> None:
+    github, worker, queue = environment
+    store = Store(queue.path)
+    establish_baseline(worker)
+    queue.update(queue.next(), "done")
+    github.comments[1].append(manager_comment())
+    worker.reconcile(REPO)
+    queue.update(queue.next(), "cancelled")
+    before = [store.job(job["id"]) for job in store.jobs()["items"]]
+    assert [job["state"] for job in before] == ["cancelled", "done"]
+
+    # Keep issue 1's records as history and scan a different assigned issue.
+    original_api = github.api
+    original_items = github.items
+    github.issue.update(number=2, id=102)
+
+    def api(path: str, *args: Any, **kwargs: Any) -> Any:
+        if path == f"repos/{REPO}/issues/1":
+            raise github_client.GitHubHTTPError(http_status, "Unavailable")
+        if path == f"repos/{REPO}/issues/2":
+            return copy.deepcopy(github.issue)
+        return original_api(path, *args, **kwargs)
+
+    def items(path: str) -> list[dict[str, Any]]:
+        if path == f"repos/{REPO}/issues/2/timeline":
+            return []
+        return original_items(path)
+
+    monkeypatch.setattr(github, "api", api)
+    monkeypatch.setattr(github, "items", items)
+    worker.discover_responsibilities()
+    assert queue.db.execute("SELECT 1 FROM investigations WHERE kind='closure'").fetchone()
+    log: list[str] = []
+    with caplog.at_level("INFO", logger="agent_worker_service.workflow"):
+        if reconcile:
+            assert worker.reconcile(REPO, log=log.append) == 1
+        else:
+            assert worker.collect_pending({}, set(), set()) == 1
+    diagnostic = f"Closure investigation #1: issue unavailable (HTTP {http_status})"
+    assert diagnostic in caplog.text
+    if reconcile:
+        assert diagnostic in log
+        assert "Scan open pull requests" in log
+    assert not queue.db.execute("SELECT 1 FROM investigations").fetchone()
+    assert not worker.errors
+    assert queue.next()["issue"] == 2
+    assert [store.job(job["id"]) for job in before] == before
+    assert github.posts == []
+
+
 def test_closure_verification_retries_after_restart(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     github, worker, queue = environment
     establish_baseline(worker)
@@ -315,13 +371,18 @@ def test_closure_verification_retries_after_restart(environment: Any, monkeypatc
 
     def unavailable(path: str, *args: Any, **kwargs: Any) -> Any:
         if path == f"repos/{REPO}/issues/1":
-            raise RuntimeError("network unavailable")
+            raise github_client.GitHubHTTPError(503, "HTTP 503")
         return api(path, *args, **kwargs)
 
     monkeypatch.setattr(github, "api", unavailable)
     due_poll(worker, notifications=False)
     assert queue.next() is None
     assert queue.summary()[0]["state"] == "cancelled"
+    assert queue.db.execute("SELECT kind FROM investigations").fetchone()[0] == "closure"
+    log: list[str] = []
+    assert worker.reconcile(REPO, log=log.append) == 0
+    assert "Closure investigation #1 deferred for retry: HTTP 503" in log
+    assert not worker.errors
     assert queue.db.execute("SELECT kind FROM investigations").fetchone()[0] == "closure"
 
     monkeypatch.setattr(github, "api", api)
