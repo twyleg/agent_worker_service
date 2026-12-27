@@ -874,10 +874,12 @@ WebSocket source for browser compatibility.
 
 Direct loopback access and SSH forwarding work over `http://` and `ws://`.
 For HTTPS access, the browser automatically uses `wss://` on the same host and
-port. Reverse proxies must support WebSocket upgrades and keep the original
-`Host`, `Origin` and `Authorization` headers. They must provide the original
-scheme with `X-Forwarded-Proto`. For example, a Caddy instance on the service
-host can use the following configuration at the root of a dedicated domain.
+port. Reverse proxies must support WebSocket upgrades and preserve the original
+`Host`, `Origin` and `Authorization` headers. Strip untrusted client-supplied
+forwarded headers and set `X-Forwarded-Proto` to the original scheme. Origin
+validation uses the preserved Host and the scheme Uvicorn accepts from the
+trusted proxy. For example, a Caddy instance on the service host can use the
+following configuration at the root of a dedicated domain.
 
 ```caddyfile
 worker.example.com {
@@ -885,13 +887,14 @@ worker.example.com {
 }
 ```
 
-Keep the upstream service bound to loopback. Uvicorn trusts forwarded headers
-from loopback by default. When using a separate trusted proxy, set the
-`FORWARDED_ALLOW_IPS` environment variable for the service to its actual IP or
-trusted network, and restrict access to the upstream accordingly. The proxy
-must overwrite incoming forwarded scheme headers. Avoid a wildcard trust
-configuration. The public host and scheme used for origin validation come
-from the preserved Host header and Uvicorn's trusted scheme handling.
+For a proxy on the same host, keep AWS bound to loopback and use Uvicorn's
+default loopback trust. For a separate proxy, use the
+[managed systemd setting](#systemd-user-service) or set `FORWARDED_ALLOW_IPS`
+when starting AWS outside the managed integration. Use the actual source
+address of the proxy's connections to AWS, or a CIDR dedicated to trusted
+proxies. Restrict access to the upstream listener with a firewall or an
+equivalent network control. Keep the upstream on a trusted private network or
+use encrypted upstream transport, and restrict management access to a LAN or VPN.
 
 If the header reports a lost connection, open the browser's Network and
 Console panels. Verify that `/api/v1/session` succeeds, that `/api/v1/ws`
@@ -959,10 +962,32 @@ agent-worker-service --home '/srv/my worker' systemd install --enable --start
 ```
 
 Initialize the selected home and install Git and the authenticated Codex CLI
-before enabling or starting. Repeating installation preserves omitted settings
-and never restarts the running service. If the CLI reports a pending restart,
-apply the changed listener or home when convenient with
-`systemctl --user restart agent-worker-service.service`. The unit is in
+before enabling or starting. For a TLS-terminating proxy connecting to the
+AWS backend on `192.168.1.100:8765`, install the managed unit as follows.
+
+```bash
+# Example only. Set PROXY_IP to the source address observed on the AWS host.
+PROXY_IP=192.168.1.10
+agent-worker-service systemd install --host 192.168.1.100 --port 8765 \
+    --forwarded-allow-ips "$PROXY_IP"
+agent-worker-service systemd status
+```
+
+Observe a proxied connection on the AWS host and use its TCP peer address.
+Docker NAT and VM networking can change the address AWS sees. Configure a
+firewall or equivalent upstream access restriction before exposing this
+listener. The option accepts comma-separated IPv4 or IPv6 addresses and CIDR
+networks. Wildcards and trust covering an entire address family are rejected.
+`systemd status` shows the installed `forwarded_allow_ips` value. A value of
+`null` means the managed unit leaves trust to Uvicorn, which uses
+`FORWARDED_ALLOW_IPS` from its environment or its normal loopback default.
+Set `--forwarded-allow-ips 127.0.0.1` to explicitly restore IPv4 loopback trust.
+
+Repeating installation preserves omitted settings and leaves the running
+service in place. If `systemd status` reports `pending_restart`, pause the
+worker, wait for active jobs and publication to finish, then run
+`systemctl --user restart agent-worker-service.service` and resume the worker.
+The unit is in
 `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/agent-worker-service.service`.
 The stable launcher, helper and integration manifest are in
 `${XDG_CONFIG_HOME:-$HOME/.config}/agent-worker-service/systemd/`.
@@ -1075,6 +1100,14 @@ reinstall the integration using that installation's own CLI. Running
 helper and unit with ownership checks. Resolve modified files or unfamiliar
 slot collisions locally before retrying. Uninstalling the integration does not
 remove pipx environments or the transaction log.
+
+The managed unit and manifest retain the proxy allowlist across compatible
+activations, rollbacks and recovery. With an explicit allowlist configured
+(including an explicit loopback reset), activation and rollback require a
+release that supports the managed proxy setting. The updater reports an
+incompatibility before switching to an older release. Installations that
+leave trust to Uvicorn can still use releases that meet the existing managed
+update compatibility checks.
 
 ### Activation and recovery
 

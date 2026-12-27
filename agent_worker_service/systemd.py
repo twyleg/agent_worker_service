@@ -28,6 +28,7 @@ from agent_worker_service.managed_update import (
     executable,
     lock,
     managed_directory,
+    normalize_forwarded_allow_ips,
     pipx_record,
     run_command,
     valid_sha,
@@ -76,6 +77,7 @@ def software_metadata() -> dict:
         "ref": ref,
         "official_source": official,
         "compatibility": COMPATIBILITY,
+        "managed_proxy_trust": True,
         "prefix": str(Path(sys.prefix).resolve()),
     }
 
@@ -203,6 +205,11 @@ def unit_content(managed: Managed) -> bytes:
         "Environment="
         + quote("XDG_CONFIG_HOME=" + str(managed.directory.parent.parent)),
     ]
+    if "forwarded_allow_ips" in config:
+        settings.append(
+            "Environment="
+            + quote("FORWARDED_ALLOW_IPS=" + config["forwarded_allow_ips"])
+        )
     placeholder = "ExecStart=%h/.local/bin/agent-worker-service serve"
     if template.count(placeholder) != 1:
         raise UpdateError("Bundled systemd unit has an unsupported ExecStart template")
@@ -426,10 +433,13 @@ class SystemdIntegration:
         home: Path | None = None,
         host: str | None = None,
         port: int | None = None,
+        forwarded_allow_ips: str | None = None,
         enable: bool = False,
         start: bool = False,
         enable_linger: bool = False,
     ) -> dict:
+        if forwarded_allow_ips is not None:
+            forwarded_allow_ips = normalize_forwarded_allow_ips(forwarded_allow_ips)
         self.ensure_nonroot()
         with lock(self.directory / "operation.lock"):
             properties = self.properties()
@@ -489,6 +499,8 @@ class SystemdIntegration:
                 host if host is not None else config["host"],
                 port if port is not None else config["port"],
             )
+            if forwarded_allow_ips is not None:
+                config["forwarded_allow_ips"] = forwarded_allow_ips
             if enable or start:
                 paths = Paths(Path(config["home"]))
                 if not all(
@@ -538,7 +550,7 @@ class SystemdIntegration:
             result = self.status()
             if result.get("pending_restart"):
                 print(
-                    "Restart the service to apply the changed listener or home when convenient."
+                    "Restart the service when the worker is idle to apply the installed configuration."
                 )
             return result
 
@@ -577,6 +589,7 @@ class SystemdIntegration:
                 home=config["home"],
                 host=config["host"],
                 port=config["port"],
+                forwarded_allow_ips=config.get("forwarded_allow_ips"),
                 launcher=str(managed.launcher),
                 effective_executable=(
                     str(managed.launcher.readlink())

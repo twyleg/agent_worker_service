@@ -71,6 +71,44 @@ class UpdateError(RuntimeError):
     pass
 
 
+def normalize_forwarded_allow_ips(value: str) -> str:
+    error = (
+        "Forwarded proxy trust requires comma-separated IP addresses or CIDR networks"
+    )
+    entries: dict[str, None] = {}
+    ipv4: list[ipaddress.IPv4Network] = []
+    ipv6: list[ipaddress.IPv6Network] = []
+    for entry in value.split(","):
+        entry = entry.strip()
+        if "%" in entry:
+            raise ValueError(error)
+        try:
+            parsed = (
+                ipaddress.ip_network(entry)
+                if "/" in entry
+                else ipaddress.ip_address(entry)
+            )
+        except ValueError as cause:
+            raise ValueError(error) from cause
+        entries[str(parsed)] = None
+        network = ipaddress.ip_network(parsed)
+        if isinstance(network, ipaddress.IPv4Network):
+            ipv4.append(network)
+        else:
+            ipv6.append(network)
+    all_ipv4 = any(
+        network.prefixlen == 0 for network in ipaddress.collapse_addresses(ipv4)
+    )
+    all_ipv6 = any(
+        network.prefixlen == 0 for network in ipaddress.collapse_addresses(ipv6)
+    )
+    if all_ipv4 or all_ipv6:
+        raise ValueError(
+            "Forwarded proxy trust cannot cover all IPv4 or IPv6 addresses"
+        )
+    return ",".join(entries)
+
+
 def valid_sha(value: Any) -> bool:
     return isinstance(value, str) and SHA.fullmatch(value) is not None
 
@@ -251,6 +289,18 @@ class Managed:
         )
         if self.config.get("format") != 1:
             raise UpdateError("Unsupported systemd integration format")
+        if "forwarded_allow_ips" in self.config:
+            trust = self.config["forwarded_allow_ips"]
+            try:
+                if (
+                    not isinstance(trust, str)
+                    or normalize_forwarded_allow_ips(trust) != trust
+                ):
+                    raise ValueError("Expected a normalized IP allowlist")
+            except ValueError as error:
+                raise UpdateError(
+                    "Invalid managed forwarded_allow_ips setting"
+                ) from error
         self.home = Path(self.config["home"])
         if (
             not self.home.is_absolute()
@@ -443,7 +493,19 @@ class Managed:
             raise UpdateError(
                 "Installation is incompatible with the managed startup or state generation"
             )
+        self.check_proxy_support(info)
         return info
+
+    def check_proxy_support(self, info: dict) -> None:
+        # Older releases share the update protocol but can remove the managed
+        # environment setting when they regenerate the unit.
+        if (
+            "forwarded_allow_ips" in self.config
+            and info.get("managed_proxy_trust") is not True
+        ):
+            raise UpdateError(
+                "Installation does not support the configured --forwarded-allow-ips setting"
+            )
 
     def prerequisites(self, *, require_running: bool = True) -> dict:
         if os.geteuid() == 0:
@@ -487,6 +549,7 @@ class Managed:
                 "prefix",
                 "compatibility",
                 "official_source",
+                "managed_proxy_trust",
             )
         ):
             raise UpdateError(
@@ -803,6 +866,7 @@ class Managed:
                 raise UpdateError(
                     "Local API version, commit or installation identity differs from the candidate"
                 )
+            self.check_proxy_support(running)
             return True
 
         self.wait_for(

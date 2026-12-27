@@ -24,10 +24,13 @@ def check_cli(command: list[str], home: Path) -> None:
         assert subcommand in help_text
         subprocess.run([*args, subcommand, "--help"], check=True, stdout=subprocess.DEVNULL)
     for action in ("install", "status", "uninstall", "metadata", "rollback", "recover"):
-        subprocess.run([*args, "systemd", action, "--help"], check=True, stdout=subprocess.DEVNULL)
+        action_help = subprocess.check_output([*args, "systemd", action, "--help"], text=True)
+        if action == "install":
+            assert "--forwarded-allow-ips" in action_help
     metadata = json.loads(subprocess.check_output([*args, "systemd", "metadata"], text=True))
     assert metadata["version"] == installed_version.strip()
     assert metadata["compatibility"] == {"protocol": 1, "state": 3}
+    assert metadata["managed_proxy_trust"] is True
     assert not home.exists(), "Help and version must work before initialization"
 
 

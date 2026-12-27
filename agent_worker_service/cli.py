@@ -96,6 +96,10 @@ class Application(SubcommandApplication):
         install = systemd.add_subcommand("install", "Install the managed unit and launcher", handler=self.systemd_install)
         install.parser.add_argument("--host", help="Listener address (fresh default: 127.0.0.1)")
         install.parser.add_argument("--port", type=int, help="Listener port (fresh default: 8765)")
+        install.parser.add_argument(
+            "--forwarded-allow-ips",
+            help="Comma-separated IP addresses or CIDR networks trusted to send proxy headers",
+        )
         install.parser.add_argument("--enable-linger", action="store_true", help="Enable the user manager at boot")
         install.parser.add_argument("--enable", action="store_true", help="Enable automatic service startup")
         install.parser.add_argument("--start", action="store_true", help="Start the service now")
@@ -108,8 +112,15 @@ class Application(SubcommandApplication):
         recover.parser.add_argument("--confirm", action="store_true", required=True, help="Confirm recovery of the interrupted transaction")
 
     def systemd_install(self, args: argparse.Namespace) -> int:
-        result = SystemdIntegration().install(home=args.home, host=args.host, port=args.port,
-                                              enable=args.enable, start=args.start, enable_linger=args.enable_linger)
+        result = SystemdIntegration().install(
+            home=args.home,
+            host=args.host,
+            port=args.port,
+            forwarded_allow_ips=args.forwarded_allow_ips,
+            enable=args.enable,
+            start=args.start,
+            enable_linger=args.enable_linger,
+        )
         print(json.dumps(result, indent=2))
         return 0
 

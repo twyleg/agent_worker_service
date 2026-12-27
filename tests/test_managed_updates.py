@@ -26,7 +26,7 @@ from test_service import (  # noqa: F401
     wait_for,
 )
 
-from agent_worker_service import software, systemd, web
+from agent_worker_service import cli, software, systemd, web
 from agent_worker_service.managed_update import (
     COMPATIBILITY,
     PACKAGE,
@@ -47,6 +47,7 @@ from agent_worker_service.store import Store
 OLD = "1" * 40
 NEW = "2" * 40
 NEXT = "3" * 40
+PROXY_IPS = "192.168.1.10,198.51.100.0/28,2001:db8::1,2001:db8:1::/48"
 
 
 class FakeSystem:
@@ -81,6 +82,7 @@ class FakeSystem:
         self.change_schema = False
         self.incompatible = False
         self.previous_state_generation = False
+        self.legacy_proxy_support = False
         self.wrong_commit = False
         self.quiescent = True
         self.home: Path | None = None
@@ -112,6 +114,7 @@ class FakeSystem:
             "official_source": True,
             "prefix": str(app.parent.parent),
             "compatibility": COMPATIBILITY,
+            "managed_proxy_trust": True,
         }
         return app
 
@@ -195,6 +198,8 @@ class FakeSystem:
                 self.infos[str(app)]["compatibility"] = {"protocol": 0, "state": COMPATIBILITY["state"]}
             if self.previous_state_generation:
                 self.infos[str(app)]["compatibility"] = {"protocol": 1, "state": 2}
+            if self.legacy_proxy_support:
+                self.infos[str(app)].pop("managed_proxy_trust")
             return ""
         if name == PACKAGE:
             assert args[1:] == ["systemd", "metadata"]
@@ -323,7 +328,100 @@ def test_independent_flags(fake_system, enable, start):
     result = integration.install(home=paths.root, enable=enable, start=start)
     assert fake.enabled is enable and fake.running is start
     assert result["host"] == "127.0.0.1" and result["port"] == 8765
+    assert result["forwarded_allow_ips"] is None
+    assert "forwarded_allow_ips" not in fake.managed().config
+    assert "FORWARDED_ALLOW_IPS" not in fake.unit.read_text()
     assert not fake.linger
+
+
+def test_fresh_install_restricts_proxy_trust_to_the_allowlist(fake_system) -> None:
+    fake, integration = fake_system
+    status = integration.install(host="192.168.1.100", forwarded_allow_ips=PROXY_IPS)
+    assert (status["host"], status["port"]) == ("192.168.1.100", 8765)
+    assert status["forwarded_allow_ips"] == PROXY_IPS
+    assert not status["pending_restart"]
+    assert f'Environment="FORWARDED_ALLOW_IPS={PROXY_IPS}"' in fake.unit.read_text()
+    fake.managed().check_systemd()
+
+
+def test_cli_proxy_trust_reinstall_and_reset(installed, monkeypatch, capsys) -> None:
+    fake, integration, paths = installed
+    monkeypatch.setattr(cli, "SystemdIntegration", lambda: integration)
+    original_config = fake.managed().config
+    assert (
+        cli.main(
+            [
+                "systemd",
+                "install",
+                "--forwarded-allow-ips",
+                "192.168.1.10, 198.51.100.0/28, 2001:0DB8::1, 2001:0DB8:1::/48, 192.168.1.10",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert cli.main(["systemd", "status"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["forwarded_allow_ips"] == PROXY_IPS
+    assert status["pending_restart"]
+    assert status["home"] == str(paths.root)
+    assert (status["host"], status["port"]) == (
+        original_config["host"],
+        original_config["port"],
+    )
+    assert paths.management_token.read_text().strip() == MANAGEMENT
+    managed = fake.managed()
+    assert managed.config["forwarded_allow_ips"] == PROXY_IPS
+    unit = fake.unit.read_text()
+    assert f'Environment="FORWARDED_ALLOW_IPS={PROXY_IPS}"' in unit
+    assert not fake.unit.with_suffix(".service.d").exists()
+    assert fake.system_actions() == ["daemon-reload"]
+    with pytest.raises(UpdateError, match="Restart the managed service"):
+        managed.check_systemd()
+
+    fake.pid += 1
+    managed.check_systemd()
+    assert not integration.install()["pending_restart"]
+    assert not integration.install(forwarded_allow_ips=PROXY_IPS)["pending_restart"]
+    assert fake.unit.read_text() == unit
+    status = integration.install(forwarded_allow_ips="127.0.0.1")
+    assert status["pending_restart"] and status["forwarded_allow_ips"] == "127.0.0.1"
+    assert 'Environment="FORWARDED_ALLOW_IPS=127.0.0.1"' in fake.unit.read_text()
+    assert (
+        fake.running
+        and "stop" not in fake.system_actions()
+        and "start" not in fake.system_actions()
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        " ",
+        "*",
+        "192.0.2.1,*",
+        "192.0.2.1,",
+        "proxy.local",
+        "192.0.2.1/99",
+        "fe80::1%eth0",
+        "0.0.0.0/0",
+        "::/0",
+        "0.0.0.0/1,128.0.0.0/1",
+    ],
+)
+def test_invalid_proxy_trust_leaves_installation_unchanged(
+    installed, value: str
+) -> None:
+    fake, integration, _paths = installed
+    integration.install(forwarded_allow_ips=PROXY_IPS)
+    files = (fake.unit, fake.managed().config_path, fake.managed().helper)
+    contents = [path.read_bytes() for path in files]
+    fake.calls.clear()
+    with pytest.raises(ValueError, match="Forwarded proxy trust"):
+        integration.install(forwarded_allow_ips=value)
+    assert [path.read_bytes() for path in files] == contents
+    assert not fake.calls
 
 
 def test_idempotent_install_pending_restart_and_overrides(installed):
@@ -415,8 +513,15 @@ def request_update(fake: FakeSystem, sha: str = NEW) -> Managed:
     return managed
 
 
-def test_success_then_manual_rollback_preserves_newer_data(installed):
+@pytest.mark.parametrize("proxy_ips", [None, PROXY_IPS])
+def test_success_then_manual_rollback_preserves_newer_data(
+    installed, proxy_ips: str | None
+) -> None:
     fake, integration, paths = installed
+    if proxy_ips is not None:
+        integration.install(forwarded_allow_ips=proxy_ips)
+        fake.pid += 1
+    unit = fake.unit.read_bytes()
     store = Store(paths.database)
     store.register("owner/project")
     store.pause(True)
@@ -455,6 +560,47 @@ def test_success_then_manual_rollback_preserves_newer_data(installed):
         "owner/newer",
     }
     assert not store.paused() and len(fake.install_calls()) == 1
+    assert integration.status()["forwarded_allow_ips"] == proxy_ips
+    assert fake.unit.read_bytes() == unit
+
+
+def test_managed_proxy_trust_blocks_legacy_rollback_and_activation(
+    fake_system, monkeypatch
+) -> None:
+    fake, integration = fake_system
+    paths = setup_paths(fake.root / "service")
+    Store(paths.database)
+    fake.home = paths.root
+    fake.infos[str(fake.app)].pop("managed_proxy_trust")
+    integration.install(home=paths.root, host="127.0.0.1", port=9876, start=True)
+    assert integration.status()["forwarded_allow_ips"] is None
+    managed = request_update(fake)
+    managed.execute()
+    assert managed.transaction["stage"] == "succeeded", managed.transaction
+    active = managed.launcher.readlink()
+    monkeypatch.setattr(systemd, "RUNNING_SOFTWARE", fake.selected())
+    status = integration.install(forwarded_allow_ips=PROXY_IPS)
+    assert (status["home"], status["host"], status["port"]) == (
+        str(paths.root),
+        "127.0.0.1",
+        9876,
+    )
+    fake.pid += 1
+    fake.calls.clear()
+
+    with pytest.raises(UpdateError, match="does not support.*--forwarded-allow-ips"):
+        integration.rollback()
+    assert not fake.managed().pending()
+    fake.legacy_proxy_support = True
+    managed = request_update(fake, NEXT)
+    managed.execute()
+    assert managed.transaction["stage"] == "failed"
+    assert (
+        "does not support the configured --forwarded-allow-ips"
+        in managed.transaction["error"]
+    )
+    assert "stop" not in fake.system_actions() and managed.launcher.readlink() == active
+    assert integration.status()["forwarded_allow_ips"] == PROXY_IPS
 
 
 def test_reuse_inactive_slot_and_prevent_unrelated_pipx_overwrite(installed):
@@ -562,6 +708,9 @@ def test_activation_failure_rolls_back_and_restores_snapshot(installed, failure)
 
 def test_failed_recovery_keeps_gate_and_local_recovery_can_retry(installed):
     fake, integration, paths = installed
+    integration.install(forwarded_allow_ips=PROXY_IPS)
+    fake.pid += 1
+    unit = fake.unit.read_bytes()
     fake.fail_health.update({OLD, NEW})
     managed = request_update(fake)
     managed.execute()
@@ -573,6 +722,8 @@ def test_failed_recovery_keeps_gate_and_local_recovery_can_retry(installed):
     recovered.recover()
     assert recovered.transaction["stage"] == "rolled_back" and not frozen(paths.root)
     assert recovered.launcher.readlink() == fake.app
+    assert integration.status()["forwarded_allow_ips"] == PROXY_IPS
+    assert fake.unit.read_bytes() == unit
 
 
 def test_interruption_after_launcher_switch_and_committed_before_thaw(installed):
