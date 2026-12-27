@@ -23,11 +23,12 @@ def check_cli(command: list[str], home: Path) -> None:
     for subcommand in ("init", "serve", "verify", "systemd"):
         assert subcommand in help_text
         subprocess.run([*args, subcommand, "--help"], check=True, stdout=subprocess.DEVNULL)
-    for action in ("install", "status", "uninstall", "metadata", "rollback", "recover"):
+    for action in ("install", "status", "uninstall", "metadata"):
         subprocess.run([*args, "systemd", action, "--help"], check=True, stdout=subprocess.DEVNULL)
     metadata = json.loads(subprocess.check_output([*args, "systemd", "metadata"], text=True))
     assert metadata["version"] == installed_version.strip()
-    assert metadata["compatibility"] == {"protocol": 1, "state": 3}
+    assert metadata["commit"] == get_versions()["full-revisionid"]
+    assert datetime.fromisoformat(metadata["build_time"]).tzinfo == UTC
     assert not home.exists(), "Help and version must work before initialization"
 
 
@@ -49,14 +50,6 @@ def main() -> None:
         assets = package.joinpath("resources/frontend/assets")
         extensions = {Path(item.name).suffix for item in assets.iterdir()}
         assert {".js", ".css", ".woff", ".woff2"} <= extensions
-        # Exercise the standalone helper resource under an isolated interpreter.
-        helper = package.joinpath("managed_update.py")
-        assert helper.is_file()
-        copied = Path(directory) / "update-helper.py"
-        copied.write_bytes(helper.read_bytes())
-        result = subprocess.run([getattr(sys, "_base_executable", sys.executable), "-I", str(copied)], capture_output=True, check=False)
-        assert result.returncode == 2, result.stderr
-        assert not result.stderr, result.stderr
         for old_path in ("templates", "static", "agent-worker-service.service"):
             assert not package.joinpath(old_path).exists(), old_path
         assert find_spec("websockets") is not None

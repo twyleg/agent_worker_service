@@ -41,12 +41,10 @@ class DiscoveredRepository:
 
 
 class Inventory:
-    def __init__(self, store: Store, identity: dict, redactor: Redactor,
-                 write_guard: Callable[[], AbstractContextManager] = contextlib.nullcontext) -> None:
+    def __init__(self, store: Store, identity: dict, redactor: Redactor) -> None:
         self.store = store
         self.identity = identity
         self.redactor = redactor
-        self.write_guard = write_guard
         self.verified: set[int] = set()
         with store.connection() as db:
             db.executescript("""
@@ -260,12 +258,12 @@ class Inventory:
         if expected_id is not None and identifier != expected_id:
             raise Conflict("Inviter username no longer identifies the selected GitHub user")
         canonical = validate_identity(user["login"])
-        with self.write_guard(), self.store.connection() as db:
+        with self.store.connection() as db:
             db.execute("REPLACE INTO trusted_inviters VALUES (?, ?)", (identifier, canonical))
         self.store.notify("configuration.changed")
 
     def untrust(self, identifier: int) -> None:
-        with self.write_guard(), self.store.connection() as db:
+        with self.store.connection() as db:
             db.execute("DELETE FROM trusted_inviters WHERE id=?", (identifier,))
         self.store.notify("configuration.changed")
 
@@ -297,7 +295,7 @@ class Inventory:
                 "permission": item.get("permissions"),
                 "created_at": item.get("created_at"),
             })
-        with self.write_guard(), self.store.connection() as db:
+        with self.store.connection() as db:
             before = db.total_changes
             pending = {row[0] for row in db.execute("SELECT id FROM invitations WHERE state='pending'")}
             for record in records:
@@ -327,13 +325,12 @@ class Inventory:
                           or (expected_inviter_id is not None and current["inviter_id"] != expected_inviter_id)):
             return False
         try:
-            with self.write_guard():
-                github.api(f"user/repository_invitations/{identifier}", "PATCH" if accept else "DELETE")
-                with self.store.connection() as db:
-                    db.execute("UPDATE invitations SET state=?, processed_at=?, automatic=?, error='' WHERE id=?",
-                               ("accepted" if accept else "declined", time.time(), automatic, identifier))
+            github.api(f"user/repository_invitations/{identifier}", "PATCH" if accept else "DELETE")
+            with self.store.connection() as db:
+                db.execute("UPDATE invitations SET state=?, processed_at=?, automatic=?, error='' WHERE id=?",
+                           ("accepted" if accept else "declined", time.time(), automatic, identifier))
         except RuntimeError as error:
-            with self.write_guard(), self.store.connection() as db:
+            with self.store.connection() as db:
                 db.execute("UPDATE invitations SET error=? WHERE id=?",
                            (self.redactor.text(str(error)), identifier))
             self.store.notify("configuration.changed")

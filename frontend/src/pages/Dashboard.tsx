@@ -66,7 +66,6 @@ function ActiveJob({ job }: { job: ActiveExecution }) {
 function Summary({ status: s, repos }: { status: Status; repos: Repository[] }) {
   const { active_count, max_concurrent_jobs, available_slots, active_jobs } = s.execution
   const phase = s.paused ? 'paused' : s.phase
-  const indicator = phase === 'software update draining' ? 'stopping' : phase
   return (
     <>
       <Heading title="Dashboard" subtitle="Worker activity and repository discovery">
@@ -102,7 +101,7 @@ function Summary({ status: s, repos }: { status: Status; repos: Repository[] }) 
                 <span
                   key={name}
                   title={name[0].toUpperCase() + name.slice(1)}
-                  className={indicator === name ? 'active' : ''}
+                  className={phase === name ? 'active' : ''}
                 >
                   {icon}
                 </span>

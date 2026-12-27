@@ -10,7 +10,7 @@ import type {
 } from '../src/api/types'
 
 const bundle = resolve('../agent_worker_service/resources/frontend')
-export const sha = 'a'.repeat(40)
+export const commit = 'abcdef0123456789abcdef0123456789abcdef01'
 export async function service(page: Page) {
   const sockets: WebSocketRoute[] = []
   const reads: string[] = []
@@ -82,14 +82,6 @@ export async function service(page: Page) {
     retryable: false,
     execution: null as null | { attempts?: ExecutionAttempt[]; totals?: unknown },
   }
-  const software = {
-    running: { version: '1.0' },
-    available: true,
-    install_available: true,
-    rollback_available: true,
-    previous: { slot: 'b', selection: 'previous', version: '0.9' },
-    transaction: { stage: 'succeeded' },
-  }
   const resourceUsage: ResourceUsage = {
     cpu_percent: 25,
     memory: { used_bytes: 2 * 1024 ** 3, total_bytes: 8 * 1024 ** 3 },
@@ -104,7 +96,6 @@ export async function service(page: Page) {
     config,
     job,
     repo,
-    software,
     otherRepositories: [] as (typeof repo)[],
     otherJobs: new Map<number, { job: typeof job; activity: ActivitySnapshot }>(),
     resourceUsage,
@@ -183,14 +174,9 @@ export async function service(page: Page) {
     }
     const responses: Record<string, unknown> = {
       session: { csrf: 'current-token' },
-      version: { version: '1.0', build_time: '2026-12-27T15:56:28Z' },
+      version: { version: '1.0', commit, build_time: '2026-12-27T15:56:28Z' },
       status,
       config,
-      software,
-      'software/refs': [
-        { ref: 'dev', sha },
-        { ref: 'main', sha: 'b'.repeat(40) },
-      ],
       repositories: [repo, ...state.otherRepositories],
       jobs: {
         items: state.total ? [job, ...Array.from(state.otherJobs.values(), ({ job }) => job)] : [],
