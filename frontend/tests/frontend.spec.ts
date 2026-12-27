@@ -433,3 +433,112 @@ test('an invalidated in-flight read is followed by one fresh read', async ({ pag
   await expect(page.locator('.badge')).toHaveText('done')
   expect(calls).toBe(2)
 })
+
+test('storage preview, confirmation, progress and warnings update live', async ({ page }) => {
+  const { state, reads, writes, send } = await service(page)
+  const gib = 1024 ** 3
+  const metrics = {
+    trigger: 'inventory',
+    finished_at: 1800000000,
+    checkout_bytes: 10 * gib,
+    protected_bytes: 3 * gib,
+    protected_checkouts: 2,
+    eligible_checkouts: 1,
+    eligible_artifacts: 3,
+    reclaimable_checkout_bytes: 4 * gib,
+    reclaimable_artifact_bytes: gib,
+    removed_checkouts: 0,
+    removed_artifacts: 0,
+    estimated_reclaimed_bytes: 0,
+    available_bytes: gib,
+    state_available_bytes: gib,
+    interrupted: false,
+    skipped_targets: 0,
+    errors: 0,
+    reasons: { 'Working tree has uncommitted changes': 2 },
+    diagnostics: [],
+  }
+  state.storage = {
+    checkout: { total_bytes: 20 * gib, used_bytes: 19 * gib, available_bytes: gib, utilization: 95 },
+    state: null,
+    state_separate: false,
+    level: 'critical',
+    limiting_filesystem: 'Checkout filesystem',
+    execution_blocker: 'Insufficient disk space for execution',
+    warning_bytes: 5 * gib,
+    minimum_bytes: 2 * gib,
+    inventory: metrics,
+    preview: null,
+    operation: null,
+    last_result: null,
+  }
+  await page.goto('/')
+  const resources = page.getByRole('region', { name: 'Resource usage' })
+  const disk = resources.getByRole('progressbar', { name: 'Service disk usage' })
+  await expect(disk).toHaveAttribute('value', '95')
+  await expect(resources.getByText('19 GiB of 20 GiB')).toBeVisible()
+  await expect(resources.getByRole('progressbar', { name: 'Checkout filesystem usage' })).toBeHidden()
+  await expect(resources.getByRole('button', { name: 'Run cleanup' })).toBeHidden()
+  await expect(resources.getByRole('alert')).toContainText('Insufficient disk space for execution')
+  await resources.getByText('Checkout storage', { exact: true }).click()
+  await expect(resources.getByRole('progressbar', { name: 'Checkout filesystem usage' })).toHaveAttribute('value', '95')
+  await expect(resources.getByText('10 GiB · 3 GiB protected')).toBeVisible()
+  await resources.getByLabel('Include checkouts and artifacts still in retention').check()
+  await resources.getByRole('button', { name: 'Run cleanup' }).click()
+  await expect.poll(() => writes[0]).toEqual({ path: 'storage/preview', body: { bypass_retention: true } })
+  expect(writes).toHaveLength(1)
+  await expect(resources.getByText(/Storage preview requested/)).toBeVisible()
+
+  state.storage.operation = null
+  state.storage.preview = { ...metrics, id: 'preview', bypass_retention: true }
+  send('storage.changed')
+  const dialog = page.getByRole('dialog', { name: 'Confirm checkout cleanup' })
+  await expect(dialog.getByText(/Estimated space to reclaim · 5 GiB/)).toBeVisible()
+  await expect(dialog.getByText('2 protected checkouts')).toBeVisible()
+  await dialog.getByText('Protection reasons and cleanup diagnostics').click()
+  await expect(dialog.getByText(/2 · Working tree has uncommitted changes/)).toBeVisible()
+  await dialog.getByRole('button', { name: 'Confirm cleanup', exact: true }).click()
+  await expect.poll(() => writes[1]).toEqual({ path: 'storage/cleanup', body: { confirmed: true, preview_id: 'preview' } })
+  await expect(dialog).toHaveCount(0)
+
+  state.storage.operation = { trigger: 'manual', phase: 'running', scanned_checkouts: 2, checkout: '@7/issue-2' }
+  send('storage.changed')
+  await expect(resources.getByText(/2 checkouts inspected/)).toBeVisible()
+  state.storage.operation = null
+  state.storage.last_result = {
+    ...metrics,
+    trigger: 'manual',
+    removed_checkouts: 1,
+    removed_artifacts: 3,
+    available_bytes: 6 * gib,
+    estimated_reclaimed_bytes: 5 * gib,
+    errors: 1,
+    diagnostics: ['Could not remove artifact', ...Array.from({ length: 25 }, (_, index) => `Diagnostic ${index}`)],
+  }
+  state.storage.level = 'normal'
+  state.storage.execution_blocker = null
+  state.job.scheduling_reason = 'Waiting for available disk space'
+  send('storage.changed')
+  await expect(resources.getByText(/Removed 1 checkout and 3 artifact directories/)).toBeVisible()
+  await expect(resources.getByText(/6 GiB available on the checkout filesystem after cleanup/)).toBeVisible()
+  await expect(resources.getByText('Cleanup errors · 1')).toBeVisible()
+  await expect(resources.getByText('Could not remove artifact')).toBeHidden()
+  await resources.getByText('Protection reasons and cleanup diagnostics').click()
+  await expect(resources.getByText('Could not remove artifact')).toBeVisible()
+  const diagnostics = resources.locator('.cleanup-diagnostics')
+  await expect.poll(() => diagnostics.evaluate((list) => list.scrollHeight > list.clientHeight)).toBe(true)
+  await resources.getByText('Checkout storage', { exact: true }).click()
+  await expect(resources.getByText('Could not remove artifact')).toBeHidden()
+  await expect(disk).toBeVisible()
+  await expect(resources.getByRole('alert')).toHaveCount(0)
+
+  await page.getByRole('link', { name: 'Job history' }).click()
+  await expect(page.getByText('Waiting for available disk space')).toBeVisible()
+  await page.getByRole('link', { name: 'Settings' }).click()
+  await page.getByRole('button', { name: 'Storage', exact: true }).click()
+  await expect(page.getByLabel('Cleanup interval')).toHaveValue('3600')
+  await page.getByLabel('Automatic garbage collection').uncheck()
+  await page.getByRole('button', { name: 'Save settings' }).click()
+  await expect.poll(() => writes[2]).toEqual({ path: 'config', body: { automatic_gc_enabled: false } })
+  expect(reads.filter((path) => path === 'storage').length).toBeGreaterThan(1)
+})

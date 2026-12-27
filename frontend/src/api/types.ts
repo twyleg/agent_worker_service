@@ -9,6 +9,12 @@ export interface Settings {
   model: string | null
   reasoning_effort: string | null
   max_concurrent_jobs: number
+  automatic_gc_enabled: boolean
+  gc_interval: number
+  checkout_retention_hours: number
+  artifact_retention_hours: number
+  low_disk_warning_gib: number
+  minimum_free_space_gib: number
 }
 export interface Config {
   identity: { manager: string; developer: string; allow_unrestricted: boolean }
@@ -287,4 +293,61 @@ export interface Invitations {
     processed_at: number | null
     error: string
   }[]
+}
+
+
+export interface FilesystemUsage {
+  total_bytes: number
+  used_bytes: number
+  available_bytes: number
+  utilization: number
+}
+
+export interface CleanupSummary {
+  trigger: string
+  finished_at: number
+  checkout_bytes: number
+  protected_bytes: number
+  protected_checkouts: number
+  eligible_checkouts: number
+  eligible_artifacts: number
+  reclaimable_checkout_bytes: number
+  reclaimable_artifact_bytes: number
+  removed_checkouts: number
+  removed_artifacts: number
+  estimated_reclaimed_bytes: number
+  available_bytes: number | null
+  state_available_bytes: number | null
+  interrupted: boolean
+  skipped_targets: number
+  errors: number
+  reasons: Record<string, number>
+  diagnostics: string[]
+}
+
+export interface CleanupPreview extends CleanupSummary {
+  id: string
+  bypass_retention: boolean
+}
+
+export interface StorageUsage {
+  checkout: FilesystemUsage | null
+  state: FilesystemUsage | null
+  state_separate: boolean
+  level: 'normal' | 'warning' | 'critical' | 'unavailable'
+  limiting_filesystem: string
+  execution_blocker: string | null
+  warning_bytes: number
+  minimum_bytes: number
+  inventory: CleanupSummary | null
+  last_result: CleanupSummary | null
+  preview: CleanupPreview | null
+  operation: {
+    trigger: string
+    phase: 'requested' | 'running'
+    checkout?: string
+    scanned_checkouts: number
+    removed_checkouts?: number
+    removed_artifacts?: number
+  } | null
 }

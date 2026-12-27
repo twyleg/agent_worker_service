@@ -20,7 +20,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPBasic, HTTPBearer
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.convertors import PathConvertor, register_url_convertor
 
@@ -75,6 +75,30 @@ class SettingsPatch(BaseModel):
     model: str | None = Field(default=None, max_length=200)
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = None
     max_concurrent_jobs: int = Field(default=1, ge=1)
+    automatic_gc_enabled: bool = True
+    gc_interval: int = Field(default=3600, ge=1, le=604800)
+    checkout_retention_hours: float = Field(default=24, ge=0, le=87600)
+    artifact_retention_hours: float = Field(default=24, ge=0, le=87600)
+    low_disk_warning_gib: float = Field(default=5, ge=0, le=1048576)
+    minimum_free_space_gib: float = Field(default=2, ge=0, le=1048576)
+
+
+class CleanupPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    bypass_retention: bool = False
+
+
+class CleanupConfirmation(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    preview_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    confirmed: bool
+
+    @field_validator("confirmed")
+    @classmethod
+    def require_confirmation(cls, value: bool) -> bool:
+        if not value:
+            raise ValueError("Confirm the cleanup preview before starting cleanup")
+        return value
 
 
 class Monitoring(BaseModel):
@@ -283,6 +307,23 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     @api.get("/resource-usage", dependencies=[Depends(management)])
     def resource_usage() -> ResourceUsage:
         return read_resource_usage(paths.root)
+
+    @api.get("/storage", dependencies=[Depends(management)])
+    def storage() -> dict:
+        assert service.garbage is not None
+        return service.garbage.view()
+
+    @api.post("/storage/preview", status_code=202, dependencies=[Depends(mutation)])
+    def preview_cleanup(body: CleanupPreview) -> dict:
+        assert service.garbage is not None
+        service.garbage.request_preview(body.bypass_retention)
+        return service.garbage.view()
+
+    @api.post("/storage/cleanup", status_code=202, dependencies=[Depends(mutation)])
+    def clean_checkouts(body: CleanupConfirmation) -> dict:
+        assert service.garbage is not None
+        service.garbage.request_cleanup(body.preview_id)
+        return service.garbage.view()
 
     @api.get("/jobs", dependencies=[Depends(management)])
     def jobs(state: str | None = None, repo: str | None = None, kind: Literal["issue", "review"] | None = None,

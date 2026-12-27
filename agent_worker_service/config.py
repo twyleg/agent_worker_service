@@ -7,7 +7,13 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .context import validate_agent_id, validate_identity
+from agent_worker_service.context import validate_agent_id, validate_identity
+
+GIB = 1024**3
+STORAGE_SETTINGS = frozenset({
+    "automatic_gc_enabled", "gc_interval", "checkout_retention_hours",
+    "artifact_retention_hours", "low_disk_warning_gib", "minimum_free_space_gib",
+})
 
 
 class RuntimeSettings(BaseModel):
@@ -22,6 +28,19 @@ class RuntimeSettings(BaseModel):
     model: str | None = Field(default=None, max_length=200)
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = None
     max_concurrent_jobs: int = Field(default=1, ge=1)
+
+    automatic_gc_enabled: bool = True
+    gc_interval: int = Field(default=3600, ge=1, le=604800)
+    checkout_retention_hours: float = Field(default=24, ge=0, le=87600)
+    artifact_retention_hours: float = Field(default=24, ge=0, le=87600)
+    low_disk_warning_gib: float = Field(default=5, ge=0, le=1048576)
+    minimum_free_space_gib: float = Field(default=2, ge=0, le=1048576)
+
+    @model_validator(mode="after")
+    def disk_thresholds(self) -> RuntimeSettings:
+        if self.minimum_free_space_gib > self.low_disk_warning_gib:
+            raise ValueError("Minimum free space must be at or below the low disk warning threshold")
+        return self
 
     @field_validator("agent_id")
     @classmethod
