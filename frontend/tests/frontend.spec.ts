@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { service, sha } from './service'
+import { commit, service } from './service'
 
 test.use({ timezoneId: 'America/Los_Angeles' })
 
@@ -10,6 +10,7 @@ test('dashboard, worker controls, themes and navigation', async ({ page }) => {
   await expect(header.getByRole('status')).toHaveAttribute('title', 'Connected')
   await expect(header.getByRole('button', { name: 'Refresh' })).toHaveCount(0)
   await expect(header.getByText('v1.0')).toBeVisible()
+  await expect(header.getByTitle('Git commit ' + commit)).toHaveText(commit.slice(0, 7))
   await expect(header.locator('time')).toHaveAttribute('datetime', '2026-12-27T15:56:28Z')
   await expect(header.locator('time')).toHaveText('27.12.2026 07:56:28')
   await expect(page.getByText('42% used')).toBeVisible()
@@ -303,36 +304,15 @@ test('settings preserve drafts through conflicts, errors and reconnect', async (
   await page.getByRole('button', { name: 'GitHub' }).click()
   await expect(page.getByText('No invitations recorded.')).toBeVisible()
 })
-test('software confirmations bind to the exact commit and retained installation', async ({ page }) => {
-  const { writes, send, state } = await service(page)
+test('settings expose runtime administration without software installation controls', async ({
+  page,
+}) => {
+  await service(page)
   await page.goto('/settings?tab=software')
-  await page.getByLabel('Version source').selectOption('branches')
-  await page.getByText('Load / refresh refs').click()
-  await page.getByLabel('Available branches').selectOption({ index: 1 })
-  await expect(page.getByRole('link', { name: sha })).toHaveAttribute(
-    'href',
-    new RegExp('/commit/' + sha),
-  )
-  await expect(page.getByText(/Development branches can execute/)).toBeVisible()
-  const install = page.getByText('Install selected version')
-  await expect(install).toBeDisabled()
-  await page.getByLabel(/confirm installation/).check()
-  await page.getByLabel('Available branches').selectOption({ index: 2 })
-  await expect(install).toBeDisabled()
-  await page.getByLabel('Available branches').selectOption({ index: 1 })
-  await page.getByLabel(/confirm installation/).check()
-  await install.click()
-  await expect.poll(() => writes.length).toBe(1)
-  expect(writes[0].body).toEqual({ confirmed: true, source: 'branches', sha, ref: 'dev' })
-  const rollback = page.getByText('Restore previous version')
-  await expect(rollback).toBeDisabled()
-  await page.getByLabel(/confirm restoring/).check()
-  await rollback.click()
-  await expect.poll(() => writes.length).toBe(2)
-  expect(writes[1].body).toEqual({ confirmed: true, selection: 'previous' })
-  state.software.transaction.stage = 'draining'
-  send('software.changed')
-  await expect(page.getByText(/Waiting for active work/)).toBeVisible()
+  await expect(page.getByRole('button', { name: 'General' })).toHaveAttribute('aria-current', 'page')
+  await expect(page.getByRole('button', { name: 'Software Update' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Codex' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'GitHub' })).toBeVisible()
 })
 test('late response cannot replace a newer route', async ({ page }) => {
   const { state } = await service(page)
@@ -357,15 +337,7 @@ test('late response cannot replace a newer route', async ({ page }) => {
 test('mobile layout keeps wide content inside scroll containers', async ({ page }) => {
   await service(page)
   await page.setViewportSize({ width: 360, height: 740 })
-  for (const route of [
-    '/',
-    '/jobs',
-    '/jobs/1',
-    '/repositories',
-    '/settings',
-    '/settings?tab=github',
-    '/settings?tab=software',
-  ]) {
+  for (const route of ['/', '/jobs', '/jobs/1', '/repositories', '/settings', '/settings?tab=github']) {
     await page.goto(route)
     await expect(page.locator('h1')).toBeVisible()
     await expect(page.getByText('Loading…')).toHaveCount(0)

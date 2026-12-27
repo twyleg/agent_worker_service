@@ -47,13 +47,13 @@ def command(*args: str, cwd: Path | None = None, input: str | None = None, timeo
 
 
 @contextlib.contextmanager
-def exclusive(path: Path) -> Iterator[None]:
+def exclusive(path: Path, *, busy: str = "A worker already owns this state directory") -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with path.open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise RuntimeError("A worker already owns this state directory") from None
+            raise RuntimeError(busy) from None
         yield
 
 

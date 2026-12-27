@@ -5,9 +5,8 @@ import { write } from '../api/client'
 import type { Config, Settings } from '../api/types'
 import { Feedback, Heading, useAction } from '../components/Common'
 import { InvitationManager } from './Invitations'
-import { SoftwareUpdate } from './Software'
 
-const tabs = { general: 'General', codex: 'Codex', github: 'GitHub', software: 'Software Update' }
+const tabs = { general: 'General', codex: 'Codex', github: 'GitHub' }
 type Interval =
   'interval' | 'notification_overlap' | 'repository_discovery_interval' | 'invitation_poll_interval'
 interface Draft {
@@ -266,7 +265,7 @@ function Editor({ config, tab }: { config: Config; tab: string }) {
 }
 export function SettingsPage() {
   const [params, set] = useSearchParams()
-  const selected = params.get('tab') || (params.has('source') ? 'software' : 'general')
+  const selected = params.get('tab') || 'general'
   const tab = Object.hasOwn(tabs, selected) ? selected : 'general'
   const config = useResource<Config>('config', 'configuration.changed')
   return (
@@ -284,11 +283,8 @@ export function SettingsPage() {
           </button>
         ))}
       </nav>
-      <div hidden={tab === 'software'}>
-        <Feedback resource={config} />
-        {config.data && <Editor config={config.data} tab={tab} />}
-      </div>
-      {tab === 'software' && <SoftwareUpdate />}
+      <Feedback resource={config} />
+      {config.data && <Editor config={config.data} tab={tab} />}
     </>
   )
 }

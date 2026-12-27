@@ -288,26 +288,3 @@ export interface Invitations {
     error: string
   }[]
 }
-export interface Ref {
-  ref: string
-  sha: string
-}
-export interface Slot {
-  slot: string
-  version: string
-  commit: string | null
-  selection?: string
-}
-export interface Software {
-  running: { version: string; commit: string | null; ref: string | null; official_source: boolean }
-  available: boolean
-  reason: string
-  install_available?: boolean
-  install_reason?: string
-  rollback_available?: boolean
-  rollback_reason?: string
-  active: Slot | null
-  previous: Slot | null
-  helper?: string
-  transaction?: { stage?: string; updated_at?: number; target?: Partial<Ref>; error?: string }
-}

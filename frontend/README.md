@@ -79,5 +79,4 @@ and requires no live model or GitHub traffic.
 
 FastAPI serves the entry point on browser routes. Production uses the files
 included by setuptools in both wheels and source distributions. A pipx Git
-install, including the managed A/B candidate, needs only the Python package
-and its usual runtime prerequisites. Each slot carries its own matching UI.
+install needs the Python package and its usual runtime prerequisites.

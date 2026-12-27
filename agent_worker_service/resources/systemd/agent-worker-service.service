@@ -4,7 +4,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/agent-worker-service serve
+@SERVICE_COMMAND@
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=3h
