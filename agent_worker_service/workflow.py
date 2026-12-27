@@ -50,6 +50,7 @@ from agent_worker_service.protection import (
 )
 from agent_worker_service.queue import Queue
 from agent_worker_service.redaction import Redactor
+from agent_worker_service.storage import DiskSpaceUnavailable
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
 
@@ -83,6 +84,8 @@ class WorkflowOperations:
         context_guard: Callable[..., AbstractContextManager[None]] = unguarded_context,
         eligibility_guard: Callable[[], Any] | None = None,
         progress: Callable[..., None] | None = None,
+        require_disk_space: Callable[..., None] | None = None,
+        disk_blocked: Callable[[], bool] | None = None,
     ) -> None:
         validate_poll_config(config)
         self.config, self.github, self.queue = config, github, queue
@@ -99,6 +102,8 @@ class WorkflowOperations:
         self.context_guard = context_guard
         self.eligibility_guard = eligibility_guard or contextlib.nullcontext
         self.progress = progress or (lambda **fields: None)
+        self.require_disk_space = require_disk_space or (lambda **options: None)
+        self.disk_blocked = disk_blocked or (lambda: False)
         self.errors: dict[str, str] = {}
         self.agent: dict[str, Any] | None = None
         self.verification_blockers: set[str] = set()
@@ -341,7 +346,7 @@ class JobExecution(WorkflowOperations):
     def execute(self, job: sqlite3.Row) -> None:
         try:
             self.execute_issue(job)
-        except (RateLimitError, ExecutionLimitActive):
+        except (RateLimitError, ExecutionLimitActive, DiskSpaceUnavailable):
             raise
         except (subprocess.TimeoutExpired, ConnectionLost):
             self.finish_incomplete_lifecycle(job, "interrupted")
@@ -443,6 +448,7 @@ class JobExecution(WorkflowOperations):
         path = self.checkout_path(repo, f"issue-{number}")
         self.progress(checkout=str(path))
         if not path.exists():
+            self.require_disk_space()
             path.parent.mkdir(parents=True, exist_ok=True)
             LOGGER.info("Job=%s cloning repository=%s into %s", job["id"], repo, path)
             self.git("git", "clone", "--", f"https://github.com/{repo}.git", str(path))
@@ -452,13 +458,17 @@ class JobExecution(WorkflowOperations):
             raise RuntimeError(f"Unexpected branch in {path}; resolve manually")
         if not self.checkout_origin(repo, path):
             raise RuntimeError(f"Unexpected origin in {path}; resolve manually")
-        LOGGER.info("Job=%s synchronizing branch=%s checkout=%s", job["id"], branch, path)
-        self.git("git", "fetch", "origin", cwd=path)
-        if self.git("git", "branch", "-r", "--list", f"origin/{branch}", cwd=path):
-            # Fast-forward only. Never reset a checkout or discard local work.
-            self.git("git", "merge", "--ff-only", f"origin/{branch}", cwd=path)
-        self.git("git", "config", "user.name", user["login"], cwd=path)
-        self.git("git", "config", "user.email", f"{user['id']}+{user['login']}@users.noreply.github.com", cwd=path)
+        saved = saved_result.exists()
+        self.require_disk_space(recovery=saved)
+        recovery_only = saved and self.disk_blocked()
+        if not recovery_only:
+            LOGGER.info("Job=%s synchronizing branch=%s checkout=%s", job["id"], branch, path)
+            self.git("git", "fetch", "origin", cwd=path)
+            if self.git("git", "branch", "-r", "--list", f"origin/{branch}", cwd=path):
+                # Fast-forward only. Never reset a checkout or discard local work.
+                self.git("git", "merge", "--ff-only", f"origin/{branch}", cwd=path)
+            self.git("git", "config", "user.name", user["login"], cwd=path)
+            self.git("git", "config", "user.email", f"{user['id']}+{user['login']}@users.noreply.github.com", cwd=path)
         telemetry = directory / "telemetry.json"
         data = self.queue.execution(job["id"])
         attempts = data.get("attempts", [])
@@ -505,6 +515,7 @@ class JobExecution(WorkflowOperations):
             context = self.refresh_issue(job)
             if context is None:
                 return
+            self.require_disk_space()
             data = self.queue.execution(job["id"])
             telemetry.unlink(missing_ok=True)
             data.setdefault("attempts", []).append(attempt)
@@ -545,9 +556,10 @@ class JobExecution(WorkflowOperations):
             LOGGER.info("Job=%s Codex finished: result=%s elapsed=%.1fs", job["id"], result["status"], time.monotonic() - started)
         self.progress(phase="publishing")
         with self.context_guard((repo, "issue", number)):
-            self.publish_issue(job, result, path, branch, base)
+            self.publish_issue(job, result, path, branch, base, recovery_only=recovery_only)
 
-    def publish_issue(self, job: sqlite3.Row, result: dict[str, Any], path: Path, branch: str, base: str) -> None:
+    def publish_issue(self, job: sqlite3.Row, result: dict[str, Any], path: Path, branch: str, base: str,
+                      *, recovery_only: bool = False) -> None:
         repo, number = job["repo"], job["issue"]
         # Revalidate assignment, PR lifecycle and protections after a long run.
         LOGGER.info("Job=%s rechecking assignment, feedback and branch protection before publication", job["id"])
@@ -573,6 +585,8 @@ class JobExecution(WorkflowOperations):
         if any(name in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS") for name in changed):
             raise RuntimeError("Task changes CODEOWNERS; project manager must handle ownership changes")
         if self.git("git", "status", "--porcelain", cwd=path):
+            if recovery_only:
+                raise DiskSpaceUnavailable("Saved result needs a local commit before publication")
             LOGGER.info("Job=%s committing implementation on branch=%s", job["id"], branch)
             self.git("git", "add", "--all", cwd=path)
             self.git("git", "commit", "-m", result["title"], cwd=path)
@@ -580,11 +594,22 @@ class JobExecution(WorkflowOperations):
         if self.git("git", "diff", "--name-only", f"origin/{base}...HEAD", cwd=path):
             if not self.confirm_issue_eligibility(job):
                 return
-            LOGGER.info("Job=%s pushing branch=%s", job["id"], branch)
-            with self.authorized_repository_operation(repo) as current_repository:
-                if branch == current_repository["default_branch"]:
-                    raise RuntimeError("The workflow branch is the repository's default branch")
-                self.git("git", "push", "origin", f"HEAD:refs/heads/{branch}", cwd=path)
+            if recovery_only:
+                # A push can create a large pack. Continue with GitHub
+                # publication only when the implementation is already remote.
+                try:
+                    remote = self.git("git", "ls-remote", "--refs", "origin", f"refs/heads/{branch}", cwd=path)
+                except (RuntimeError, subprocess.TimeoutExpired) as error:
+                    raise DiskSpaceUnavailable("Could not verify the already-pushed result") from error
+                head = self.git("git", "rev-parse", "HEAD", cwd=path)
+                if remote != f"{head}\trefs/heads/{branch}":
+                    raise DiskSpaceUnavailable("Saved result needs a branch push before publication")
+            else:
+                LOGGER.info("Job=%s pushing branch=%s", job["id"], branch)
+                with self.authorized_repository_operation(repo) as current_repository:
+                    if branch == current_repository["default_branch"]:
+                        raise RuntimeError("The workflow branch is the repository's default branch")
+                    self.git("git", "push", "origin", f"HEAD:refs/heads/{branch}", cwd=path)
             if not self.confirm_issue_eligibility(job):
                 return
             created = not pull
@@ -644,7 +669,10 @@ class JobExecution(WorkflowOperations):
                 return
         path = self.checkout_path(repo, f"review-pr-{number}")
         self.progress(checkout=str(path))
+        directory = self.state / "runs" / str(job["id"])
+        saved = directory / "review-result.json"
         if not path.exists():
+            self.require_disk_space()
             path.parent.mkdir(parents=True, exist_ok=True)
             LOGGER.info("Review job=%s cloning repository=%s", job["id"], repo)
             self.git("git", "clone", "--", f"https://github.com/{repo}.git", str(path))
@@ -653,20 +681,24 @@ class JobExecution(WorkflowOperations):
         if self.git("git", "status", "--porcelain", cwd=path):
             raise RuntimeError(f"Review checkout contains modifications; resolve manually: {path}")
         ref = f"refs/remotes/origin/review-pr-{number}"
-        self.git("git", "fetch", "origin", f"+refs/pull/{number}/head:{ref}", task["base_sha"], cwd=path)
-        if self.git("git", "rev-parse", ref, cwd=path) != task["head_sha"]:
-            self.queue.update(job, "superseded")
-            with self.queue.db:
-                self.queue.investigate(repo, number, "pull")
-            return  # Collect the new head during the next targeted poll.
-        self.git("git", "checkout", "--detach", task["head_sha"], cwd=path)
-        directory = self.state / "runs" / str(job["id"])
-        saved = directory / "review-result.json"
+        self.require_disk_space(recovery=saved.exists())
+        if saved.exists() and self.disk_blocked():
+            if self.git("git", "rev-parse", "HEAD", cwd=path) != task["head_sha"]:
+                raise DiskSpaceUnavailable("Saved review needs its original checkout")
+        else:
+            self.git("git", "fetch", "origin", f"+refs/pull/{number}/head:{ref}", task["base_sha"], cwd=path)
+            if self.git("git", "rev-parse", ref, cwd=path) != task["head_sha"]:
+                self.queue.update(job, "superseded")
+                with self.queue.db:
+                    self.queue.investigate(repo, number, "pull")
+                return  # Collect the new head during the next targeted poll.
+            self.git("git", "checkout", "--detach", task["head_sha"], cwd=path)
         files = self.github.items(f"repos/{repo}/pulls/{number}/files")
         if saved.exists():
             result = json.loads(saved.read_text())
             LOGGER.info("Review job=%s reusing completed review result", job["id"])
         else:
+            self.require_disk_space()
             if not self.repository_allowed(repo):
                 self.queue.update(job, "cancelled")
                 return
@@ -697,6 +729,7 @@ class JobExecution(WorkflowOperations):
             attempt = {"model": config.get("model") or "Codex default",
                        "reasoning_effort": config.get("reasoning_effort") or "Codex default",
                        "started_at": utc_now(), "state": "running", "usage_state": "unknown"}
+            self.require_disk_space()
             telemetry = directory / "telemetry.json"
             telemetry.unlink(missing_ok=True)
             data.setdefault("attempts", []).append(attempt)

@@ -9,6 +9,7 @@ import json
 import re
 import secrets
 import sqlite3
+import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Literal
@@ -19,7 +20,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPBasic, HTTPBearer
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.convertors import PathConvertor, register_url_convertor
 
@@ -30,22 +31,12 @@ from agent_worker_service.config import Paths
 from agent_worker_service.context import validate_identity, validate_repo
 from agent_worker_service.live import ChangeHub
 from agent_worker_service.log_stream import read_log
-from agent_worker_service.managed_update import UpdateError, mutations_blocked
 from agent_worker_service.resource_usage import ResourceUsage, read_resource_usage
 from agent_worker_service.runtime import Runtime
-from agent_worker_service.software import RefSource, SoftwareUpdates, available_refs
 from agent_worker_service.store import Conflict, Missing
+from agent_worker_service.version_info import RUNNING_SOFTWARE, STARTUP_LOG_PREFIX
 
 ASSETS = Path(__file__).parent / "resources"
-
-def _read_build_time() -> str | None:
-    try:
-        return (ASSETS.parent / "build-time.txt").read_text(encoding="ascii").strip()
-    except FileNotFoundError:
-        return None
-
-
-BUILD_TIME = _read_build_time()
 
 bearer = HTTPBearer(auto_error=False)
 basic = HTTPBasic(auto_error=False)
@@ -84,6 +75,30 @@ class SettingsPatch(BaseModel):
     model: str | None = Field(default=None, max_length=200)
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = None
     max_concurrent_jobs: int = Field(default=1, ge=1)
+    automatic_gc_enabled: bool = True
+    gc_interval: int = Field(default=3600, ge=1, le=604800)
+    checkout_retention_hours: float = Field(default=24, ge=0, le=87600)
+    artifact_retention_hours: float = Field(default=24, ge=0, le=87600)
+    low_disk_warning_gib: float = Field(default=5, ge=0, le=1048576)
+    minimum_free_space_gib: float = Field(default=2, ge=0, le=1048576)
+
+
+class CleanupPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    bypass_retention: bool = False
+
+
+class CleanupConfirmation(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    preview_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    confirmed: bool
+
+    @field_validator("confirmed")
+    @classmethod
+    def require_confirmation(cls, value: bool) -> bool:
+        if not value:
+            raise ValueError("Confirm the cleanup preview before starting cleanup")
+        return value
 
 
 class Monitoring(BaseModel):
@@ -106,20 +121,6 @@ class TrustedInviter(BaseModel):
 class Pause(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     paused: bool
-
-
-class SoftwareInstall(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    source: RefSource
-    ref: str = Field(min_length=1, max_length=1024)
-    sha: str = Field(min_length=40, max_length=40)
-    confirmed: bool
-
-
-class SoftwareRollback(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    selection: str = Field(min_length=1, max_length=64)
-    confirmed: bool
 
 
 def same_origin(socket: WebSocket) -> bool:
@@ -146,7 +147,6 @@ def same_origin(socket: WebSocket) -> bool:
 def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) -> FastAPI:
     paths = paths or Paths()
     service = runtime or Runtime(paths)
-    software = SoftwareUpdates(paths)
     csrf = secrets.token_urlsafe(32)
     # The browser may know its management password. Use a service-only key
     # for cursors so clients cannot forge offsets that bypass line redaction.
@@ -159,6 +159,7 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         hub.start()
         try:
             await run_in_threadpool(service.start)
+            print(STARTUP_LOG_PREFIX + json.dumps(RUNNING_SOFTWARE), file=sys.stderr, flush=True)
         except BaseException:
             hub.close()
             raise
@@ -203,10 +204,6 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
 
     @app.exception_handler(Conflict)
     async def conflict(request, error):
-        return JSONResponse({"detail": service.redactor.text(str(error))}, status_code=409)
-
-    @app.exception_handler(UpdateError)
-    async def update_error(request, error):
         return JSONResponse({"detail": service.redactor.text(str(error))}, status_code=409)
 
     @app.exception_handler(ValueError)
@@ -261,8 +258,6 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     def mutation(request: Request, mode=Depends(management)):
         if mode == "basic" and not hmac.compare_digest(request.headers.get("X-CSRF-Token", "").encode(), csrf.encode()):
             raise HTTPException(403, "CSRF token missing or invalid")
-        if mutations_blocked(paths.root):
-            raise HTTPException(409, "Service changes are paused for software activation")
 
     def browser(request: Request, _basic=Depends(basic)):
         return authenticate_management(request)
@@ -271,8 +266,6 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         scheme, value = credential(request)
         if scheme != "bearer" or not hmac.compare_digest(value.encode(), service.registration_token.encode()):
             raise HTTPException(403, "Separate repository registration credential required")
-        if mutations_blocked(paths.root):
-            raise HTTPException(409, "Service changes are paused for software activation")
 
     def public(value):
         return service.redactor.value(value)
@@ -300,27 +293,12 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
 
     @api.get("/version")
     def version() -> dict[str, str | None]:
-        return {"version": __version__, "api_version": API_VERSION, "build_time": BUILD_TIME}
-
-    @api.get("/software", dependencies=[Depends(management)])
-    def software_status():
-        return public(software.status())
-
-    @api.get("/software/refs", dependencies=[Depends(management)])
-    def software_refs(source: RefSource):
-        return public(available_refs(source))
-
-    @api.post("/software/install", status_code=202, dependencies=[Depends(mutation)])
-    def software_install(body: SoftwareInstall):
-        result = software.install(body.source, body.ref, body.sha, body.confirmed)
-        service.notify("software.changed")
-        return public(result)
-
-    @api.post("/software/rollback", status_code=202, dependencies=[Depends(mutation)])
-    def software_rollback(body: SoftwareRollback):
-        result = software.rollback(body.selection, body.confirmed)
-        service.notify("software.changed")
-        return public(result)
+        return {
+            "api_version": API_VERSION,
+            "version": RUNNING_SOFTWARE["version"],
+            "commit": RUNNING_SOFTWARE["commit"],
+            "build_time": RUNNING_SOFTWARE["build_time"],
+        }
 
     @api.get("/status", dependencies=[Depends(management)])
     def status():
@@ -329,6 +307,23 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     @api.get("/resource-usage", dependencies=[Depends(management)])
     def resource_usage() -> ResourceUsage:
         return read_resource_usage(paths.root)
+
+    @api.get("/storage", dependencies=[Depends(management)])
+    def storage() -> dict:
+        assert service.garbage is not None
+        return service.garbage.view()
+
+    @api.post("/storage/preview", status_code=202, dependencies=[Depends(mutation)])
+    def preview_cleanup(body: CleanupPreview) -> dict:
+        assert service.garbage is not None
+        service.garbage.request_preview(body.bypass_retention)
+        return service.garbage.view()
+
+    @api.post("/storage/cleanup", status_code=202, dependencies=[Depends(mutation)])
+    def clean_checkouts(body: CleanupConfirmation) -> dict:
+        assert service.garbage is not None
+        service.garbage.request_cleanup(body.preview_id)
+        return service.garbage.view()
 
     @api.get("/jobs", dependencies=[Depends(management)])
     def jobs(state: str | None = None, repo: str | None = None, kind: Literal["issue", "review"] | None = None,

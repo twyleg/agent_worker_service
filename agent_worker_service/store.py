@@ -117,7 +117,7 @@ class Store:
 
     @staticmethod
     def runtime_json(settings: RuntimeSettings) -> str:
-        # Older managed installations strictly validate the runtime JSON.
+        # Concurrency is persisted separately in polling_state.
         return settings.model_dump_json(exclude={"max_concurrent_jobs"})
 
     @staticmethod

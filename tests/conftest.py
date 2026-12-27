@@ -5,6 +5,17 @@ from pathlib import Path
 
 import pytest
 
+from agent_worker_service import storage
+from agent_worker_service.config import GIB
+
+
+@pytest.fixture(autouse=True)
+def ample_disk_space(monkeypatch: pytest.MonkeyPatch) -> None:
+    def capacity(path: Path) -> storage.Filesystem:
+        return storage.Filesystem(path.stat().st_dev, 20 * GIB, 10 * GIB, 10 * GIB)
+
+    monkeypatch.setattr(storage, "filesystem", capacity)
+
 
 @pytest.fixture(autouse=True)
 def isolated_codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

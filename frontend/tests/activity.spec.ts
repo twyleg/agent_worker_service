@@ -464,7 +464,9 @@ test('capture rendered activity views', async ({ page }) => {
   await page.screenshot({ path: `${destination}/activity-dashboard-light.png`, fullPage: true })
 })
 
-test('parallel dashboard jobs in one repository, scoped activity, settings and drain status', async ({ page }) => {
+test('parallel dashboard jobs in one repository, scoped activity, settings and drain status', async ({
+  page,
+}) => {
   const { state, reads, sockets, send, writes } = await service(page)
   fixture(state)
   const execution = state.status.execution
@@ -554,13 +556,12 @@ test('parallel dashboard jobs in one repository, scoped activity, settings and d
   await expect(page.getByText('Settings saved.')).toBeVisible()
   expect(writes.at(-1)?.body).toEqual({ max_concurrent_jobs: 1 })
 
-  state.software.transaction.stage = 'draining'
-  await page.getByRole('button', { name: 'Software Update' }).click()
-  await expect(page.getByText('2 active jobs remaining')).toBeVisible()
+  await page.getByRole('link', { name: 'Dashboard', exact: true }).click()
+  await expect(page.getByText(/Pause requested. 2 active jobs remain/)).toBeVisible()
   execution.active_count = 1
   execution.active_jobs.shift()
   send('worker.changed')
-  await expect(page.getByText('1 active job remaining')).toBeVisible()
+  await expect(page.getByText(/Pause requested. 1 active job remain/)).toBeVisible()
 })
 
 test('attempt selection keeps activity and changes attached to the chosen execution', async ({

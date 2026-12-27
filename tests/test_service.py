@@ -18,6 +18,7 @@ from agent_worker_service.config import Identity, Paths
 from agent_worker_service.git_operations import atomic_json
 from agent_worker_service.runtime import Runtime
 from agent_worker_service.store import Store
+from agent_worker_service.version_info import RUNNING_SOFTWARE, STARTUP_LOG_PREFIX
 from test_github_workflow import FakeGitHub, git, local_remote  # noqa: F401
 from test_github_reviews import review_environment  # noqa: F401
 
@@ -389,12 +390,56 @@ def test_lost_pr_response_retry_reuses_completed_result(service_paths, fake_code
         assert github.comments[2] == []
 
 
+def test_startup_migrates_existing_database_and_recovers_execution(service_paths, capsys):
+    store = Store(service_paths.database)
+    with store.connection() as db:
+        db.execute("UPDATE service_settings SET runtime=?, paused=1", ('{"interval":23,"reconciliation_interval":600}',))
+        db.execute(
+            "INSERT INTO jobs(id,repo,issue,state,execution) VALUES(1,'owner/project',7,'running',?)",
+            ('{"attempts":[{"state":"running","thread_id":"saved-thread"}]}',),
+        )
+    github = FakeGitHub()
+    github.get_accessible_repositories = lambda: []
+    with connect(service_paths, github) as client:
+        wait_for(lambda: store.job_execution(1)[0] == "queued")
+        assert client.get("/api/v1/health").status_code == 200
+        assert client.get("/api/v1/config", headers=AUTH).json()["desired"]["interval"] == 23
+        attempt = store.job_execution(1)[2]["attempts"][0]
+        assert attempt["state"] == "interrupted" and attempt["thread_id"] == "saved-thread"
+    startup = capsys.readouterr().err.splitlines()[0]
+    assert startup.startswith(STARTUP_LOG_PREFIX)
+    assert json.loads(startup.removeprefix(STARTUP_LOG_PREFIX)) == RUNNING_SOFTWARE
+
+
+def test_startup_stops_on_failed_database_migration(service_paths, monkeypatch):
+    store = Store(service_paths.database)
+    invalid = '{"interval":0,"reconciliation_interval":600}'
+    with store.connection() as db:
+        db.execute("UPDATE service_settings SET runtime=?", (invalid,))
+        db.execute("INSERT INTO jobs(id,repo,issue,state) VALUES(1,'owner/project',7,'queued')")
+    codex = Mock()
+    monkeypatch.setattr("agent_worker_service.runtime.CodexAppServerClient", codex)
+    with pytest.raises(RuntimeError, match="Could not initialize or migrate the database"):
+        with connect(service_paths, FakeGitHub()):
+            pytest.fail("The service accepted requests after a failed migration")
+    codex.assert_not_called()
+    with store.connection() as db:
+        assert db.execute("SELECT runtime FROM service_settings").fetchone()[0] == invalid
+        assert db.execute("SELECT state FROM jobs WHERE id=1").fetchone()[0] == "queued"
+
+
 def test_authentication_validation_csrf_and_assets(service_paths, monkeypatch):
     github = FakeGitHub()
     with connect(service_paths, github) as client:
         assert client.get("/api/v1/version").json() == {
-            "api_version": "v1", "version": __version__, "build_time": web.BUILD_TIME,
+            "api_version": "v1", "version": __version__,
+            "commit": RUNNING_SOFTWARE["commit"], "build_time": RUNNING_SOFTWARE["build_time"],
         }
+        assert client.get("/api/v1/status", headers=AUTH).json()["software"] == RUNNING_SOFTWARE
+        assert client.get("/api/v1/software", headers=AUTH).status_code == 404
+        assert client.get("/api/v1/software/refs", headers=AUTH).status_code == 404
+        assert client.post("/api/v1/software/install", headers=AUTH, json={}).status_code == 404
+        assert client.post("/api/v1/software/rollback", headers=AUTH, json={}).status_code == 404
         assert client.get("/api/v1/status").status_code == 401
         assert client.get("/api/v1/status", headers=REGISTER).status_code == 401
         assert client.post("/api/v1/repositories", headers=AUTH, json=REGISTRATION_BODY).status_code == 403
