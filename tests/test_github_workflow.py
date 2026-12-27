@@ -270,6 +270,13 @@ def test_issue_to_pr_and_review_followup_with_real_git(
     assert queue.summary()[0]["state"] == "review"
     assert git("show", "refs/heads/agent-worker/issue-1:feature.txt", cwd=local_remote) == "Version 1"
     assert "Closes #1" in github.pull["body"]
+    lifecycle_bodies = [
+        body["body"] for path, body in github.posts
+        if "/comments" in path and "agent-worker-lifecycle:" in body["body"]
+    ]
+    assert any(f"- Job: {job['id']}\n" in body for body in lifecycle_bodies)
+    assert any(f"Job {job['id']}\n" in body for body in lifecycle_bodies)
+    assert all(f"#{job['id']}" not in body for body in lifecycle_bodies)
     assert github.pull["assignees"] == [{"login": "developer"}]
     assert queue.associated_issue("owner/project", 2) == 1
     assert any(path.endswith("requested_reviewers") and body == {"reviewers": ["manager"]} for path, body in github.posts)
@@ -285,6 +292,7 @@ def test_issue_to_pr_and_review_followup_with_real_git(
     assert sum(path == "repos/owner/project/pulls" for path, _ in github.posts) == 1
     assert git("show", "refs/heads/agent-worker/issue-1:feature.txt", cwd=local_remote) == "Version 2"
     github.pull["state"], github.pull["merged_at"] = "closed", "now"
+    github.issue.update(state="closed", state_reason="completed")
     reconcile_poll(worker)
     assert queue.summary()[0]["state"] == "done"
 

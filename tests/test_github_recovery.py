@@ -495,5 +495,7 @@ def test_execution_failure_edits_start_comment(environment, local_remote, monkey
         worker.execute(job)
     assert len(github.comments[1]) == 1
     assert "Execution failed" in github.comments[1][0]["body"]
+    assert f"Job {job['id']}\n" in github.comments[1][0]["body"]
+    assert f"Job #{job['id']}" not in github.comments[1][0]["body"]
     assert workflow.parse_issue_marker(github.comments[1][0]["body"]) is None
     assert queue.execution(job["id"])["attempts"][0]["state"] == "failed"

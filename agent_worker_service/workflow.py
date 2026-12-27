@@ -189,7 +189,7 @@ class Worker(Discovery):
             data = self.queue.execution(job["id"])
             if data.get("marker"):
                 heading = {"waiting": "Waiting for clarification", "review": "Ready for review", "done": "Completed without a PR"}[state]
-                return self.lifecycle(job, f"**{heading}**\n\n{text}\n\nJob #{job['id']}\n\n" + statistics(data), state, marker)
+                return self.lifecycle(job, f"**{heading}**\n\n{text}\n\nJob {job['id']}\n\n" + statistics(data), state, marker)
         LOGGER.info("Posting workflow reply to %s#%s", repo, number)
         self.write(repo, f"repos/{repo}/issues/{number}/comments", "POST", {"body": self.redactor.text(text) + "\n\n" + marker})
         return True
@@ -269,7 +269,7 @@ class Worker(Discovery):
                 raise RepositoryRemoved(job["repo"])
             authenticate(self.github, self.config)
             check_repository(self.github, job["repo"])
-            self.lifecycle(job, f"**{label}**\n\nJob #{job['id']}\n\n" + statistics(data), state)
+            self.lifecycle(job, f"**{label}**\n\nJob {job['id']}\n\n" + statistics(data), state)
         except Exception:
             data = self.queue.execution(job["id"])
             data["publication_state"] = "update pending"
@@ -337,7 +337,7 @@ class Worker(Discovery):
             attempt = {"model": config.get("model") or "Codex default",
                        "reasoning_effort": config.get("reasoning_effort") or "Codex default",
                        "started_at": utc_now(), "state": "running", "usage_state": "unknown"}
-            start_text = (f"🚧 **Working on it!**\n\n- Job: #{job['id']}\n"
+            start_text = (f"🚧 **Working on it!**\n\n- Job: {job['id']}\n"
                           f"- Model: `{attempt['model']}`\n- Reasoning effort: `{attempt['reasoning_effort']}`\n"
                           f"- Started: {attempt['started_at']}")
             if any(previous["state"] == "interrupted" for previous in data.get("attempts", [])):

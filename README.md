@@ -180,6 +180,11 @@ feedback (including inline comments) trigger follow-up work. Own comments,
 other authors' comments and approvals alone do not trigger work. Closing or
 unassigning an issue, transferring its routing or closing the associated PR
 prevents new publication. Manager approval and merge happen on GitHub.
+When an issue disappears from the open assigned feed, the worker verifies its
+closure. Completed issues show their latest job as `done`. Unassignment,
+transfer and closure as not planned retain `cancelled` status. On upgrade,
+the worker also checks previously cancelled latest jobs with a recorded
+review publication. Verification retries after temporary GitHub failures.
 
 Standalone reviews are pinned to the requested head and base, use structured
 summary and inline findings, and only attach findings to changed diff lines.
