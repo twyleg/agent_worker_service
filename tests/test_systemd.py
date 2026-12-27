@@ -10,13 +10,14 @@ from pathlib import Path
 import pytest
 from test_service import setup_paths
 
-from agent_worker_service import systemd
+from agent_worker_service import cli, systemd
 from agent_worker_service.config import Paths
 from agent_worker_service.store import Store
 from agent_worker_service.version_info import RUNNING_SOFTWARE, STARTUP_LOG_PREFIX
 
 UNIT = systemd.UNIT
 PACKAGE = systemd.PACKAGE
+PROXY_IPS = "192.168.1.50,198.51.100.0/28,2001:db8::1,2001:db8:1::/48"
 
 
 class UserManager:
@@ -155,6 +156,7 @@ def test_install_reconfigure_and_uninstall_user_unit(
         home=paths.root,
         host="::1",
         port=9876,
+        forwarded_allow_ips=PROXY_IPS,
         enable=True,
         start=True,
         enable_linger=True,
@@ -162,6 +164,7 @@ def test_install_reconfigure_and_uninstall_user_unit(
     assert installed["executable"] == str(manager.export)
     assert installed["home"] == str(paths.root)
     assert (installed["host"], installed["port"]) == ("::1", 9876)
+    assert installed["forwarded_allow_ips"] == PROXY_IPS
     assert installed["enabled"] == "enabled"
     assert installed["lingering"] is True
     assert installed["state"] == "active"
@@ -203,7 +206,7 @@ def test_install_reconfigure_and_uninstall_user_unit(
     assert updated["home"] == str(paths.root)
     assert updated["state"] == "active"
     assert updated["port"] == 9877
-    assert "Restart the service when convenient" in capsys.readouterr().out
+    assert "Restart the service when the worker is idle" in capsys.readouterr().out
 
     assert not service.uninstall(home=paths.root)["installed"]
     assert manager.state == "inactive" and manager.enabled == "disabled"
@@ -212,20 +215,117 @@ def test_install_reconfigure_and_uninstall_user_unit(
     assert manager.export.is_symlink() and manager.linger == "yes"
 
 
+def test_fresh_install_keeps_default_listener_and_proxy_trust(
+    integration: tuple[systemd.SystemdIntegration, UserManager],
+) -> None:
+    service, _manager = integration
+    status = service.install()
+    assert (status["host"], status["port"]) == ("127.0.0.1", 8765)
+    assert status["forwarded_allow_ips"] is None
+    assert "FORWARDED_ALLOW_IPS" not in service.unit.read_text()
+
+
+def test_proxy_trust_cli_reinstall_and_reset(
+    integration: tuple[systemd.SystemdIntegration, UserManager],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    service, manager = integration
+    paths = setup_paths(tmp_path / "existing service")
+    Store(paths.database)
+    service.install(home=paths.root, host="192.168.1.100", port=9876, start=True)
+    credentials = paths.management_token.read_bytes()
+    monkeypatch.setattr(cli, "SystemdIntegration", lambda: service)
+    before = len(manager.calls)
+    value = (
+        "192.168.1.50, 198.51.100.0/28, 2001:0DB8::1, 2001:0DB8:1::/48, 192.168.1.50"
+    )
+    assert (
+        cli.Application().start(["systemd", "install", "--forwarded-allow-ips", value])
+        == 0
+    )
+    assert "Restart the service when the worker is idle" in capsys.readouterr().out
+    assert cli.Application().start(["systemd", "status"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["forwarded_allow_ips"] == PROXY_IPS
+    assert (status["home"], status["host"], status["port"]) == (
+        str(paths.root),
+        "192.168.1.100",
+        9876,
+    )
+    assert status["drop_ins"] == ""
+    unit = service.unit.read_text()
+    assert f'Environment="FORWARDED_ALLOW_IPS={PROXY_IPS}"' in unit
+
+    assert service.install()["forwarded_allow_ips"] == PROXY_IPS
+    assert (
+        service.install(forwarded_allow_ips=value)["forwarded_allow_ips"] == PROXY_IPS
+    )
+    assert not capsys.readouterr().out
+    assert service.unit.read_text() == unit
+    assert (
+        service.install(forwarded_allow_ips="127.0.0.1")["forwarded_allow_ips"]
+        == "127.0.0.1"
+    )
+    assert 'Environment="FORWARDED_ALLOW_IPS=127.0.0.1"' in service.unit.read_text()
+    assert "Restart the service when the worker is idle" in capsys.readouterr().out
+    assert (
+        manager.state == "active" and paths.management_token.read_bytes() == credentials
+    )
+    assert not any(
+        call[2:3] in [("stop",), ("restart",), ("start",)]
+        for call in manager.calls[before:]
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        " ",
+        "*",
+        "192.0.2.1,*",
+        "192.0.2.1,",
+        "proxy.local",
+        "192.0.2.1/99",
+        "fe80::1%eth0",
+        "0.0.0.0/0",
+        "::/0",
+        "0.0.0.0/1,128.0.0.0/1",
+    ],
+)
+def test_invalid_proxy_trust_preserves_installed_unit(
+    integration: tuple[systemd.SystemdIntegration, UserManager], value: str
+) -> None:
+    service, manager = integration
+    service.install(forwarded_allow_ips=PROXY_IPS)
+    original = service.unit.read_bytes()
+    before = len(manager.calls)
+    with pytest.raises(ValueError, match="Forwarded proxy trust"):
+        service.install(forwarded_allow_ips=value, enable_linger=True)
+    assert service.unit.read_bytes() == original
+    assert len(manager.calls) == before
+
+
+@pytest.mark.parametrize("proxy_ips", [None, PROXY_IPS])
 def test_reinstall_after_pipx_upgrade(
     integration: tuple[systemd.SystemdIntegration, UserManager],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    proxy_ips: str | None,
 ) -> None:
     service, manager = integration
-    service.install()
+    service.install(forwarded_allow_ips=proxy_ips)
     original = service.unit.read_bytes()
     prefix = tmp_path / "new-pipx-home" / "venvs" / PACKAGE
     console = executable(prefix / "bin" / PACKAGE)
     manager.export.unlink()
     manager.export.symlink_to(console)
     monkeypatch.setattr(systemd.sys, "prefix", str(prefix))
-    assert service.install()["executable"] == str(manager.export)
+    installed = service.install()
+    assert installed["executable"] == str(manager.export)
+    assert installed["forwarded_allow_ips"] == proxy_ips
     assert service.unit.read_bytes() == original
 
 
@@ -264,7 +364,9 @@ def test_install_and_uninstall_leave_unrelated_units_alone(
     assert not any(call[2:3] in [("stop",), ("disable",)] for call in manager.calls)
 
 
-def legacy_installation(service: systemd.SystemdIntegration, paths: Paths) -> Path:
+def legacy_installation(
+    service: systemd.SystemdIntegration, paths: Paths, proxy_ips: str | None = None
+) -> Path:
     legacy = service.config_home / PACKAGE / "systemd"
     launcher = legacy / PACKAGE
     slot = executable(
@@ -273,11 +375,15 @@ def legacy_installation(service: systemd.SystemdIntegration, paths: Paths) -> Pa
     legacy.mkdir(parents=True)
     launcher.symlink_to(slot)
     # This fixture represents the old unit and record, independent of the new renderer.
+    proxy_environment = (
+        f'Environment="FORWARDED_ALLOW_IPS={proxy_ips}"\n' if proxy_ips else ""
+    )
     content = (
         "[Unit]\nDescription=Agent Worker Service\n\n[Service]\nType=simple\n"
         f'ExecStart=:"{launcher}" "--home" "{paths.root}" "serve" "--host" "127.0.0.2" "--port" "9876"\n'
         'Environment="PATH=/usr/bin:/bin"\n'
         f'Environment="XDG_CONFIG_HOME={service.config_home}"\n'
+        f"{proxy_environment}"
         "[Install]\nWantedBy=default.target\n"
     ).encode()
     service.unit.parent.mkdir(parents=True)
@@ -300,10 +406,12 @@ def legacy_installation(service: systemd.SystemdIntegration, paths: Paths) -> Pa
 
 
 @pytest.mark.parametrize("enabled", ["enabled", "disabled"])
+@pytest.mark.parametrize("proxy_ips", [None, PROXY_IPS])
 def test_migration_preserves_state_settings_drop_ins_and_legacy_artifacts(
     integration: tuple[systemd.SystemdIntegration, UserManager],
     tmp_path: Path,
     enabled: str,
+    proxy_ips: str | None,
 ) -> None:
     service, manager = integration
     paths = setup_paths(tmp_path / "existing service")
@@ -322,7 +430,7 @@ def test_migration_preserves_state_settings_drop_ins_and_legacy_artifacts(
     checkout = paths.checkouts / "existing"
     checkout.mkdir()
     (checkout / "local.txt").write_text("unpublished changes")
-    legacy = legacy_installation(service, paths)
+    legacy = legacy_installation(service, paths, proxy_ips)
     (legacy / "update.json").write_text('{"stage":"succeeded"}')
     override = drop_in(service.unit)
     manager.enabled = enabled
@@ -337,6 +445,10 @@ def test_migration_preserves_state_settings_drop_ins_and_legacy_artifacts(
     assert (installed["host"], installed["port"]) == ("127.0.0.2", 9876)
     assert installed["executable"] == str(manager.export)
     assert installed["enabled"] == enabled and installed["state"] == "inactive"
+    assert installed["forwarded_allow_ips"] == proxy_ips
+    assert (
+        f'Environment="FORWARDED_ALLOW_IPS={proxy_ips}"' in service.unit.read_text()
+    ) == (proxy_ips is not None)
     assert (legacy / PACKAGE).is_symlink()
     assert installed["drop_ins"] == str(override)
     assert original_files == {file: file.read_bytes() for file in original_files}
@@ -357,6 +469,7 @@ def test_migration_preserves_state_settings_drop_ins_and_legacy_artifacts(
         ("freeze", "incomplete"),
         ("version", "requested version"),
         ("drop-in", "effective ExecStart"),
+        ("proxy-option", "existing settings before changing"),
     ],
 )
 def test_migration_refuses_unsafe_cutover(
@@ -384,8 +497,15 @@ def test_migration_refuses_unsafe_cutover(
         manager.executable_version = "0.5"
     elif condition == "drop-in":
         manager.override = legacy / PACKAGE
-    with pytest.raises(RuntimeError, match=diagnostic):
-        service.install(migrate_from_managed=RUNNING_SOFTWARE["version"])
+    if condition == "proxy-option":
+        with pytest.raises(ValueError, match=diagnostic):
+            service.install(
+                migrate_from_managed=RUNNING_SOFTWARE["version"],
+                forwarded_allow_ips=PROXY_IPS,
+            )
+    else:
+        with pytest.raises(RuntimeError, match=diagnostic):
+            service.install(migrate_from_managed=RUNNING_SOFTWARE["version"])
     assert service.unit.read_bytes() == original
     assert (legacy / PACKAGE).is_symlink()
     assert (legacy / "activation.sqlite3").read_bytes() == b"old update snapshot"

@@ -23,7 +23,9 @@ def check_cli(command: list[str], home: Path) -> None:
     for subcommand in ("init", "serve", "verify", "systemd"):
         assert subcommand in help_text
         subprocess.run([*args, subcommand, "--help"], check=True, stdout=subprocess.DEVNULL)
-    for action in ("install", "status", "uninstall", "metadata"):
+    install_help = subprocess.check_output([*args, "systemd", "install", "--help"], text=True)
+    assert "--forwarded-allow-ips" in install_help
+    for action in ("status", "uninstall", "metadata"):
         subprocess.run([*args, "systemd", action, "--help"], check=True, stdout=subprocess.DEVNULL)
     metadata = json.loads(subprocess.check_output([*args, "systemd", "metadata"], text=True))
     assert metadata["version"] == installed_version.strip()
