@@ -5,17 +5,23 @@ import contextlib
 import json
 import logging
 import sqlite3
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from agent_worker_service.changes import Notify, ignore_change
 from agent_worker_service.context import fingerprint
-from agent_worker_service.redaction import Redactor
 from agent_worker_service.execution_stats import merge_measurement
+from agent_worker_service.redaction import Redactor
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
+
+ResourceKey = tuple[int, str, int]
+
+
+def resource_key(job: sqlite3.Row) -> ResourceKey:
+    return job["github_id"], job["kind"], job["issue"]
+
 
 class Queue:
     def __init__(self, path: Path, notify: Notify = ignore_change, *, initialize: bool = True,
@@ -124,6 +130,10 @@ class Queue:
 
     def investigate(self, repo: str, number: int, kind: str) -> None:
         self.db.execute("INSERT OR IGNORE INTO investigations VALUES (?, ?, ?)", (repo, number, kind))
+
+    def resolve_investigation(self, repo: str, number: int, kind: str) -> None:
+        with self.job_changes():
+            self.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind=?", (repo, number, kind))
 
     def associated_pull(self, repo: str, issue: int) -> int | None:
         row = self.db.execute("SELECT pull FROM associations WHERE repo=? AND issue=?", (repo, issue)).fetchone()
@@ -265,23 +275,28 @@ class Queue:
         CASE
             WHEN repositories.github_id IS NULL OR repositories.state!='ready' OR repositories.blacklisted!=0
                 THEN 'Repository monitoring or access is unavailable'
-            WHEN repositories.reconciliation_status='running'
-                OR (repositories.reconciliation_status='queued' AND repositories.reconciliation_retry_at<=?)
-                THEN 'Waiting for repository reconciliation'
-            WHEN EXISTS (SELECT 1 FROM jobs running WHERE running.repo=jobs.repo AND running.state='running')
-                THEN 'Another job owns this repository'
-            WHEN EXISTS ({blocking_investigations} AND investigations.repo=jobs.repo)
+            WHEN EXISTS (SELECT 1 FROM jobs running
+                WHERE running.repo=repositories.name AND running.issue=jobs.issue
+                    AND running.kind=jobs.kind AND running.state='running')
+                THEN 'Another job owns this resource'
+            WHEN EXISTS ({blocking_investigations} AND investigations.repo=jobs.repo AND (
+                (jobs.kind='review' AND investigations.kind='pull' AND investigations.number=jobs.issue)
+                OR (jobs.kind='issue' AND investigations.kind='issue' AND investigations.number=jobs.issue)
+                OR (jobs.kind='issue' AND investigations.kind='pull' AND investigations.number=(
+                    SELECT pull FROM associations WHERE repo=jobs.repo AND issue=jobs.issue
+                ))
+            ))
                 THEN 'Waiting for issue or pull request investigations'
         END AS database_blocker
         FROM jobs LEFT JOIN repositories ON repositories.name=jobs.repo
         WHERE jobs.state='queued'"""
 
     def claim_blocker(self, job: sqlite3.Row, generations: dict[str, str], blocked: set[str],
-                      occupied: set[int], execution_blocker: str | None) -> str | None:
+                      occupied: set[ResourceKey], execution_blocker: str | None) -> str | None:
+        if resource_key(job) in occupied:
+            return "Another job owns this resource"
         if job["database_blocker"]:
             return job["database_blocker"]
-        if job["github_id"] in occupied:
-            return "Another job owns this repository"
         if generations.get(job["repo"]) != job["generation"]:
             return "Waiting for refreshed repository admission"
         if job["repo"] in blocked:
@@ -291,10 +306,10 @@ class Queue:
         return None
 
     def scheduling_reasons(self, job_ids: list[int], generations: dict[str, str], blocked: set[str],
-                           occupied: set[int], *, slots_full: bool,
+                           occupied: set[ResourceKey], *, slots_full: bool,
                            execution_blocker: str | None) -> dict[int, str]:
         placeholders = ", ".join("?" for _ in job_ids)
-        rows = self.db.execute(self.scheduling_query + f" AND jobs.id IN ({placeholders})", (time.time(), *job_ids))
+        rows = self.db.execute(self.scheduling_query + f" AND jobs.id IN ({placeholders})", job_ids)
         reasons = {}
         for job in rows:
             reason = self.claim_blocker(job, generations, blocked, occupied, execution_blocker)
@@ -303,12 +318,14 @@ class Queue:
             reasons[job["id"]] = reason
         return reasons
 
-    def claim(self, generations: dict[str, str], blocked: set[str], occupied: set[int], *,
+    def claim(self, generations: dict[str, str], blocked: set[str], occupied: set[ResourceKey], *,
               execution_available: bool) -> sqlite3.Row | None:
         execution_blocker = None if execution_available else "Waiting for Codex availability"
         with self.job_changes():
             self.db.execute("BEGIN IMMEDIATE")
-            candidates = self.db.execute(self.scheduling_query + " ORDER BY jobs.id", (time.time(),))
+            # Inventory keeps a single canonical name for each GitHub ID and
+            # defers moving its job history while a resource is reserved.
+            candidates = self.db.execute(self.scheduling_query + " ORDER BY jobs.id")
             for job in candidates:
                 if self.claim_blocker(job, generations, blocked, occupied, execution_blocker):
                     continue

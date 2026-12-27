@@ -330,7 +330,7 @@ def test_long_log_line_is_delivered_whole_for_redaction(tmp_path: Path):
     assert not result["more"]
 
 
-def test_reconciliation_queues_during_codex_and_updates_live(
+def test_reconciliation_runs_during_codex_and_updates_live(
     service_paths: Paths, fake_codex: tuple[Path, Path], local_remote: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
 ) -> None:
 
@@ -359,22 +359,16 @@ def test_reconciliation_queues_during_codex_and_updates_live(
                 for _ in range(2):
                     assert client.post(action, headers=BASIC | {"X-CSRF-Token": csrf}).status_code == 202
                 receive(socket, "repositories.changed")
-                status = client.get("/api/v1/status", headers=AUTH).json()
-                assert status["active_job"] and status["reconciliation"]["pending"] == [REPO]
-                row = client.get("/api/v1/repositories", headers=AUTH).json()[0]
-                assert row["reconciliation_status"] == "queued"
-                assert "Reconciliation requested; waiting for worker" in row["reconciliation_log"]
-                assert not scan_started.is_set()
-                assert len(trace.read_text().splitlines()) == 1
-                gate.touch()
                 assert scan_started.wait(5)
                 receive(socket, "worker.changed")
                 status = client.get("/api/v1/status", headers=AUTH).json()
+                assert status["active_job"] and status["reconciliation"]["pending"] == []
                 assert status["reconciliation"]["current"] == REPO
                 assert status["reconciliation_operation"] == "Scan open pull requests"
                 assert status["reconciliation"]["elapsed"] >= 0
                 row = client.get("/api/v1/repositories", headers=AUTH).json()[0]
                 assert row["reconciliation_status"] == "running"
+                assert row["reconciliation_log"].count("Reconciliation requested; waiting for worker") == 1
                 assert "Repository verified" in row["reconciliation_log"]
                 assert client.post(action, headers=BASIC | {"X-CSRF-Token": csrf}).status_code == 202
                 scan_gate.set()
@@ -389,6 +383,8 @@ def test_reconciliation_queues_during_codex_and_updates_live(
                 assert "All pending investigations resolved" in row["reconciliation_log"]
                 status = client.get("/api/v1/status", headers=AUTH).json()
                 assert status["reconciliation"]["latest"]["reconciliation_result"] == "succeeded"
+                assert status["active_job"]
+                assert len(trace.read_text().splitlines()) == 1
         finally:
             gate.touch()
             scan_gate.set()

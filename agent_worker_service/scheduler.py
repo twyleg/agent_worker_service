@@ -1,4 +1,4 @@
-"""Claim queued work and retain repository ownership until execution exits."""
+"""Claim queued work and retain resource ownership until execution exits."""
 from __future__ import annotations
 
 import json
@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from agent_worker_service.queue import Queue
+from agent_worker_service.queue import Queue, ResourceKey, resource_key
 
 
 @dataclass
@@ -46,9 +46,12 @@ class JobScheduler:
         self.changed = changed
         self.finished = finished
         self.condition = threading.Condition()
-        self.active: dict[int, ExecutionSlot] = {}
+        self.active: dict[ResourceKey, ExecutionSlot] = {}
 
     def repositories(self) -> set[int]:
+        return {key[0] for key in self.resources()}
+
+    def resources(self) -> set[ResourceKey]:
         with self.condition:
             return set(self.active)
 
@@ -65,18 +68,22 @@ class JobScheduler:
         with self.condition:
             if len(self.active) >= config["max_concurrent_jobs"]:
                 return False
+            # Discovery can change the row's state before its thread exits.
+            # Serialize claims with registration and release of these slots.
             job = queue.claim(generations, blocked, set(self.active), execution_available=execution_available)
             if job is None:
                 return False
             slot = ExecutionSlot(job, config)
-            self.active[job["github_id"]] = slot
+            self.active[resource_key(job)] = slot
         thread = threading.Thread(target=self.run, name=f"codex-job-{job['id']}", args=(slot,))
         try:
             thread.start()
         except RuntimeError:
             # Failure to start a thread means there is no underlying work to drain.
-            queue.update(job, "queued")
-            self.release(slot)
+            try:
+                queue.update(job, "queued")
+            finally:
+                self.release(slot)
             raise
         self.changed()
         return True
@@ -88,7 +95,7 @@ class JobScheduler:
 
     def release(self, slot: ExecutionSlot) -> None:
         with self.condition:
-            del self.active[slot.job["github_id"]]
+            del self.active[resource_key(slot.job)]
             self.condition.notify_all()
         self.finished()
 
