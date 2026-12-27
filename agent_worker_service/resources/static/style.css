@@ -39,3 +39,20 @@ button:disabled,select:disabled{opacity:.6;cursor:default}
 .activity-details summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 @media(max-width:900px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:680px){.cards{grid-template-columns:1fr}}
+
+.repository-table[data-interactive]{table-layout:fixed;min-width:1000px}
+.repository-table[data-interactive] th:nth-child(1){width:23%}
+.repository-table[data-interactive] th:nth-child(2){width:9%}
+.repository-table[data-interactive] th:nth-child(3){width:15%}
+.repository-table[data-interactive] th:nth-child(4){width:19%}
+.repository-table[data-interactive] th:nth-child(5){width:14%}
+.repository-table[data-interactive] th:nth-child(6){width:9%}
+.repository-table[data-interactive] th:nth-child(7){width:11%}
+.repository-table th{vertical-align:bottom;padding:.5rem}
+.repository-table[data-interactive] td{height:3rem;padding:.5rem;vertical-align:middle;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.repository-table [data-repository-row] td{border-bottom:1px solid var(--line)}
+.repository-table [data-repository-filters] input{width:100%;padding:.35rem .4rem;font-weight:400}
+.repository-table .repository-toggle{text-align:center}
+.repository-toggle form{margin:0}
+.repository-toggle input[type="checkbox"]{width:1.15rem;height:1.15rem;vertical-align:middle;accent-color:var(--accent);cursor:pointer}
+.repository-toggle input:disabled{cursor:default}

@@ -1,17 +1,52 @@
 <div data-live="repository-table" data-topics="repositories.changed">
 <section class="panel">
 <p>Last successful discovery: {{ last_discovery | timestamp if last_discovery else 'Pending' }}</p>
-<div class="table-wrap"><table><thead><tr><th>Repository</th><th>Visibility</th><th>Permissions</th><th>Monitoring</th><th>Last seen</th><th>Execution</th></tr></thead><tbody>
-{% for repo in repos %}
+<div class="table-wrap">
+<table class="repository-table" data-repository-table>
+<thead>
 <tr>
-<td>{% if repo.name_reused %}{{ repo.name }} (GitHub ID {{ repo.github_id }}){% else %}<a href="https://github.com/{{ repo.name }}">{{ repo.name }}</a>{% endif %}</td>
-<td>{{ repo.visibility or 'Unknown' }}</td><td>{% if repo.permissions %}{{ repo.permissions.items() | selectattr('1') | map(attribute='0') | join(', ') or 'None' }}{% else %}Unknown{% endif %}</td>
-<td><span class="state {{ repo.state }}">{{ repo.state }}{% if repo.blacklisted %} · Blacklisted{% endif %}</span>
-{% if repo.error %}<p>{{ repo.error }}</p>{% endif %}
-<form method="post" action="/actions/{% if repo.github_id %}monitoring-id/{{ repo.github_id }}{% else %}monitoring/{{ repo.name }}{% endif %}"><input type="hidden" name="token" value="{{ csrf }}"><input type="hidden" name="enabled" value="{{ 'true' if repo.blacklisted else 'false' }}"><button class="secondary">{{ 'Enable monitoring' if repo.blacklisted else 'Disable monitoring' }}</button></form>
-</td><td>{{ repo.discovered_at | timestamp if repo.discovered_at else 'Pending' }}</td>
-<td>{{ 'Unrestricted opt-in' if repo.unrestricted else 'Sandboxed' }}
-<form method="post" action="/actions/{% if repo.github_id %}repository-execution-id/{{ repo.github_id }}{% else %}repository-execution/{{ repo.name }}{% endif %}"><input type="hidden" name="token" value="{{ csrf }}"><input type="hidden" name="enabled" value="{{ 'false' if repo.unrestricted else 'true' }}"><button class="secondary" {% if not allow_unrestricted and not repo.unrestricted %}disabled{% endif %}>{{ 'Revoke unrestricted execution' if repo.unrestricted else 'Allow unrestricted execution' }}</button></form>
-</td></tr>
-{% else %}<tr><td colspan="6">No matching repositories.</td></tr>{% endfor %}
-</tbody></table></div></section></div>
+{% for heading in ['Repository', 'Visibility', 'Permissions', 'Monitoring status', 'Last seen', 'Disable monitoring', 'Allow unrestricted execution'] %}
+<th scope="col">{{ heading }}</th>
+{% endfor %}
+</tr>
+<tr data-repository-filters hidden>
+{% for column, heading in [('name', 'Repository'), ('visibility', 'Visibility'), ('permissions', 'Permissions'), ('status', 'Monitoring status'), ('last-seen', 'Last seen'), ('blacklisted', 'Disable monitoring'), ('unrestricted', 'Allow unrestricted execution')] %}
+<th><input type="search" name="filter-{{ column }}" aria-label="Filter {{ heading }}" placeholder="{{ 'Yes / No' if column in ('blacklisted', 'unrestricted') else 'Filter…' }}" data-repository-filter></th>
+{% endfor %}
+</tr>
+</thead>
+<tbody>
+{% for repo in repos %}
+{% set permissions = (repo.permissions.items() | selectattr('1') | map(attribute='0') | join(', ') or 'None') if repo.permissions else 'Unknown' %}
+{% set status = repo.state ~ (' · Blacklisted' if repo.blacklisted else '') %}
+{% set last_seen = repo.discovered_at | timestamp if repo.discovered_at else 'Pending' %}
+<tr data-repository-row>
+<td title="{{ repo.name }}{% if repo.name_reused %} (GitHub ID {{ repo.github_id }}){% endif %}">{% if repo.name_reused %}{{ repo.name }} (GitHub ID {{ repo.github_id }}){% else %}<a href="https://github.com/{{ repo.name }}">{{ repo.name }}</a>{% endif %}</td>
+<td>{{ repo.visibility or 'Unknown' }}</td>
+<td title="{{ permissions }}">{{ permissions }}</td>
+<td title="{{ status }}{% if repo.error %} · {{ repo.error }}{% endif %}"><span class="state {{ repo.state }}">{{ status }}</span>{% if repo.error %} <span class="muted">{{ repo.error }}</span>{% endif %}</td>
+<td title="{{ last_seen }}">{{ last_seen }}</td>
+<td class="repository-toggle" data-filter-value="{{ 'Yes' if repo.blacklisted else 'No' }}">
+<form method="post" action="/actions/{% if repo.github_id %}monitoring-id/{{ repo.github_id }}{% else %}monitoring/{{ repo.name }}{% endif %}">
+<input type="hidden" name="token" value="{{ csrf }}">
+<input type="hidden" name="enabled" value="{{ 'true' if repo.blacklisted else 'false' }}">
+<input type="checkbox" data-repository-toggle data-enabled-when-checked="false" aria-label="Disable monitoring for {{ repo.name }}" {% if repo.blacklisted %}checked{% endif %} hidden>
+<noscript><button class="secondary">{{ 'Enable monitoring' if repo.blacklisted else 'Disable monitoring' }}</button></noscript>
+</form>
+</td>
+<td class="repository-toggle" data-filter-value="{{ 'Yes' if repo.unrestricted else 'No' }}">
+<form method="post" action="/actions/{% if repo.github_id %}repository-execution-id/{{ repo.github_id }}{% else %}repository-execution/{{ repo.name }}{% endif %}">
+<input type="hidden" name="token" value="{{ csrf }}">
+<input type="hidden" name="enabled" value="{{ 'false' if repo.unrestricted else 'true' }}">
+<input type="checkbox" data-repository-toggle data-enabled-when-checked="true" aria-label="Allow unrestricted execution for {{ repo.name }}" {% if repo.unrestricted %}checked{% endif %} {% if not allow_unrestricted and not repo.unrestricted %}disabled title="Unrestricted execution is disabled for this instance"{% endif %} hidden>
+<noscript><button class="secondary" {% if not allow_unrestricted and not repo.unrestricted %}disabled{% endif %}>{{ 'Revoke unrestricted execution' if repo.unrestricted else 'Allow unrestricted execution' }}</button></noscript>
+</form>
+</td>
+</tr>
+{% endfor %}
+<tr data-repository-empty {% if repos %}hidden{% endif %}><td colspan="7">No matching repositories.</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+</div>

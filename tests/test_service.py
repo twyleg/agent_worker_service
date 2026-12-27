@@ -297,6 +297,11 @@ def test_browser_monitoring_controls(service_paths: Paths) -> None:
         page = client.get("/repositories", auth=browser_auth)
         assert page.status_code == 200
         assert f'action="{action}"' in page.text
+        assert page.text.count("data-repository-filter>") == 7
+        assert 'aria-label="Disable monitoring for owner/project"' in page.text
+        assert 'aria-label="Allow unrestricted execution for owner/project"' in page.text
+        assert page.text.count("data-repository-toggle ") == 2
+        assert 'action="/actions/repository-execution-id/1"' in page.text
         csrf = re.search(r'name="token" value="([^"]+)"', page.text)[1]
         form = {"enabled": "false", "token": csrf}
         assert client.post(action, data=form).status_code == 401
@@ -304,6 +309,14 @@ def test_browser_monitoring_controls(service_paths: Paths) -> None:
         assert client.post(action, auth=browser_auth, data=dict(form, token="wrong")).status_code == 403
         assert client.post(action, auth=browser_auth, data=form, follow_redirects=False).status_code == 303
         assert client.get("/api/v1/repositories", headers=AUTH).json()[0]["blacklisted"]
+        fragment = client.get("/repositories", auth=browser_auth, headers={"X-Live-Fragment": "repository-table"})
+        assert re.search(r'aria-label="Disable monitoring for owner/project"\s+checked', fragment.text)
+        assert not re.search(r'aria-label="Allow unrestricted execution for owner/project"\s+checked', fragment.text)
+        execution = "/actions/repository-execution-id/1"
+        assert client.post(execution, auth=browser_auth, data=dict(form, enabled="true"),
+                           headers={"X-Live-Action": "1"}).status_code == 204
+        page = client.get("/repositories", auth=browser_auth)
+        assert re.search(r'aria-label="Allow unrestricted execution for owner/project"\s+checked', page.text)
         assert client.post(action, auth=browser_auth, data=dict(form, enabled="true"), follow_redirects=False).status_code == 303
         assert not client.get("/api/v1/repositories", headers=AUTH).json()[0]["blacklisted"]
 
