@@ -4,6 +4,7 @@ import { useResource, invalidate, useHeartbeat } from '../api/live'
 import type { History, Status, Usage, Repository } from '../api/types'
 import { Heading, Action, Feedback, stamp, Elapsed } from '../components/Common'
 import { JobTable } from './Jobs'
+import { ResourceUsagePanel } from './ResourceUsage'
 
 const phases = {
   starting: '▶︎',
@@ -218,6 +219,7 @@ export function Dashboard() {
       <Feedback resource={worker} />
       <Feedback resource={repositories} />
       {s && <Summary status={s} repos={repos} />}
+      <ResourceUsagePanel />
       <CodexUsage />
       <section className="card">
         <h2>Recent errors</h2>

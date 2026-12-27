@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import re
+import shutil
 import time
 from pathlib import Path
 from unittest.mock import Mock
@@ -12,7 +13,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
-from agent_worker_service import __version__, cli, web, workflow
+from agent_worker_service import __version__, cli, resource_usage, web, workflow
 from agent_worker_service.config import Identity, Paths
 from agent_worker_service.git_operations import atomic_json
 from agent_worker_service.runtime import Runtime
@@ -635,6 +636,50 @@ def test_dashboard_usage_and_settings_model_update(service_paths: Paths, monkeyp
             assert result.status_code == 200
             assert "[redacted]" in result.text
             assert MACHINE not in result.text
+
+
+def test_resource_usage_requires_management_and_handles_missing_metrics(
+    service_paths: Paths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stat = tmp_path / "stat"
+    stat.write_text("cpu 100 0 30 180 20 0 0 0 50 0\n")
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:  1000 kB\nMemAvailable:  600 kB\nSwapTotal:  0 kB\nSwapFree:  0 kB\n")
+    proc_files = {"/proc/stat": stat, "/proc/meminfo": meminfo}
+    monkeypatch.setattr(resource_usage, "Path", proc_files.__getitem__)
+    advance_cpu = Mock(side_effect=lambda _: stat.write_text("cpu 120 0 40 245 25 0 0 0 60 0\n"))
+    monkeypatch.setattr(resource_usage, "sleep", advance_cpu)
+    filesystem = Mock(return_value=shutil.disk_usage(service_paths.root))
+    monkeypatch.setattr(resource_usage, "disk_usage", filesystem)
+    with connect(service_paths, FakeGitHub()) as client:
+        endpoint = "/api/v1/resource-usage"
+        assert client.get(endpoint).status_code == 401
+        assert client.get(endpoint, headers=REGISTER).status_code == 401
+        advance_cpu.assert_not_called()
+        filesystem.assert_not_called()
+
+        result = client.get(endpoint, auth=("admin", MANAGEMENT))
+        assert result.status_code == 200
+        assert result.headers["cache-control"] == "no-store"
+        assert result.json() == {
+            "cpu_percent": 30.0,
+            "memory": {"used_bytes": 400 * 1024, "total_bytes": 1000 * 1024},
+            "swap": {"used_bytes": 0, "total_bytes": 0},
+            "disk": {"used_bytes": filesystem.return_value.used, "total_bytes": filesystem.return_value.total},
+        }
+        filesystem.assert_called_once_with(service_paths.root)
+
+        stat.unlink()
+        meminfo.write_text("MemTotal:  1000 kB\nMemAvailable:  invalid\nSwapTotal:  800 kB\nSwapFree:  200 kB\n")
+        filesystem.side_effect = PermissionError(MACHINE)
+        result = client.get(endpoint, headers=AUTH)
+        assert result.status_code == 200
+        assert result.json() == {
+            "cpu_percent": None,
+            "memory": None,
+            "swap": {"used_bytes": 600 * 1024, "total_bytes": 800 * 1024},
+            "disk": None,
+        }
 
 
 def test_issue_label_configuration_dashboard_and_recovery(service_paths, fake_codex, local_remote, tmp_path, monkeypatch):

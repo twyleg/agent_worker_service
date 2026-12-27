@@ -339,9 +339,12 @@ currently executing job when present. The dashboard also shows pending pause,
 job counts, repository status and errors. The last/next poll, heartbeat and
 rate-limit cooldown appear in the collapsed-by-default Current activity panel
 below Recent jobs.
-It also retrieves the Codex service account's 5-hour and weekly usage limits
-on load and every minute, showing used percentages and reset times in the
-browser's local time zone. Unreported limits are marked unavailable.
+The Resource usage panel shows CPU utilization across all logical CPUs, used
+memory and swap, and disk usage for the filesystem that contains the service
+directory. It refreshes every five seconds while the dashboard is open.
+The dashboard also retrieves the Codex service account's 5-hour and weekly usage
+limits on load and every minute, showing used percentages and reset times in
+the browser's local time zone. Unreported limits are marked unavailable.
 Settings groups configuration into General, Codex, GitHub and Software Update.
 General shows read-only identity and editable worker settings. GitHub groups
 discovery, trusted inviters and invitations. Monitoring and manual reconciliation
@@ -538,6 +541,13 @@ runtime configuration field at startup. API clients must omit
 The service uses a heartbeat and independent SQLite read connections while
 the execution thread is blocked, so status, history and logs stay available.
 
+The management-only `GET /api/v1/resource-usage` endpoint returns
+`cpu_percent` (0–100) and `memory`, `swap` and `disk` objects with
+`used_bytes` and `total_bytes`. CPU usage is measured over a short sample.
+Memory usage is total minus Linux's estimate of available memory. An
+unavailable reading is `null`. When no swap is configured, both swap counts
+are zero.
+
 ### Live updates and WebSocket API
 
 The packaged React and TypeScript application uses React Router and one shared
@@ -562,8 +572,8 @@ notifications after successful commits. The worker publishes changes to its
 status snapshot and the existing heartbeat, and Codex emits log notifications
 after flushing redacted output. A thread-safe in-process hub batches changes
 for about 150 ms, coalesces repeated changes and bounds each connection's
-pending notifications. Delivery cannot hold up the worker. There is no event
-store, additional GitHub traffic or periodic browser/database refresh polling.
+pending notifications. Delivery cannot hold up the worker. Worker and repository
+data in the browser refresh in response to events.
 The existing worker polling schedule still produces events when its state
 changes.
 
@@ -665,7 +675,7 @@ Use a trusted test repository and the same management login on multiple pages.
 5. Stop and restart the service. Observe the disconnected and connected
    indicators, refreshed state and a successful management action after restart.
 6. Leave an idle dashboard open with developer tools recording network traffic.
-   Only the Codex usage snapshot should refresh each minute while idle.
+   Resource usage should refresh every five seconds and Codex usage every minute.
    Heartbeat notifications use the socket, and actual polling or job changes
    can trigger REST requests.
 7. Repeat through an HTTPS proxy. Confirm `wss://`, authenticated live updates
