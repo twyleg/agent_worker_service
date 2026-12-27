@@ -40,19 +40,47 @@ button:disabled,select:disabled{opacity:.6;cursor:default}
 @media(max-width:900px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:680px){.cards{grid-template-columns:1fr}}
 
-.repository-table[data-interactive]{table-layout:fixed;min-width:1000px}
-.repository-table[data-interactive] th:nth-child(1){width:23%}
-.repository-table[data-interactive] th:nth-child(2){width:9%}
-.repository-table[data-interactive] th:nth-child(3){width:15%}
-.repository-table[data-interactive] th:nth-child(4){width:19%}
-.repository-table[data-interactive] th:nth-child(5){width:14%}
-.repository-table[data-interactive] th:nth-child(6){width:9%}
-.repository-table[data-interactive] th:nth-child(7){width:11%}
-.repository-table th{vertical-align:bottom;padding:.5rem}
-.repository-table[data-interactive] td{height:3rem;padding:.5rem;vertical-align:middle;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.repository-table [data-repository-row] td{border-bottom:1px solid var(--line)}
+.repository-table{table-layout:fixed}
+.repository-table th:nth-child(1){width:32%}
+.repository-table th:nth-child(2){width:12%}
+.repository-table th:nth-child(3){width:19%}
+.repository-table th:nth-child(4){width:22%}
+.repository-table th:nth-child(5){width:15%}
+.repository-table th,.repository-table td{padding:.5rem;overflow-wrap:anywhere;vertical-align:middle}
+.repository-table th{vertical-align:bottom}
+.repository-table .state{white-space:normal}
+.repository-table .state.queued{background:var(--running-bg);color:var(--running-text)}
+.repository-table .state.succeeded{background:var(--ready-bg);color:var(--ready-text)}
+.repository-name{display:flex;align-items:center;gap:.45rem}
+.repository-name a,.repository-name span{min-width:0}
+.repository-expand{flex:none;padding:0;width:1.75rem;height:1.75rem;display:grid;place-items:center}
+.repository-expand span{width:.5rem;height:.5rem;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(-45deg)}
+.repository-expand[aria-expanded="true"] span{transform:rotate(45deg)}
 .repository-table [data-repository-filters] input{width:100%;padding:.35rem .4rem;font-weight:400}
+.repository-table [data-repository-extra-filters] summary{cursor:pointer;color:var(--muted)}
+.repository-table [data-repository-extra-filters] .repository-detail-grid{margin-top:.65rem}
 .repository-table .repository-toggle{text-align:center}
 .repository-toggle form{margin:0}
 .repository-toggle input[type="checkbox"]{width:1.15rem;height:1.15rem;vertical-align:middle;accent-color:var(--accent);cursor:pointer}
 .repository-toggle input:disabled{cursor:default}
+.repository-table [data-repository-details] td{padding:1rem;background:var(--bg)}
+.repository-detail-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}
+.repository-detail-grid dl{grid-template-columns:minmax(0,1fr) minmax(0,1fr);font-size:.9rem}
+.repository-detail-grid .repository-toggle{text-align:left}
+.repository-detail-grid input{width:100%}
+.repository-reconciliation progress{display:block;width:100%;margin:.75rem 0;accent-color:var(--accent)}
+.repository-reconciliation form{margin-top:.75rem}
+@media(max-width:680px){
+  .repository-table .repository-headings{display:none}
+  .repository-table,[data-repository-table] thead,[data-repository-table] tbody{display:block;width:100%}
+  .repository-table [data-repository-row],.repository-table [data-repository-filters]{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .repository-table [data-repository-row] td,.repository-table [data-repository-filters] th{display:block;width:auto;border:0}
+  .repository-table [data-repository-row] td:first-child,.repository-table [data-repository-filters] th:first-child{grid-column:1/-1}
+  .repository-table [data-repository-row]{border-bottom:1px solid var(--line);padding:.35rem 0}
+  .repository-table [data-repository-row] td[data-label]::before{content:attr(data-label);display:block;font-size:.8rem;color:var(--muted)}
+  .repository-table [data-repository-row] .repository-toggle{text-align:left}
+  .repository-table [data-repository-details],.repository-table [data-repository-extra-filters],.repository-table [data-repository-empty]{display:block}
+  .repository-table [data-repository-details] td,.repository-table [data-repository-extra-filters] td,.repository-table [data-repository-empty] td{display:block;width:100%}
+  .repository-detail-grid{grid-template-columns:minmax(0,1fr)}
+}
+@media(max-width:480px){.repository-detail-grid dl{grid-template-columns:minmax(0,1fr);gap:.2rem}}

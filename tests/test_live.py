@@ -312,6 +312,12 @@ def test_reconciliation_queues_during_codex_and_updates_live(
                 receive(socket, "repositories.changed")
                 status = client.get("/api/v1/status", headers=AUTH).json()
                 assert status["active_job"] and status["reconciliation"]["pending"] == [REPO]
+                fragment = client.get("/repositories", headers=AUTH | {"X-Live-Fragment": "repository-table"}).text
+                assert 'data-repository-expand="id-1"' in fragment
+                assert 'aria-controls="repository-details-id-1"' in fragment
+                assert 'data-repository-details="id-1"' in fragment
+                assert "Queued" in fragment and "Waiting for worker" in fragment
+                assert "data-repository-reconcile disabled" in fragment
                 assert not scan_started.is_set()
                 assert len(trace.read_text().splitlines()) == 1
                 gate.touch()
@@ -321,6 +327,11 @@ def test_reconciliation_queues_during_codex_and_updates_live(
                 assert status["reconciliation"]["current"] == REPO
                 assert status["reconciliation_operation"] == "Scan open pull requests"
                 assert status["reconciliation"]["elapsed"] >= 0
+                fragment = client.get("/repositories", headers=AUTH | {"X-Live-Fragment": "repository-table"}).text
+                assert "worker.changed" in fragment
+                assert "Scan open pull requests" in fragment
+                assert "data-repository-reconcile disabled" in fragment
+                assert '<progress aria-label="Reconciliation in progress' in fragment
                 assert client.post(action, headers=BASIC | {"X-Live-Action": "1"}, data={"token": csrf}).status_code == 204
                 scan_gate.set()
 
@@ -330,7 +341,10 @@ def test_reconciliation_queues_during_codex_and_updates_live(
                 assert wait_for(result)["last_reconciliation"]
                 receive(socket, "repositories.changed")
                 fragment = client.get("/repositories", headers=AUTH | {"X-Live-Fragment": "repository-table"}).text
-                assert "succeeded" in fragment and "Reconcile" in fragment
+                assert "Completed (succeeded)" in fragment and "Reconcile" in fragment
+                assert "Latest reconciliation result" in fragment and "Last successful reconciliation" in fragment
+                assert "data-repository-reconcile disabled" not in fragment
+                assert "<progress" not in fragment
                 activity = client.get("/", headers=AUTH | {"X-Live-Fragment": "activity"}).text
                 assert "Latest reconciliation result" in activity and "succeeded" in activity
         finally:

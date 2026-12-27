@@ -135,6 +135,11 @@ def test_manual_reconciliation_rate_limit_failure_success_and_polling(service_pa
         wait_for(lambda: repository().get("reconciliation_status") == "failed")
         assert repository()["last_reconciliation"] == timestamp
         assert "HTTP 403" in repository()["reconciliation_error"]
+        fragment = client.get("/repositories", headers=AUTH | {"X-Live-Fragment": "repository-table"}).text
+        assert "Reconciliation error" in fragment and "HTTP 403" in fragment
+        assert "Failed" in fragment and "Latest reconciliation result" in fragment
+        assert "data-repository-reconcile disabled" not in fragment
+        assert "<progress" not in fragment
         failure[0] = "temporary"
         assert client.post(ACTION, headers=AUTH).status_code == 202
         wait_for(lambda: "connection failed" in repository().get("reconciliation_error", ""))

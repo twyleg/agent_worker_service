@@ -103,11 +103,11 @@ const stale = document.querySelector('[data-settings-stale]');
 let discardSettings = null;
 
 function showHeartbeat() {
-    const elapsed = document.querySelector('[data-reconciliation-started]');
-    if (elapsed?.dataset.reconciliationStarted) {
+    document.querySelectorAll('[data-reconciliation-started]').forEach(elapsed => {
+        if (!elapsed.dataset.reconciliationStarted) return;
         const seconds = Math.max(0, Math.floor(Date.now() / 1000 - Number(elapsed.dataset.reconciliationStarted)));
         elapsed.textContent = `${seconds} seconds`;
-    }
+    });
     const heartbeat = document.querySelector('[data-heartbeat]');
     if (heartbeat && latestHeartbeat > Number(heartbeat.dataset.heartbeat)) {
         heartbeat.dataset.heartbeat = latestHeartbeat;
@@ -118,14 +118,18 @@ function showHeartbeat() {
 // Column filters are local to the browser and survive live inventory updates.
 function filterRepositories(table) {
     const filters = [...table.querySelectorAll('[data-repository-filter]')]
-        .map(input => input.value.trim().toLowerCase());
+        .map(input => [input.name.slice('filter-'.length), input.value.trim().toLowerCase()]);
     let matches = 0;
     table.querySelectorAll('[data-repository-row]').forEach(row => {
-        row.hidden = !filters.every((filter, index) => {
-            const cell = row.cells[index];
+        const details = row.nextElementSibling;
+        row.hidden = !filters.every(([column, filter]) => {
+            const selector = `[data-column="${column}"]`;
+            const cell = row.querySelector(selector) || details.querySelector(selector);
             const value = cell.dataset.filterValue ?? cell.textContent;
             return value.toLowerCase().includes(filter);
         });
+        const expand = row.querySelector('[data-repository-expand]');
+        details.hidden = row.hidden || expand.getAttribute('aria-expanded') !== 'true';
         if (!row.hidden) matches++;
     });
     table.querySelector('[data-repository-empty]').hidden = matches > 0;
@@ -136,8 +140,14 @@ const pendingRepositoryActions = new Set();
 function prepareRepositoryTable(region, previous = null) {
     const table = region.querySelector('[data-repository-table]');
     if (!table) return;
-    table.dataset.interactive = 'true';
     table.querySelector('[data-repository-filters]').hidden = false;
+    table.querySelector('[data-repository-extra-filters]').hidden = false;
+    const expanded = new Set([...(previous?.querySelectorAll('[data-repository-expand][aria-expanded="true"]') || [])]
+        .map(button => button.dataset.repositoryExpand));
+    table.querySelectorAll('[data-repository-expand]').forEach(button => {
+        button.hidden = false;
+        button.setAttribute('aria-expanded', String(expanded.has(button.dataset.repositoryExpand)));
+    });
     const previousFilters = previous?.querySelectorAll('[data-repository-filter]');
     table.querySelectorAll('[data-repository-filter]').forEach((input, index) => {
         if (previousFilters?.[index]) input.value = previousFilters[index].value;
@@ -149,10 +159,22 @@ function prepareRepositoryTable(region, previous = null) {
             checkbox.dataset.pending = 'true';
         }
     });
+    table.querySelectorAll('[data-repository-reconcile]').forEach(button => {
+        if (pendingRepositoryActions.has(button.form.getAttribute('action'))) button.disabled = true;
+    });
     filterRepositories(table);
 }
 
 prepareRepositoryTable(document);
+if (document.querySelector('[data-reconciliation-started], [data-repository-table]')) {
+    setInterval(showHeartbeat, 1000);
+}
+document.addEventListener('click', event => {
+    const button = event.target.closest('[data-repository-expand]');
+    if (!button) return;
+    button.setAttribute('aria-expanded', String(button.getAttribute('aria-expanded') !== 'true'));
+    filterRepositories(button.closest('[data-repository-table]'));
+});
 document.addEventListener('input', event => {
     if (event.target.matches('[data-repository-filter]')) {
         filterRepositories(event.target.closest('[data-repository-table]'));
@@ -178,8 +200,9 @@ function replaceRegion(current, next) {
         const replacements = [...next.querySelectorAll(focusable)];
         const formAction = active.closest('form')?.getAttribute('action');
         const href = active.getAttribute('href');
+        const repositoryKey = active.dataset.repositoryExpand;
         focusTarget = replacements.find(node => node.tagName === active.tagName &&
-            (active.name ? node.name === active.name : href ? node.getAttribute('href') === href :
+            (repositoryKey ? node.dataset.repositoryExpand === repositoryKey : active.name ? node.name === active.name : href ? node.getAttribute('href') === href :
                 formAction && node.closest('form')?.getAttribute('action') === formAction));
         focusTarget ||= replacements[peers.indexOf(active)];
     }
@@ -384,15 +407,17 @@ async function connect() {
 document.addEventListener('submit', async event => {
     const form = event.target;
     const repositoryToggle = form.querySelector('[data-repository-toggle]');
+    const reconcileButton = form.querySelector('[data-repository-reconcile]');
+    const repositoryControl = repositoryToggle || reconcileButton;
     if (form.method !== 'post' || (!repositoryToggle && socket?.readyState !== WebSocket.OPEN)) return;
     event.preventDefault();
     const action = form.getAttribute('action');
     if (form.dataset.submitting || pendingRepositoryActions.has(action)) return;
     form.dataset.submitting = 'true';
-    if (repositoryToggle) {
+    if (repositoryControl) {
         pendingRepositoryActions.add(action);
-        repositoryToggle.disabled = true;
-        repositoryToggle.dataset.pending = 'true';
+        repositoryControl.disabled = true;
+        repositoryControl.dataset.pending = 'true';
     }
     const values = formValues(form);
     const send = () => fetch(form.action, {method: 'POST', body: new FormData(form), headers: {'X-Live-Action': '1'}});
@@ -419,14 +444,14 @@ document.addEventListener('submit', async event => {
             (path.includes('/settings') || path.includes('/invitation') || path.includes('/trusted-inviter')) ? ['configuration.changed'] :
             path.includes('/retry/') ? ['jobs.changed'] :
             path.includes('/repository') || path.includes('/monitoring') || path.includes('/remove/') ? ['repositories.changed'] : ['worker.changed'];
-        if (!repositoryToggle) refreshTopics(topics);
+        if (!repositoryControl) refreshTopics(topics);
     } catch (error) {
         if (repositoryToggle) repositoryToggle.checked = repositoryToggle.defaultChecked;
         actionError.textContent = error.message;
         actionError.hidden = false;
     } finally {
         delete form.dataset.submitting;
-        if (repositoryToggle) {
+        if (repositoryControl) {
             pendingRepositoryActions.delete(action);
             document.querySelectorAll('[data-repository-toggle][data-pending]').forEach(checkbox => {
                 if (checkbox.form.getAttribute('action') === action) {

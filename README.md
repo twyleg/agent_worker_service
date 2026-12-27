@@ -267,9 +267,11 @@ cooldowns. Discovery uses conditional, paginated requests and persists changes
 and pending investigations. Missed events or inconsistent job states that normal
 polling cannot recover may require manual repository reconciliation.
 
-On the Repositories page, select **Reconcile** for an accessible, monitored
-repository. The worker re-investigates that repository's eligible issues and
-open pull requests, using existing job deduplication and assignment checks.
+On the Repositories page, expand an accessible, monitored repository using
+its chevron and select **Reconcile**. The expanded details show the last
+successful reconciliation, current operation, elapsed time, result and errors.
+The worker re-investigates that repository's eligible issues and open pull
+requests, using existing job deduplication and assignment checks.
 Requests queue behind active Codex jobs, coalesce per repository, and resume
 after API cooldowns or temporary failures. The dashboard shows progress, pending
 requests, results and errors. The last successful reconciliation is persisted

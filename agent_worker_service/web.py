@@ -535,7 +535,8 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         elif status in ("insufficient", "inaccessible", "blocked"):
             repos = [row for row in repos if row["state"] == status]
         data = {"repos": repos, "last_discovery": service.inventory.last_discovery(),
-                "search": search, "filter_status": status, "allow_unrestricted": service.identity.allow_unrestricted}
+                "search": search, "filter_status": status, "allow_unrestricted": service.identity.allow_unrestricted,
+                "status": service.status()}
         if not request.headers.get("X-Live-Fragment"):
             data["config"] = configuration()
         return render(request, "repositories.html", **data)
