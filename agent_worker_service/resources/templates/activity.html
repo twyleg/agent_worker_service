@@ -8,8 +8,12 @@
     <dt>Next scheduled poll</dt><dd>{{ status.next_poll|timestamp }}</dd>
     <dt>Next responsibility check</dt><dd>{{ status.next_responsibility|timestamp }}</dd>
     <dt>Next notification check</dt><dd>{{ status.next_notification|timestamp }}</dd>
-    <dt>Last reconciliation</dt><dd>{{ status.last_reconciliation|timestamp }}</dd>
-    <dt>Next reconciliation</dt><dd>{{ status.next_reconciliation|timestamp }}</dd>
+    <dt>Reconciliation repository</dt><dd>{{ status.reconciliation.current or 'None' }}</dd>
+    <dt>Operation</dt><dd>{{ status.reconciliation_operation or 'Idle' }}</dd>
+    <dt>Elapsed</dt><dd data-reconciliation-started="{{ status.reconciliation.started or '' }}">{{ status.reconciliation.elapsed ~ ' seconds' if status.reconciliation.elapsed is not none else '—' }}</dd>
+    <dt>Pending reconciliations</dt><dd>{{ status.reconciliation.pending | join(', ') or 'None' }}</dd>
+    <dt>Latest reconciliation result</dt><dd>{% if status.reconciliation.latest %}{{ status.reconciliation.latest.name }} · {{ status.reconciliation.latest.reconciliation_result }} · {{ status.reconciliation.latest.reconciliation_finished | timestamp }}{% else %}Never{% endif %}</dd>
+    {% if status.reconciliation.latest and status.reconciliation.latest.reconciliation_result_error %}<dt>Reconciliation error</dt><dd>{{ status.reconciliation.latest.reconciliation_result_error }}</dd>{% endif %}
     <dt>Rate-limit cooldown until</dt><dd>{{ status.rate_limited_until|timestamp }}</dd>
   </dl>
 </details>

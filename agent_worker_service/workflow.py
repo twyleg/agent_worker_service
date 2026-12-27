@@ -58,8 +58,8 @@ class Worker(Discovery):
         self.admission_failed = admission_failed
         self.authenticated = False
         self.next_responsibility = 0.0
-        self.next_reconciliation = 0.0
-        self.last_reconciliation: float | None = queue.setting("last_reconciliation")
+        self.reconciliation_repository: str | None = None
+        self.reconciliation_operation: str | None = None
         self.notification_polled_at: float = queue.setting("notification_polled_at", 0.0)
         self.notification_minimum: int = queue.setting("notification_minimum", 0)
         self.phase = "idle"
@@ -75,8 +75,7 @@ class Worker(Discovery):
         monotonic = time.monotonic()
         next_responsibility = now + max(0, self.next_responsibility - monotonic)
         next_notification = max(now, self.notification_polled_at + self.notification_interval)
-        next_reconciliation = now + max(0, self.next_reconciliation - monotonic)
-        next_poll = max(getattr(self.github, "retry_at", 0), min(next_responsibility, next_notification, next_reconciliation))
+        next_poll = max(getattr(self.github, "retry_at", 0), min(next_responsibility, next_notification))
         with self.snapshot_lock:
             previous = self.snapshot
             self.snapshot = self.redactor.value({
@@ -88,7 +87,8 @@ class Worker(Discovery):
                 "agent_id": self.config.get("agent_id"),
                 "responsibility_interval": self.config["interval"],
                 "notification_interval": self.notification_interval,
-                "last_reconciliation": self.last_reconciliation,
+                "reconciliation_repository": self.reconciliation_repository,
+                "reconciliation_operation": self.reconciliation_operation,
                 "phase": self.phase,
                 "repositories": list(self.config["repositories"]),
                 "rate_limit": getattr(self.github, "rate_limits", None),
@@ -96,8 +96,7 @@ class Worker(Discovery):
                 "next_poll": next_poll if self.config["repositories"] else None,
                 "next_responsibility": next_responsibility if self.config["repositories"] else None,
                 "next_notification": next_notification if self.config["repositories"] else None,
-                "next_reconciliation": next_reconciliation if self.config["repositories"] else None,
-                "effective_config": {key: self.config.get(key) for key in ("interval", "reconciliation_interval", "notification_overlap", "agent_id", "model", "reasoning_effort", "repository_discovery_interval", "invitation_poll_interval", "invitation_manager_enabled", "auto_accept_enabled")},
+                "effective_config": {key: self.config.get(key) for key in ("interval", "notification_overlap", "agent_id", "model", "reasoning_effort", "repository_discovery_interval", "invitation_poll_interval", "invitation_manager_enabled", "auto_accept_enabled")},
             })
 
         if self.snapshot != previous:
@@ -618,6 +617,12 @@ class Worker(Discovery):
         summary, comments = github_review.publication(result, files)
         body = summary + f"\n\nReviewed commit `{task['head_sha']}`.\n\n" + marker
         LOGGER.info("Review job=%s publishing COMMENT review for PR=%s#%s inline_findings=%s", job["id"], repo, number, len(comments))
+        # A successful review may consume the review request even if the
+        # response is lost. Persist a targeted marker check before publishing.
+        with self.queue.db:
+            self.queue.investigate(repo, number, "pull")
         self.write(repo, f"repos/{repo}/pulls/{number}/reviews", "POST", {"commit_id": task["head_sha"], "body": body, "comments": comments})
         self.queue.update(job, "reviewed")
+        with self.queue.db:
+            self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind='pull'", (repo, number))
 

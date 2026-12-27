@@ -126,7 +126,7 @@ def test_registration_run_restart_recover_followup_and_browser(service_paths, fa
     with connect(service_paths, github) as client:
         try:
             assert client.get("/api/v1/health").status_code == 200
-            assert client.patch("/api/v1/config", headers=AUTH, json={"interval": 1, "reconciliation_interval": 1}).status_code == 200
+            assert client.patch("/api/v1/config", headers=AUTH, json={"interval": 1}).status_code == 200
             admit(client)
             wait_for(lambda: trace.exists())
             job = wait_for(lambda: state(client, "running"))
@@ -184,7 +184,7 @@ def test_registration_run_restart_recover_followup_and_browser(service_paths, fa
 
     fresh = setup_paths(tmp_path / "fresh")
     with connect(fresh, github) as client:
-        client.patch("/api/v1/config", headers=AUTH, json={"interval": 1, "reconciliation_interval": 1, "model": "next-model", "reasoning_effort": "high"})
+        client.patch("/api/v1/config", headers=AUTH, json={"interval": 1, "model": "next-model", "reasoning_effort": "high"})
         admit(client)
         wait_for(lambda: state(client, "review"))
         assert len(trace.read_text().splitlines()) == 1
@@ -297,8 +297,11 @@ def test_browser_monitoring_controls(service_paths: Paths) -> None:
         page = client.get("/repositories", auth=browser_auth)
         assert page.status_code == 200
         assert f'action="{action}"' in page.text
-        assert page.text.count("data-repository-filter>") == 7
-        assert 'aria-label="Disable monitoring for owner/project"' in page.text
+        assert page.text.count("data-repository-filter>") == 9
+        assert re.search(r'data-enabled-when-checked="true" aria-label="Enable monitoring for owner/project"\s+checked', page.text)
+        assert 'name="filter-monitoring" title="Filter Enable monitoring"' in page.text
+        assert 'data-column="monitoring" data-label="Enable monitoring" data-filter-value="Yes"' in page.text
+        assert '<noscript><button class="secondary">Disable monitoring</button></noscript>' in page.text
         assert 'aria-label="Allow unrestricted execution for owner/project"' in page.text
         assert page.text.count("data-repository-toggle ") == 2
         assert 'action="/actions/repository-execution-id/1"' in page.text
@@ -310,7 +313,9 @@ def test_browser_monitoring_controls(service_paths: Paths) -> None:
         assert client.post(action, auth=browser_auth, data=form, follow_redirects=False).status_code == 303
         assert client.get("/api/v1/repositories", headers=AUTH).json()[0]["blacklisted"]
         fragment = client.get("/repositories", auth=browser_auth, headers={"X-Live-Fragment": "repository-table"})
-        assert re.search(r'aria-label="Disable monitoring for owner/project"\s+checked', fragment.text)
+        assert re.search(r'aria-label="Enable monitoring for owner/project"\s+hidden', fragment.text)
+        assert 'data-column="monitoring" data-label="Enable monitoring" data-filter-value="No"' in fragment.text
+        assert '<noscript><button class="secondary">Enable monitoring</button></noscript>' in fragment.text
         assert not re.search(r'aria-label="Allow unrestricted execution for owner/project"\s+checked', fragment.text)
         execution = "/actions/repository-execution-id/1"
         assert client.post(execution, auth=browser_auth, data=dict(form, enabled="true"),
@@ -319,6 +324,8 @@ def test_browser_monitoring_controls(service_paths: Paths) -> None:
         assert re.search(r'aria-label="Allow unrestricted execution for owner/project"\s+checked', page.text)
         assert client.post(action, auth=browser_auth, data=dict(form, enabled="true"), follow_redirects=False).status_code == 303
         assert not client.get("/api/v1/repositories", headers=AUTH).json()[0]["blacklisted"]
+        fragment = client.get("/repositories", auth=browser_auth, headers={"X-Live-Fragment": "repository-table"})
+        assert re.search(r'aria-label="Enable monitoring for owner/project"\s+checked', fragment.text)
 
 
 def test_direct_api_registration_still_requires_machine_checks(service_paths: Paths) -> None:
@@ -557,6 +564,8 @@ def test_lost_review_response_recovers_consumed_request(service_paths, fake_code
     trace, gate = fake_codex
     gate.touch()
     github, old_worker, old_queue, human = review_environment
+    from test_github_polling import notification
+    github.notifications = [notification(2, "2026-12-24T21:05:00Z", "PullRequest")]
     api = github.api
 
     def lost(path, method="GET", body=None, pages=False):
@@ -568,7 +577,7 @@ def test_lost_review_response_recovers_consumed_request(service_paths, fake_code
 
     monkeypatch.setattr(github, "api", lost)
     with connect(service_paths, github) as client:
-        client.patch("/api/v1/config", headers=AUTH, json={"interval": 1, "reconciliation_interval": 1})
+        client.patch("/api/v1/config", headers=AUTH, json={"interval": 1})
         admit(client)
         wait_for(lambda: state(client, "reviewed"))
         assert len(github.published) == 1
@@ -690,7 +699,7 @@ def test_issue_label_configuration_dashboard_and_recovery(service_paths, fake_co
     github = FakeGitHub()
     github.issue["labels"] = [{"name": "model:new-model"}, {"name": "reasoning:unsupported"}]
     with connect(service_paths, github) as client:
-        client.patch("/api/v1/config", headers=AUTH, json={"interval": 1, "reconciliation_interval": 1})
+        client.patch("/api/v1/config", headers=AUTH, json={"interval": 1})
         admit(client)
         failed = wait_for(lambda: state(client, "failed"))
         detail = client.get(f"/api/v1/jobs/{failed['id']}", headers=AUTH).json()

@@ -133,7 +133,7 @@ interval is 60 seconds, separate from the issue and notification intervals.
 The repository page shows access, effective permissions, monitoring state,
 last discovery and the local execution opt-in. Type in the column filters to
 search the displayed inventory immediately. Use the two checkboxes at the
-right of each row to disable monitoring or allow unrestricted execution.
+right of each row to enable monitoring or allow unrestricted execution.
 Use **Refresh repositories**
 to request discovery immediately. Full paginated responses are collected and
 validated before updating the database. A failed refresh retains the last
@@ -147,8 +147,8 @@ name immediately, with job history migration deferred until the turn ends.
 Newly accessible repositories are eligible by default once their admission
 checks pass. Repositories with insufficient access, administrator privileges,
 unprotected branches or inaccessible status cannot start jobs. The local
-blacklist is independent of permission status. Check **Disable monitoring** to blacklist
-a repository and clear it to remove the repository from the blacklist.
+blacklist is independent of permission status. Clear **Enable monitoring** to blacklist
+a repository and check it to remove the repository from the blacklist.
 Blacklisting takes effect immediately, retains queued jobs, history and
 checkouts, and prevents new discovery and claims. Running Codex processes can
 finish locally. Subsequent publication is prevented; revocation is serialized
@@ -176,8 +176,8 @@ deleted removed entries, so exclusions deleted by older versions cannot be
 recovered reliably. Use the dashboard blacklist to record those exclusions
 again. Existing access without a watchlist entry becomes eligible.
 
-The first discovery uses the same assigned-open-issue baseline and current
-review-request reconciliation as normal polling. Existing publication
+The first discovery uses the same assigned-open-issue baseline and notification
+investigations as normal polling. Existing publication
 fingerprints and review markers identify completed turns. Historical comments
 are collected as context for currently eligible, unpublished work and are
 never treated as individual new jobs. Manager feedback changing a published
@@ -263,9 +263,31 @@ flowchart TD
 Assign an open issue to the machine account. The worker checks assigned
 issues and associated PRs every 10 seconds by default. Notification polling
 has its own schedule and respects GitHub's `X-Poll-Interval` and API rate-limit
-cooldowns. Periodic reconciliation (600 seconds by default) recovers missing
-notifications and associations. Discovery uses conditional, paginated
-requests and persists changes and pending investigations.
+cooldowns. Discovery uses conditional, paginated requests and persists changes
+and pending investigations. Missed events or inconsistent job states that normal
+polling cannot recover may require manual repository reconciliation.
+
+On the Repositories page, expand an accessible, monitored repository using
+its chevron and select **Reconcile**. The expanded details show the last
+successful reconciliation, current operation, elapsed time, result and errors.
+The monitoring and unrestricted execution checkboxes are available directly
+in the overview, with descriptions on the column icons. The expanded
+reconciliation log updates live with timestamped investigation steps, job
+counts, retry information and the final outcome. The latest request's log
+is retained across restarts and retries (up to 65,536 characters) and
+replaced when a new request is accepted.
+The worker re-investigates that repository's eligible issues and open pull
+requests, using existing job deduplication and assignment checks.
+Requests queue behind active Codex jobs, coalesce per repository, and resume
+after API cooldowns or temporary failures. The dashboard shows progress, pending
+requests, results and errors. The last successful reconciliation is persisted
+per GitHub repository identity. Requests for blacklisted or inaccessible
+repositories cannot be started. Clear **Enable monitoring** to cancel a pending request.
+
+There is no periodic full reconciliation. On upgrade, the obsolete
+`reconciliation_interval` setting is removed from persisted runtime settings.
+Existing startup recovery, targeted investigations and polling schedules remain
+available.
 
 Use an `assigned_agent:ID` label to route to the instance configured with that
 ID. An instance without an agent ID handles only unlabelled resources.
@@ -432,11 +454,12 @@ management bearer credential (or HTTP Basic with a CSRF header for mutation).
 | GET | /jobs/{id}/logs/stream | Incremental redacted log, optional opaque cursor |
 | GET | /session | Current CSRF token for authenticated browser actions |
 | POST | /jobs/{id}/retries | Queue eligible failed job |
-| GET | /repositories | Discovered inventory, access, permission and blacklist states |
+| GET | /repositories | Discovered inventory, access, permission, blacklist and reconciliation states |
 | POST | /repositories | Legacy registration and inventory refresh with separate registration credential |
 | POST | /repositories/direct | Legacy direct registration and inventory refresh |
 | DELETE | /repositories/{owner}/{repo} | Blacklist locally |
 | POST | /repositories/refresh | Request immediate repository discovery |
+| POST | /repository-identities/{id}/reconciliation | Queue manual reconciliation by immutable repository ID |
 | PATCH | /repository-identities/{id}/monitoring | Set `enabled` to change blacklist by immutable ID |
 | PATCH | /repository-identities/{id}/unrestricted | Explicit per-repository execution opt-in |
 | GET | /invitations | Pending invitations, processing history and trusted identities |
@@ -479,10 +502,12 @@ management "$base/jobs/1/logs?limit=8192"
 management -X POST "$base/jobs/1/retries"
 management "$base/repositories"
 management -X POST "$base/repositories/refresh"
+# Use the github_id returned by GET /repositories.
+management -X POST "$base/repository-identities/GITHUB_ID/reconciliation"
 management -X DELETE "$base/repositories/OWNER/REPO"
 ```
 
-Change runtime fields `interval`, `reconciliation_interval`,
+Change runtime fields `interval`,
 `notification_overlap`, `repository_discovery_interval`, `invitation_poll_interval`
 (positive integer seconds), `invitation_manager_enabled`, `auto_accept_enabled`
 (booleans), `agent_id`, `model` and
@@ -493,6 +518,17 @@ displayed separately while a job is busy. Pausing prevents the next job claim
 while discovery can continue. Multiple poll requests coalesce. A request
 to poll issues received during Codex is handled after its turn and any rate-limit
 cooldown. Repository and invitation refreshes run on the independent access scheduler.
+The reconciliation endpoint returns HTTP 202 for a queued or already pending
+request, 404 for an unknown repository ID, and 409 for a blacklisted or
+inaccessible repository. The repository records expose `last_reconciliation`
+(Unix timestamp or null), `reconciliation_status` (never, queued, running,
+succeeded or failed) and `reconciliation_error`. The status response includes
+a `reconciliation` object with the current repository, elapsed time, pending
+repositories and latest result. The former global reconciliation timestamps
+are replaced by this information. Existing installations migrate the obsolete
+runtime configuration field at startup. API clients must omit
+`reconciliation_interval` from configuration patches.
+
 The service uses a heartbeat and independent SQLite read connections while
 the execution thread is blocked, so status, history and logs stay available.
 
@@ -995,7 +1031,9 @@ blacklist persistence, repository name reuse and invitation decisions with fake
 GitHub responses. Development entry points are `Inventory.discover`,
 `Inventory.refresh_invitations` and `Inventory.process`; scheduler deadlines
 and management operations are coordinated by `Runtime`. Browser and REST
-mutations share the same runtime methods and management authorization.
+mutations share the same runtime methods and management authorization. Manual
+reconciliation tests cover repository scoping, durable requests, API cooldowns,
+configuration migration, serial execution and WebSocket invalidations.
 The [disposable VM acceptance procedure](tests/disposable_vm.md) covers the
 boot and UI activation checks that require a real guest.
 

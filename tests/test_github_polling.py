@@ -39,19 +39,18 @@ def manager_comment(body: str = "Use JSON", identifier: int = 1) -> dict[str, An
     return {"id": identifier, "body": body, "user": {"login": "manager"}}
 
 
-def due_poll(worker: workflow.Worker, notifications: bool = True) -> None:
+def due_poll(worker: workflow.Worker, notifications: bool = True, reconcile: bool = False) -> None:
     worker.next_responsibility = 0
     if notifications:
         worker.notification_polled_at = 0
-    worker.poll()
+    contexts = worker.poll()
+    if reconcile:
+        worker.reconcile(REPO, *contexts)
 
 
 def establish_baseline(worker: workflow.Worker) -> None:
     worker.poll()
-    # New runnable work takes priority over startup reconciliation. Once the
-    # first investigation is recorded, complete the due reconciliation.
-    worker.poll()
-    assert worker.last_reconciliation is not None
+    worker.reconcile(REPO)
 
 
 @pytest.mark.parametrize(
@@ -264,14 +263,12 @@ def test_consolidated_close_reopen_notification_and_reconciliation_of_deleted_fe
     assert json.loads(reopened["context"])["reopened"] == "81"
     queue.update(reopened, "done")
     github.comments[1] = [manager_comment()]
-    worker.next_reconciliation = 0
-    due_poll(worker)
+    due_poll(worker, reconcile=True)
     changed = queue.next()
     assert changed["id"] > reopened["id"]
     queue.update(changed, "done")
     github.comments[1] = []
-    worker.next_reconciliation = 0
-    due_poll(worker)
+    due_poll(worker, reconcile=True)
     deleted = queue.next()
     assert deleted["id"] > changed["id"] and deleted["fingerprint"] == reopened["fingerprint"]
 
@@ -292,8 +289,7 @@ def test_observed_closure_and_reopening_without_notification(environment: Any) -
     queue.update(queue.next(), "review")
     github.pull = dict(workflow_pull(), state="closed", merged_at="2026-12-24T21:01:00Z")
     github.timeline.append({"event": "reopened", "id": 99})
-    worker.next_reconciliation = 0
-    due_poll(worker, notifications=False)
+    due_poll(worker, notifications=False, reconcile=True)
     assert queue.next() is None and queue.summary()[0]["state"] == "done"
 
 
@@ -543,7 +539,7 @@ def test_simultaneous_issue_pull_notification_and_reconciliation_collect_once(en
     github.pull = dict(workflow_pull(), assignees=[{"login": "developer"}], comments=0)
     establish_baseline(worker)
     queue.update(queue.next(), "review")
-    # Both resources are updated by irrelevant activity. Reconciliation is due too.
+    # Both resources are updated by irrelevant activity. A manual reconciliation is requested too.
     github.issue["updated_at"] = github.pull["updated_at"] = "2026-12-24T21:01:00Z"
     github.issue["comments"] = 1
     github.comments[1] = [dict(manager_comment("Bot reply"), user={"login": "developer"})]
@@ -552,10 +548,9 @@ def test_simultaneous_issue_pull_notification_and_reconciliation_collect_once(en
     github.reviews = [dict(manager_comment("Unpublished", 5), state="PENDING")]
     github.inline = [dict(manager_comment("Pending inline", 6), pull_request_review_id=5)]
     github.notifications = [notification(1, "2026-12-24T21:01:00Z"), notification(2, "2026-12-24T21:01:00Z", "PullRequest", "2")]
-    worker.next_reconciliation = 0
     collect = Mock(wraps=workflow.collect_context)
     monkeypatch.setattr(discovery, "collect_context", collect)
-    due_poll(worker)
+    due_poll(worker, reconcile=True)
     collect.assert_called_once()
     assert queue.next() is None
     assert queue.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
@@ -610,7 +605,6 @@ def test_upgrade_preserves_jobs_associations_notifications_and_investigations(en
         assert restarted_queue.db.execute("SELECT COUNT(*) FROM notifications").fetchone()[0] == 1
         assert restarted_queue.db.execute("SELECT COUNT(*) FROM investigations").fetchone()[0] == 1
         restarted = workflow.Worker(worker.config.copy(), github, restarted_queue)
-        restarted.next_reconciliation = workflow.time.monotonic() + 600
         restarted.poll()
         assert len(restarted_queue.observations()) == 2
         assert restarted_queue.summary()[0]["id"] == original["id"]
@@ -644,7 +638,6 @@ def test_feed_investigation_is_atomic_and_retried_after_restart(environment: Any
     restarted_queue = workflow.Queue(worker.state / "queue.sqlite3")
     try:
         restarted = workflow.Worker(worker.config.copy(), github, restarted_queue)
-        restarted.next_reconciliation = workflow.time.monotonic() + 600
         restarted.poll()
         job = restarted_queue.next()
         assert job is not None and "Use JSON" in job["context"]
@@ -691,12 +684,10 @@ def test_assignment_failure_after_publication_is_retried_without_reexecution(
             worker.poll()
         github.retry_at = 0
     monkeypatch.setattr(github, "api", original_api)
-    worker.next_reconciliation = 0
-    due_poll(worker, notifications=False)
+    due_poll(worker, notifications=False, reconcile=True)
     assert github.pull["assignees"] == [{"login": "manager"}, {"login": "developer"}]
     due_poll(worker, notifications=False)
-    worker.next_reconciliation = 0
-    due_poll(worker, notifications=False)
+    due_poll(worker, notifications=False, reconcile=True)
     run.assert_called_once()
     assert queue.next() is None
     assert sum(path == "repos/owner/project/pulls" for path, _ in github.posts) == 1
@@ -724,7 +715,7 @@ def test_feed_pr_routing_transfer_and_standalone_review_checks(review_environmen
     assert queue.next() is None and github.posts == []
 
 
-def test_startup_backfills_only_current_workflow_owner_and_tracks_routing_transfer(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_manual_reconciliation_backfills_only_current_workflow_owner_and_tracks_routing_transfer(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     github, worker, queue = environment
     worker.config["agent_id"] = "dev"
     github.issue["labels"] = labels("assigned_agent:dev")
@@ -743,8 +734,7 @@ def test_startup_backfills_only_current_workflow_owner_and_tracks_routing_transf
     collect.assert_not_called()
     assert queue.next() is None and not queue.responsibilities()
     github.pull["assignees"] = [{"login": "manager"}]
-    worker.next_reconciliation = 0
-    due_poll(worker, notifications=False)
+    due_poll(worker, notifications=False, reconcile=True)
     assert github.pull["assignees"] == [{"login": "manager"}]
     assert sum(path.endswith("/assignees") for path, _ in github.posts) == 1
 
@@ -788,8 +778,11 @@ def test_backfill_validates_author_head_and_current_eligibility(environment: Any
             return original_api(path, *args, **kwargs)
 
         monkeypatch.setattr(github, "api", api)
-    worker.next_reconciliation = 0
-    due_poll(worker, notifications=False)
+    if mismatch in ("author", "fork"):
+        with pytest.raises(RuntimeError, match="workflow PR"):
+            due_poll(worker, notifications=False, reconcile=True)
+    else:
+        due_poll(worker, notifications=False, reconcile=True)
     assert github.pull["assignees"] == [{"login": "manager"}]
     assert not any(path.endswith("/assignees") for path, _ in github.posts)
 
@@ -809,7 +802,6 @@ def test_reconciliation_resolves_inaccessible_notification_after_successful_issu
     github.notifications = [notification(99, "2026-12-24T21:05:00Z", "PullRequest")]
     due_poll(worker)
     assert queue.db.execute("SELECT COUNT(*) FROM investigations").fetchone()[0] == 1
-    worker.next_reconciliation = 0
-    due_poll(worker, notifications=False)
+    due_poll(worker, notifications=False, reconcile=True)
     assert queue.db.execute("SELECT COUNT(*) FROM investigations").fetchone()[0] == 0
     assert not worker.errors and queue.summary()[0]["state"] == "review"

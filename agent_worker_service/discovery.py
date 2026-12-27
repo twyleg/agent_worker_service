@@ -5,9 +5,12 @@ import json
 import logging
 import re
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlsplit
+
+from agent_worker_service.changes import ignore_change
 
 from . import github_review
 from .context import collect_context, eligible_issue, is_workflow_pull
@@ -258,7 +261,7 @@ class Discovery:
             return int(branch[1])
         return None
 
-    def ensure_workflow_assignment(self, repo: str, pull: dict[str, Any]) -> None:
+    def ensure_workflow_assignment(self, repo: str, pull: dict[str, Any], *, strict: bool = False) -> None:
         """Extend discovery coverage independently of job publication."""
         developer = self.config["developer"].lower()
         number = pull["number"]
@@ -282,7 +285,9 @@ class Discovery:
                 raise RuntimeError("Developer assignment was not confirmed by GitHub")
             LOGGER.info("Assigned @%s to workflow PR %s#%s", developer, repo, number)
         except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
-            LOGGER.warning("Workflow PR %s#%s assignment failed; will retry during reconciliation: %s", repo, number, error)
+            if strict:
+                raise
+            LOGGER.warning("Workflow PR %s#%s assignment failed; use manual reconciliation to retry: %s", repo, number, error)
 
     def investigate_issue_once(self, repo: str, number: int, collected: dict[tuple[str, int], bool], reconcile: bool = False) -> bool:
         key = (repo, number)
@@ -326,23 +331,27 @@ class Discovery:
             return queued
         return queued + self.queue.enqueue(task)
 
-    def collect_pending(self, collected: dict[tuple[str, int], bool], checked: set[str], processed_pulls: set[tuple[str, int]], reconcile: bool = False) -> int:
+    def collect_pending(self, collected: dict[tuple[str, int], bool], checked: set[str], processed_pulls: set[tuple[str, int]], reconcile: bool = False, repository: str | None = None, log: Callable[[str], None] = ignore_change) -> int:
         started = time.monotonic()
         before = len(collected)
         pull_count = queued = 0
         self.phase = "targeted context" if not reconcile else "reconciliation"
         # Resolve PR changes first so a recovered association is available to
         # an issue target for the same resource in this cycle.
-        targets = list(self.queue.db.execute("SELECT * FROM investigations ORDER BY kind DESC, repo, number"))
+        targets = list(self.queue.db.execute("SELECT * FROM investigations WHERE (? IS NULL OR repo=?) ORDER BY kind DESC, repo, number", (repository, repository)))
         if targets:
             self.publish_status()
         responsibilities = self.queue.responsibilities()
+        log(f"Pending investigations: {len(targets)}")
         for repo, number, kind in targets:
+            log(f"Investigating {kind} #{number}")
             if repo not in self.config["repositories"] or (kind == "issue" and (repo, number) not in responsibilities):
                 with self.queue.db:
                     self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind=?", (repo, number, kind))
+                log(f"Removed obsolete investigation for {kind} #{number}")
                 continue
             if not self.repository_allowed(repo):
+                log(f"Skipping {kind} #{number}: repository access unavailable")
                 continue  # Approved, but machine access is temporarily blocked.
             if kind == "closure":
                 try:
@@ -350,18 +359,24 @@ class Discovery:
                         self.investigate_closure(repo, number)
                     with self.queue.db:
                         self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind=?", (repo, number, kind))
+                    log(f"Closure investigation #{number} resolved")
                 except RateLimitError:
                     raise
                 except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
+                    log(f"Closure investigation #{number} failed: {error}")
+                    if reconcile:
+                        raise
                     # A failed history check must not block work on other issues.
                     LOGGER.warning("Issue=%s#%s closure verification failed; will retry: %s", repo, number, error)
                 continue
             if kind == "pull" and (repo, number) in processed_pulls:
+                log(f"Pull request #{number} already investigated this poll")
                 continue  # A failed pull target remains pending until the next poll.
             try:
                 if repo not in checked:
                     self.verify_repository(repo)
                     checked.add(repo)
+                before_queued = queued
                 if kind == "issue":
                     queued += self.investigate_issue_once(repo, number, collected, reconcile)
                 else:
@@ -373,11 +388,15 @@ class Discovery:
                     self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind=?", (repo, number, kind))
                 if not self.queue.db.execute("SELECT 1 FROM investigations WHERE repo=?", (repo,)).fetchone():
                     self.errors.pop(repo, None)
+                log(f"{kind.capitalize()} #{number} resolved: {queued - before_queued} newly queued jobs")
             except RateLimitError:
                 raise
             except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
                 self.errors[repo] = str(error)
+                log(f"{kind.capitalize()} #{number} investigation failed: {error}")
                 LOGGER.error("Repository=%s context poll failed; work blocked: %s", repo, error)
+                if reconcile and isinstance(error, OSError):
+                    raise
         LOGGER.info(
             "%s in %.3fs: collections=%s newly_queued=%s pull_investigations=%s",
             self.phase,
@@ -388,75 +407,108 @@ class Discovery:
         )
         return queued
 
-    def reconcile(self, collected: dict[tuple[str, int], bool], checked: set[str], processed_pulls: set[tuple[str, int]]) -> int:
-        started = time.monotonic()
-        before = len(collected)
+    def reconcile(self, repo: str, collected: dict[tuple[str, int], bool] | None = None,
+                  checked: set[str] | None = None, processed_pulls: set[tuple[str, int]] | None = None,
+                  *, log: Callable[[str], None] = ignore_change) -> int:
+        if not self.repository_allowed(repo):
+            raise RuntimeError(f"{repo}: repository is not monitored or accessible")
+        if getattr(self.github, "retry_at", 0) > time.time():
+            raise RateLimitError("GitHub API rate-limit cooldown is active")
+        collected = {} if collected is None else collected
+        checked = set() if checked is None else checked
+        processed_pulls = set() if processed_pulls is None else processed_pulls
+        # A failed targeted investigation from this cycle must be retried
+        # rather than mistaken for a successful part of the manual scan.
+        collected = {key: success for key, success in collected.items() if success}
+        processed_pulls = processed_pulls - {
+            (row["repo"], row["number"])
+            for row in self.queue.db.execute("SELECT repo, number FROM investigations WHERE repo=? AND kind='pull'", (repo,))
+        }
         self.phase = "reconciliation"
+        self.reconciliation_repository = repo
+        self.reconciliation_operation = "Verify repository and investigate issues"
         self.publish_status()
-        with self.queue.db:
-            for repo, issue in self.queue.responsibilities() - collected.keys():
-                self.queue.investigate(repo, issue, "issue")
-        queued = self.collect_pending(collected, checked, processed_pulls, reconcile=True)
-        for repo in self.config["repositories"]:
+        try:
+            log("Verify repository and investigate issues")
+            if repo not in checked:
+                self.verify_repository(repo)
+                checked.add(repo)
+            log("Repository verified")
+            responsibilities = {key for key in self.queue.responsibilities() if key[0] == repo}
+            pending_issues = responsibilities - collected.keys()
+            log(f"Eligible issues: {len(responsibilities)} ({len(responsibilities) - len(pending_issues)} already investigated this poll)")
+            with self.queue.db:
+                for resource, issue in sorted(pending_issues):
+                    self.queue.investigate(resource, issue, "issue")
+            queued = self.collect_pending(collected, checked, processed_pulls, reconcile=True, repository=repo, log=log)
+            self.reconciliation_operation = "Scan open pull requests"
+            self.publish_status()
             if not self.repository_allowed(repo):
-                continue
-            try:
-                if repo not in checked:
-                    self.verify_repository(repo)
-                    checked.add(repo)
-                pulls = self.github.items(f"repos/{repo}/pulls?state=open")
-                open_numbers = {pull["number"] for pull in pulls if pull["state"] == "open"}
-                for pull in pulls:
-                    number = pull["number"]
-                    if (repo, number) not in processed_pulls:
-                        # Make failed reconciliation targets recoverable too.
-                        with self.queue.db:
-                            self.queue.investigate(repo, number, "pull")
-                        processed_pulls.add((repo, number))
-                        queued += self.investigate_pull(repo, pull, collected)
-                        with self.queue.db:
-                            self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind='pull'", (repo, number))
-                    actual = self.workflow_issue(repo, pull)
-                    if actual is not None and (repo, actual) in self.queue.responsibilities():
-                        self.ensure_workflow_assignment(repo, pull)
-                        if getattr(self.github, "retry_at", 0) > time.time():
-                            raise RateLimitError("GitHub API rate-limit cooldown is active")
-                for job in self.queue.summary():
-                    if job["repo"] == repo and job["kind"] == "review" and job["issue"] not in open_numbers:
-                        self.queue.cancel(repo, job["issue"], "review")
-                # The complete open-PR scan plus successful investigations of
-                # all eligible issues can resolve an inaccessible/closed PR
-                # target. A failed issue collection or a still-open PR leaves
-                # its target pending for the next poll.
-                if all(collected.get(key) for key in self.queue.responsibilities() if key[0] == repo):
-                    observed = self.queue.observations()
+                raise RuntimeError(f"{repo}: repository is no longer monitored or accessible")
+            log("Scan open pull requests")
+            pulls = self.github.items(f"repos/{repo}/pulls?state=open")
+            log(f"Found {len(pulls)} open pull requests")
+            open_numbers = {pull["number"] for pull in pulls if pull["state"] == "open"}
+            for pull in pulls:
+                if not self.repository_allowed(repo):
+                    raise RuntimeError(f"{repo}: repository is no longer monitored or accessible")
+                number = pull["number"]
+                log(f"Checking pull request #{number}")
+                if (repo, number) not in processed_pulls:
+                    # Make failed reconciliation targets recoverable too.
                     with self.queue.db:
-                        for target in self.queue.db.execute("SELECT number FROM investigations WHERE repo=? AND kind='pull'", (repo,)).fetchall():
-                            if target[0] not in open_numbers and (repo, "pull", target[0]) not in observed:
-                                self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind='pull'", (repo, target[0]))
-                if not self.queue.db.execute("SELECT 1 FROM investigations WHERE repo=?", (repo,)).fetchone():
-                    self.errors.pop(repo, None)
-            except RateLimitError:
-                raise
-            except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
+                        self.queue.investigate(repo, number, "pull")
+                    processed_pulls.add((repo, number))
+                    new_jobs = self.investigate_pull(repo, pull, collected)
+                    queued += new_jobs
+                    with self.queue.db:
+                        self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind='pull'", (repo, number))
+                    log(f"Pull request #{number} resolved: {new_jobs} newly queued jobs")
+                else:
+                    log(f"Pull request #{number} already investigated this poll")
+                actual = self.workflow_issue(repo, pull)
+                if actual is not None and (repo, actual) in self.queue.responsibilities():
+                    log(f"Checking workflow assignment for PR #{number} (issue #{actual})")
+                    self.ensure_workflow_assignment(repo, pull, strict=True)
+                    log(f"Workflow assignment check completed for PR #{number}")
+                    if getattr(self.github, "retry_at", 0) > time.time():
+                        raise RateLimitError("GitHub API rate-limit cooldown is active")
+            log("Checking stale review jobs and pending investigations")
+            for job in self.queue.summary():
+                if job["repo"] == repo and job["kind"] == "review" and job["issue"] not in open_numbers:
+                    self.queue.cancel(repo, job["issue"], "review")
+                    log(f"Checked cancellation of review jobs for non-open PR #{job['issue']}")
+            # The complete open-PR scan plus successful investigations of
+            # all eligible issues can resolve an inaccessible/closed PR
+            # target. A failed issue collection or a still-open PR leaves
+            # its target pending for the next poll.
+            if all(collected.get(key) for key in self.queue.responsibilities() if key[0] == repo):
+                observed = self.queue.observations()
+                with self.queue.db:
+                    for target in self.queue.db.execute("SELECT number FROM investigations WHERE repo=? AND kind='pull'", (repo,)).fetchall():
+                        if target[0] not in open_numbers and (repo, "pull", target[0]) not in observed:
+                            self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind='pull'", (repo, target[0]))
+            if not self.queue.db.execute("SELECT 1 FROM investigations WHERE repo=?", (repo,)).fetchone():
+                self.errors.pop(repo, None)
+            if not self.repository_allowed(repo):
+                raise RuntimeError(f"{repo}: repository is no longer monitored or accessible")
+            if self.queue.db.execute("SELECT 1 FROM investigations WHERE repo=?", (repo,)).fetchone():
+                raise RuntimeError(self.errors.get(repo, "Pending investigations could not be resolved"))
+            log(f"All pending investigations resolved; {queued} newly queued jobs")
+            LOGGER.info("Repository reconciliation %s: newly_queued=%s", repo, queued)
+            return queued
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
+            if not isinstance(error, RateLimitError):
                 self.errors[repo] = str(error)
                 LOGGER.error("Repository=%s reconciliation poll failed; work blocked: %s", repo, error)
-        if (all(self.repository_allowed(repo) and repo not in self.errors for repo in self.config["repositories"])
-                and not self.errors.get("responsibility")):
-            self.last_reconciliation = time.time()
-            with self.queue.db:
-                self.queue.set_setting("last_reconciliation", self.last_reconciliation)
-        self.next_reconciliation = time.monotonic() + self.config["reconciliation_interval"]
-        LOGGER.info(
-            "Full reconciliation in %.3fs: newly_queued=%s last_success=%s collections=%s",
-            time.monotonic() - started,
-            queued,
-            self.last_reconciliation,
-            len(collected) - before,
-        )
-        return queued
+            raise
+        finally:
+            self.phase = "idle"
+            self.reconciliation_repository = None
+            self.reconciliation_operation = None
+            self.publish_status()
 
-    def poll(self, manual: bool = False) -> None:
+    def poll(self, manual: bool = False) -> tuple[dict[tuple[str, int], bool], set[str], set[tuple[str, int]]]:
         started = time.monotonic()
         if getattr(self.github, "retry_at", 0) > time.time():
             raise RateLimitError("GitHub API rate-limit cooldown is active")
@@ -501,9 +553,6 @@ class Discovery:
         checked: set[str] = set()
         processed_pulls: set[tuple[str, int]] = set()
         queued = self.collect_pending(collected, checked, processed_pulls)
-        # Give newly discovered jobs a chance to execute before unrelated scans.
-        if not queued and started >= self.next_reconciliation and not self.errors.get("responsibility"):
-            queued += self.reconcile(collected, checked, processed_pulls)
         counts = {state: sum(job["state"] == state for job in self.queue.summary()) for state in ("queued", "waiting", "review", "failed")}
         LOGGER.info(
             "Poll completed in %.3fs: queued=%s waiting=%s review=%s failed=%s newly_queued=%s discovery_requests=%s conditional_304=%s",
@@ -524,4 +573,4 @@ class Discovery:
             self.queue.set_setting("last_poll", self.last_poll)
         self.phase = "idle"
         self.publish_status()
-
+        return collected, checked, processed_pulls

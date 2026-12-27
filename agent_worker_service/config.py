@@ -13,7 +13,6 @@ from .context import validate_agent_id, validate_identity
 class RuntimeSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     interval: int = Field(default=10, ge=1, le=86400)
-    reconciliation_interval: int = Field(default=600, ge=1, le=604800)
     repository_discovery_interval: int = Field(default=60, ge=1, le=86400)
     invitation_poll_interval: int = Field(default=60, ge=1, le=86400)
     invitation_manager_enabled: bool = False
