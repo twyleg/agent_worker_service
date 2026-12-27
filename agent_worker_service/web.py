@@ -1,4 +1,4 @@
-"""Authenticated API and server-rendered management pages."""
+"""Authenticated API and packaged management application."""
 from __future__ import annotations
 
 import base64
@@ -6,26 +6,24 @@ import binascii
 import contextlib
 import hmac
 import json
-import math
 import re
 import secrets
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Literal
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Body, Depends, FastAPI, Form, HTTPException, Query, Request, WebSocket
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPBasic, HTTPBearer
 from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
+from starlette.convertors import PathConvertor, register_url_convertor
 
 from agent_worker_service import API_VERSION, __version__
-from agent_worker_service.codex_usage import read_models, read_usage, usage_buckets
+from agent_worker_service.codex_usage import read_models, read_usage
 from agent_worker_service.config import Paths
 from agent_worker_service.context import validate_identity, validate_repo
 from agent_worker_service.live import ChangeHub
@@ -39,6 +37,15 @@ ASSETS = Path(__file__).parent / "resources"
 
 bearer = HTTPBearer(auto_error=False)
 basic = HTTPBasic(auto_error=False)
+
+
+class FrontendPath(PathConvertor):
+    # Exclude reserved prefixes during routing so API 404, 405 and redirect
+    # responses never reach browser authentication or the React entry point.
+    regex = r"(?!(?:api|static|docs|redoc|openapi\.json|actions)(?:/|$)).*"
+
+
+register_url_convertor("aws_frontend", FrontendPath())
 
 
 class Registration(BaseModel):
@@ -152,12 +159,12 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     app.state.runtime = service
     app.state.change_hub = hub
     api = APIRouter(prefix="/api/v1")
-    templates = Jinja2Templates(directory=ASSETS / "templates")
-    templates.env.filters["timestamp"] = lambda value: (
-        datetime.fromtimestamp(value, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-        if isinstance(value, (int, float)) and value > 0 else "—"
-    )
-    app.mount("/static", StaticFiles(directory=ASSETS / "static"), name="static")
+    frontend = ASSETS / "frontend"
+    app.mount("/static/assets", StaticFiles(directory=frontend / "assets"), name="static")
+
+    @app.get("/static/theme.js", include_in_schema=False)
+    def theme_script() -> FileResponse:
+        return FileResponse(frontend / "theme.js")
 
     @app.middleware("http")
     async def response_headers(request, call_next):
@@ -246,12 +253,6 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
 
     def browser(request: Request, _basic=Depends(basic)):
         return authenticate_management(request)
-
-    def browser_mutation(request: Request, token: Annotated[str, Form()], _mode=Depends(browser)):
-        if not hmac.compare_digest(token.encode(), csrf.encode()):
-            raise HTTPException(403, "CSRF token missing or invalid")
-        if mutations_blocked(paths.root):
-            raise HTTPException(409, "Service changes are paused for software activation")
 
     def registration(request: Request, _bearer=Depends(bearer)):
         scheme, value = credential(request)
@@ -442,248 +443,18 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
             return {"available": False, "error": service.redactor.text(str(error))}
         return {"available": False, "error": "Codex did not report usage limits"}
 
-    def dashboard_usage() -> dict:
-        result = usage()
-        if not result["available"]:
-            return {"usage_error": result["error"]}
-        try:
-            buckets = []
-            for bucket_id, snapshot in usage_buckets(result["usage"]).items():
-                if not snapshot:
-                    continue
-                windows = []
-                for duration, label in ((300, "5-hour"), (10080, "Weekly")):
-                    window = next((w for w in (snapshot.get("primary"), snapshot.get("secondary"))
-                                   if w and w.get("windowDurationMins") == duration), {})
-                    percent = window.get("usedPercent")
-                    if not isinstance(percent, (int, float)) or not math.isfinite(percent):
-                        percent = None
-                    reset = window.get("resetsAt")
-                    reset_time = datetime.fromtimestamp(reset, UTC) if isinstance(reset, (int, float)) else None
-                    windows.append({"label": label, "percent": percent, "reset": reset_time})
-                buckets.append({"name": snapshot.get("limitName") or bucket_id, "windows": windows})
-            return {"buckets": buckets, "usage_error": None if buckets else "Codex did not report usage limits"}
-        except (AttributeError, ValueError, TypeError, OverflowError, OSError):
-            return {"usage_error": "Codex returned invalid usage limits"}
-
+    @api.get("/models", dependencies=[Depends(management)])
     def settings_models() -> dict:
         try:
             models = [name for name in read_models(timeout=10) if public(name) == name]
             return {"models": models, "model_error": None if models else "Codex did not report available models"}
         except (RuntimeError, ValueError, OSError, TypeError, KeyError, AttributeError) as error:
-            return {"model_error": service.redactor.text(str(error))}
+            return {"models": [], "model_error": service.redactor.text(str(error))}
 
     app.include_router(api)
 
-    fragments = {
-        "dashboard.html": {"worker-summary", "activity", "recent-errors", "recent-jobs", "codex-usage"},
-        "jobs.html": {"history-table"},
-        "job.html": {"job-state", "job-transitions", "job-context"},
-        "repositories.html": {"repository-table"},
-        "settings.html": {"settings-desired", "settings-effective", "software-update", "invitation-table"},
-    }
-
-    def render(request: Request, template: str, **data) -> Response:
-        fragment = request.headers.get("X-Live-Fragment")
-        if fragment:
-            if fragment not in fragments.get(template, set()):
-                raise HTTPException(404, "Unknown page fragment")
-            template = f"{fragment}.html"
-        response = templates.TemplateResponse(request, template, {
-            "version": __version__, "csrf": csrf, **data,
-        })
-        response.headers["Cache-Control"] = "no-store"
-        return response
-
-    def redirect(request: Request, path: str) -> Response:
-        if request.headers.get("X-Live-Action") == "1":
-            return Response(status_code=204)
-        return RedirectResponse(path, status_code=303)
-
-    @app.get("/", response_class=HTMLResponse, dependencies=[Depends(browser)])
-    def dashboard(request: Request) -> Response:
-        fragment = request.headers.get("X-Live-Fragment")
-        if fragment == "codex-usage":
-            return render(request, "dashboard.html", **dashboard_usage())
-        if fragment == "recent-jobs":
-            return render(request, "dashboard.html", history=jobs(offset=0, limit=8))
-        data = {"status": service.status(), "repos": repositories(), "last_discovery": service.inventory.last_discovery(),
-                "allow_unrestricted": service.identity.allow_unrestricted}
-        if not request.headers.get("X-Live-Fragment"):
-            data["history"] = jobs(offset=0, limit=8)
-        return render(request, "dashboard.html", **data)
-
-    @app.get("/jobs", response_class=HTMLResponse, dependencies=[Depends(browser)])
-    def history(request: Request, state: str | None = None, repo: str | None = None, offset: int = Query(0, ge=0)):
-        return render(request, "jobs.html", history=jobs(state=state or None, repo=repo or None, offset=offset, limit=30),
-                      filters={"state": state or "", "repo": repo or ""})
-
-    @app.get("/jobs/{job_id}", response_class=HTMLResponse, dependencies=[Depends(browser)])
-    def job_details(request: Request, job_id: int) -> Response:
-        data = {"job": job(job_id)}
-        if not request.headers.get("X-Live-Fragment"):
-            data["log"] = logs(job_id, 65536)["log"]
-        return render(request, "job.html", **data)
-
-    @app.get("/repositories", response_class=HTMLResponse, dependencies=[Depends(browser)])
-    def repo_page(request: Request, search: str = "", status: str = "all") -> Response:
-        repos = [row for row in repositories() if search.lower() in row["name"].lower()]
-        if status == "monitored":
-            repos = [row for row in repos if row["state"] == "ready" and not row["blacklisted"]]
-        elif status == "blacklisted":
-            repos = [row for row in repos if row["blacklisted"]]
-        elif status in ("insufficient", "inaccessible", "blocked"):
-            repos = [row for row in repos if row["state"] == status]
-        data = {"repos": repos, "last_discovery": service.inventory.last_discovery(),
-                "search": search, "filter_status": status, "allow_unrestricted": service.identity.allow_unrestricted,
-                "status": service.status()}
-        if not request.headers.get("X-Live-Fragment"):
-            data["config"] = configuration()
-        return render(request, "repositories.html", **data)
-
-    @app.get("/settings", response_class=HTMLResponse, dependencies=[Depends(browser)])
-    def settings(request: Request, source: RefSource | None = None, selected: str | None = Query(None, max_length=1065)) -> Response:
-        fragment = request.headers.get("X-Live-Fragment")
-        if fragment == "software-update":
-            return render(request, "settings.html", software=software_status(), source=source)
-        catalog = settings_models() if fragment in (None, "settings-desired") else {}
-        update_data = {}
-        if fragment is None:
-            update_data = {"software": software_status(), "source": source, "refs": [], "selected": None}
-            if source:
-                try:
-                    update_data["refs"] = software_refs(source)
-                    if selected:
-                        sha, _, ref = selected.partition(":")
-                        match = {"ref": ref, "sha": sha}
-                        if match not in update_data["refs"]:
-                            raise ValueError("The selected ref moved. Select its current commit and confirm again.")
-                        update_data["selected"] = match
-                except (ValueError, UpdateError) as error:
-                    update_data["ref_error"] = service.redactor.text(str(error))
-        return render(request, "settings.html", config=configuration(),
-                      invitations=public(service.inventory.invitations()), trusted=public(service.inventory.trusted()),
-                      **catalog, **update_data)
-
-    @app.post("/actions/software/install", dependencies=[Depends(browser_mutation)])
-    def browser_software_install(request: Request, source: Annotated[RefSource, Form()],
-                                 ref: Annotated[str, Form(max_length=1024)], sha: Annotated[str, Form(max_length=40)],
-                                 confirmed: Annotated[bool, Form()] = False) -> Response:
-        software_install(SoftwareInstall(source=source, ref=ref, sha=sha, confirmed=confirmed))
-        return redirect(request, "/settings")
-
-    @app.post("/actions/software/rollback", dependencies=[Depends(browser_mutation)])
-    def browser_software_rollback(request: Request, selection: Annotated[str, Form(max_length=64)],
-                                  confirmed: Annotated[bool, Form()] = False) -> Response:
-        software_rollback(SoftwareRollback(selection=selection, confirmed=confirmed))
-        return redirect(request, "/settings")
-
-    @app.post("/actions/poll", dependencies=[Depends(browser_mutation)])
-    def browser_poll(request: Request) -> Response:
-        service.request_poll()
-        return redirect(request, "/")
-
-    @app.post("/actions/pause", dependencies=[Depends(browser_mutation)])
-    def browser_pause(request: Request, paused: Annotated[bool, Form()]) -> Response:
-        service.pause(paused)
-        return redirect(request, "/")
-
-    @app.post("/actions/retry/{job_id}", dependencies=[Depends(browser_mutation)])
-    def browser_retry(request: Request, job_id: int) -> Response:
-        service.retry(job_id)
-        return redirect(request, f"/jobs/{job_id}")
-
-    @app.post("/actions/add-repository", response_class=HTMLResponse, dependencies=[Depends(browser_mutation)])
-    def browser_add_repository(request: Request, repository: Annotated[str, Form()] = "") -> Response:
-        try:
-            service.register(repository)
-        except ValueError as error:
-            if request.headers.get("X-Live-Action") == "1":
-                raise
-            response = render(request, "repositories.html", repos=repositories(), config=configuration(),
-                              error=service.redactor.text(str(error)))
-            response.status_code = 422
-            return response
-        return redirect(request, "/repositories")
-
-    @app.post("/actions/remove/{owner}/{repo}", dependencies=[Depends(browser_mutation)])
-    def browser_remove(request: Request, owner: str, repo: str) -> Response:
-        service.remove(f"{owner}/{repo}")
-        return redirect(request, "/repositories")
-
-    @app.post("/actions/reconcile/{identifier}", dependencies=[Depends(browser_mutation)])
-    def browser_reconcile(request: Request, identifier: int) -> Response:
-        service.request_reconciliation(identifier)
-        return redirect(request, "/repositories")
-
-    @app.post("/actions/repository-refresh", dependencies=[Depends(browser_mutation)])
-    def browser_repository_refresh(request: Request) -> Response:
-        service.request_repository_refresh()
-        return redirect(request, "/repositories")
-
-    @app.post("/actions/monitoring/{owner}/{repo}", dependencies=[Depends(browser_mutation)])
-    def browser_monitoring(request: Request, owner: str, repo: str, enabled: Annotated[bool, Form()]) -> Response:
-        service.set_monitoring(f"{owner}/{repo}", enabled)
-        return redirect(request, "/repositories")
-
-    @app.post("/actions/repository-execution/{owner}/{repo}", dependencies=[Depends(browser_mutation)])
-    def browser_execution(request: Request, owner: str, repo: str, enabled: Annotated[bool, Form()]) -> Response:
-        service.set_unrestricted(f"{owner}/{repo}", enabled)
-        return redirect(request, "/repositories")
-
-    @app.post("/actions/monitoring-id/{identifier}", dependencies=[Depends(browser_mutation)])
-    def browser_monitoring_id(request: Request, identifier: int, enabled: Annotated[bool, Form()]) -> Response:
-        service.set_monitoring(identifier, enabled)
-        return redirect(request, "/repositories")
-
-    @app.post("/actions/repository-execution-id/{identifier}", dependencies=[Depends(browser_mutation)])
-    def browser_execution_id(request: Request, identifier: int, enabled: Annotated[bool, Form()]) -> Response:
-        service.set_unrestricted(identifier, enabled)
-        return redirect(request, "/repositories")
-
-    @app.post("/actions/invitations/refresh", dependencies=[Depends(browser_mutation)])
-    def browser_invitation_refresh(request: Request) -> Response:
-        service.request_invitation_refresh()
-        return redirect(request, "/settings")
-
-    @app.post("/actions/invitations/{identifier}/decision", dependencies=[Depends(browser_mutation)])
-    def browser_invitation_decision(request: Request, identifier: int, accept: Annotated[bool, Form()],
-                                    confirmed: Annotated[bool, Form()] = False) -> Response:
-        service.process_invitation(identifier, accept, confirmed)
-        return redirect(request, "/settings")
-
-    @app.post("/actions/trusted-inviters", dependencies=[Depends(browser_mutation)])
-    def browser_trust_inviter(request: Request, login: Annotated[str, Form()], expected_id: Annotated[int | None, Form()] = None) -> Response:
-        service.trust_inviter(login, expected_id)
-        return redirect(request, "/settings")
-
-    @app.post("/actions/trusted-inviters/{identifier}/remove", dependencies=[Depends(browser_mutation)])
-    def browser_untrust_inviter(request: Request, identifier: int) -> Response:
-        service.untrust_inviter(identifier)
-        return redirect(request, "/settings")
-
-    @app.post("/actions/settings/model", dependencies=[Depends(browser_mutation)])
-    def browser_model(request: Request, model: Annotated[str, Form(max_length=200)] = "") -> Response:
-        service.patch({"model": model or None})
-        return redirect(request, "/settings")
-
-    @app.post("/actions/settings", dependencies=[Depends(browser_mutation)])
-    def browser_settings(request: Request, interval: Annotated[int, Form()],
-                         notification_overlap: Annotated[int, Form()], agent_id: Annotated[str, Form()] = "",
-                         model: Annotated[str, Form()] = "", reasoning_effort: Annotated[str, Form()] = "",
-                         repository_discovery_interval: Annotated[int | None, Form()] = None,
-                         invitation_poll_interval: Annotated[int | None, Form()] = None,
-                         invitation_manager_enabled: Annotated[bool, Form()] = False,
-                         auto_accept_enabled: Annotated[bool, Form()] = False) -> Response:
-        changes = dict(interval=interval, notification_overlap=notification_overlap,
-                       agent_id=agent_id or None, model=model or None, reasoning_effort=reasoning_effort or None)
-        if repository_discovery_interval is not None:
-            changes["repository_discovery_interval"] = repository_discovery_interval
-        if invitation_poll_interval is not None:
-            changes.update(invitation_poll_interval=invitation_poll_interval,
-                           invitation_manager_enabled=invitation_manager_enabled,
-                           auto_accept_enabled=auto_accept_enabled)
-        service.patch(changes)
-        return redirect(request, "/settings")
+    @app.get("/{path:aws_frontend}", include_in_schema=False, dependencies=[Depends(browser)])
+    def frontend_page(path: str) -> FileResponse:
+        return FileResponse(frontend / "index.html")
 
     return app

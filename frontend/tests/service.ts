@@ -1,0 +1,141 @@
+import { expect, type Page, type WebSocketRoute } from '@playwright/test'
+import { resolve } from 'node:path'
+
+const bundle = resolve('../agent_worker_service/resources/frontend')
+export const sha = 'a'.repeat(40)
+export async function service(page: Page) {
+  const sockets: WebSocketRoute[] = []
+  const reads: string[] = []
+  const writes: { path: string; body: unknown }[] = []
+  const desired = {
+    interval: 10,
+    notification_overlap: 60,
+    model: null,
+    reasoning_effort: null,
+    agent_id: null,
+    repository_discovery_interval: 60,
+    invitation_poll_interval: 60,
+    invitation_manager_enabled: false,
+    auto_accept_enabled: false,
+  }
+  const config = {
+    desired,
+    effective: { ...desired },
+    pending: false,
+    identity: { manager: 'manager', developer: 'bot', allow_unrestricted: false },
+  }
+  const status = {
+    paused: false,
+    phase: 'idle',
+    running: true,
+    queue: { queued: 1 },
+    errors: {},
+    recent_errors: [],
+    reconciliation: { pending: [] },
+    rate_limit: { remaining: 40, limit: 50, reset: 1800000000 },
+  }
+  const repo = {
+    name: 'example/project',
+    github_id: 7,
+    blacklisted: 0,
+    state: 'ready',
+    permissions: { push: true },
+    reconciliation_status: 'never',
+    reconciliation_log: '',
+  }
+  const job = {
+    id: 1,
+    title: '<script>unsafe</script>',
+    issue: 9,
+    repo: repo.name,
+    issue_url: 'https://github.com/example/project/issues/9',
+    kind: 'issue',
+    state: 'queued',
+    context: { comments: [{ body: '<img src=x>' }] },
+    transitions: [],
+    retryable: false,
+  }
+  const software = {
+    running: { version: '1.0' },
+    available: true,
+    install_available: true,
+    rollback_available: true,
+    previous: { slot: 'b', selection: 'previous', version: '0.9' },
+    transaction: { stage: 'succeeded' },
+  }
+  const state = {
+    status,
+    config,
+    job,
+    repo,
+    software,
+    total: 32,
+    log: 'first\n'.repeat(200),
+    cursor: '1',
+    more: false,
+  }
+  await page.routeWebSocket('**/api/v1/ws', (socket) => {
+    sockets.push(socket)
+    socket.send(JSON.stringify({ types: ['sync'] }))
+  })
+  await page.route('**/*', async (route) => {
+    const req = route.request()
+    const url = new URL(req.url())
+    if (url.origin !== 'http://localhost:8765') return route.abort()
+    if (url.pathname.startsWith('/static/'))
+      return route.fulfill({ path: resolve(bundle, url.pathname.slice(8)) })
+    if (!url.pathname.startsWith('/api/v1/'))
+      return route.fulfill({ path: resolve(bundle, 'index.html') })
+    const path = url.pathname.slice(8)
+    if (req.method() !== 'GET') {
+      expect(req.headers()['x-csrf-token']).toBe('current-token')
+      const body = req.postDataJSON()
+      writes.push({ path, body })
+      if (path === 'worker') status.paused = body.paused
+      if (path === 'config') {
+        Object.assign(desired, body)
+        config.pending = true
+      }
+      if (path.endsWith('/monitoring')) repo.blacklisted = body.enabled ? 0 : 1
+      return route.fulfill({ json: path === 'config' ? config : {} })
+    }
+    reads.push(path + url.search)
+    const responses: Record<string, unknown> = {
+      session: { csrf: 'current-token' },
+      version: { version: '1.0' },
+      status,
+      config,
+      software,
+      'software/refs': [
+        { ref: 'dev', sha },
+        { ref: 'main', sha: 'b'.repeat(40) },
+      ],
+      repositories: [repo],
+      jobs: {
+        items: state.total ? [job] : [],
+        offset: Number(url.searchParams.get('offset')),
+        limit: 30,
+        total: state.total,
+      },
+      'jobs/1': job,
+      'jobs/1/logs/stream': {
+        log: state.log,
+        more: state.more,
+        cursor: state.cursor,
+        reset: !url.searchParams.get('cursor'),
+      },
+      usage: { usage: { rateLimits: { primary: { usedPercent: 42, windowDurationMins: 300 } } } },
+      models: { models: ['model-a'] },
+      invitations: { trusted: [], invitations: [] },
+    }
+    if (!(path in responses)) return route.fulfill({ status: 404, json: { detail: 'Job not found' } })
+    return route.fulfill({ json: responses[path] })
+  })
+  return {
+    state,
+    reads,
+    writes,
+    sockets,
+    send: (...types: string[]) => sockets.at(-1)!.send(JSON.stringify({ types })),
+  }
+}

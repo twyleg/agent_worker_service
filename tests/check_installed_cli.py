@@ -39,19 +39,13 @@ def main() -> None:
 
         package = files("agent_worker_service")
         for asset in (
-            "templates/base.html", "templates/dashboard.html", "templates/jobs.html",
-            "templates/job.html", "templates/repositories.html", "templates/settings.html",
-            "templates/job_table.html", "static/style.css", "static/live.js",
-            "templates/activity.html", "templates/recent-jobs.html",
-            "templates/worker-summary.html", "templates/recent-errors.html",
-            "templates/codex-usage.html", "templates/codex-model.html",
-            "templates/job-state.html", "templates/job-transitions.html", "templates/job-context.html",
-            "templates/history-table.html", "templates/repository-table.html",
-            "templates/settings-desired.html", "templates/settings-effective.html", "templates/software-update.html",
-            "templates/invitation-table.html",
+            "frontend/index.html", "frontend/theme.js",
             "systemd/agent-worker-service.service",
         ):
             assert package.joinpath("resources", asset).is_file(), asset
+        assets = package.joinpath("resources/frontend/assets")
+        extensions = {Path(item.name).suffix for item in assets.iterdir()}
+        assert {".js", ".css", ".woff", ".woff2"} <= extensions
         # Exercise the standalone helper resource under an isolated interpreter.
         helper = package.joinpath("managed_update.py")
         assert helper.is_file()
