@@ -3,8 +3,9 @@ import { Link } from 'react-router-dom'
 import { useResource, invalidate, useHeartbeat } from '../api/live'
 import type { ActivitySnapshot, Details, History, Job, Status, Usage, Repository } from '../api/types'
 import { Heading, Action, Feedback, stamp, Elapsed } from '../components/Common'
-import { JobTable } from './Jobs'
 import { RunningTime } from '../components/Activity'
+import { JobTable } from './Jobs'
+import { ResourceUsagePanel } from './ResourceUsage'
 
 const phases = {
   starting: '▶︎',
@@ -308,6 +309,7 @@ export function Dashboard() {
           activeJob={history.data?.items.find((job) => job.id === s.active_job)}
         />
       )}
+      <ResourceUsagePanel />
       <CodexUsage />
       <section className="card">
         <h2>Recent errors</h2>

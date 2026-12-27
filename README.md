@@ -355,9 +355,13 @@ Current activity includes the CLI version, process uptime, last connection
 error and active thread and turn IDs. Starting, restarting or incompatible
 connections leave queued execution jobs waiting for a usable App Server.
 Publication of already validated results can continue independently.
-It also retrieves the Codex service account's 5-hour and weekly usage limits
-on load and every minute, showing used percentages and reset times in the
-browser's local time zone. Unreported limits are marked unavailable.
+
+The Resource usage panel shows CPU utilization across all logical CPUs, used
+memory and swap, and disk usage for the filesystem that contains the service
+directory. It refreshes every five seconds while the dashboard is open.
+The dashboard also retrieves the Codex service account's 5-hour and weekly usage
+limits on load and every minute, showing used percentages and reset times in
+the browser's local time zone. Unreported limits are marked unavailable.
 Settings groups configuration into General, Codex, GitHub and Software Update.
 General shows read-only identity and editable worker settings. GitHub groups
 discovery, trusted inviters and invitations. Monitoring and manual reconciliation
@@ -670,6 +674,13 @@ runtime configuration field at startup. API clients must omit
 The service uses a heartbeat and independent SQLite read connections while
 the execution thread is blocked, so status, history and logs stay available.
 
+The management-only `GET /api/v1/resource-usage` endpoint returns
+`cpu_percent` (0–100) and `memory`, `swap` and `disk` objects with
+`used_bytes` and `total_bytes`. CPU usage is measured over a short sample.
+Memory usage is total minus Linux's estimate of available memory. An
+unavailable reading is `null`. When no swap is configured, both swap counts
+are zero.
+
 ### Live updates and WebSocket API
 
 The packaged React and TypeScript application uses React Router and one shared
@@ -834,7 +845,7 @@ Use a trusted test repository and the same management login on multiple pages.
 5. Stop and restart the service. Observe the disconnected and connected
    indicators, refreshed state and a successful management action after restart.
 6. Leave an idle dashboard open with developer tools recording network traffic.
-   Only the Codex usage snapshot should refresh each minute while idle.
+   Resource usage should refresh every five seconds and Codex usage every minute.
    Heartbeat notifications use the socket, and actual polling or job changes
    can trigger REST requests.
 7. Repeat through an HTTPS proxy. Confirm `wss://`, authenticated live updates

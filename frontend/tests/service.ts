@@ -1,6 +1,6 @@
 import { expect, type Page, type WebSocketRoute } from '@playwright/test'
 import { resolve } from 'node:path'
-import type { ActivitySnapshot, ChangeSet, ExecutionAttempt } from '../src/api/types'
+import type { ActivitySnapshot, ChangeSet, ExecutionAttempt, ResourceUsage } from '../src/api/types'
 
 const bundle = resolve('../agent_worker_service/resources/frontend')
 export const sha = 'a'.repeat(40)
@@ -74,12 +74,19 @@ export async function service(page: Page) {
     previous: { slot: 'b', selection: 'previous', version: '0.9' },
     transaction: { stage: 'succeeded' },
   }
+  const resourceUsage: ResourceUsage = {
+    cpu_percent: 25,
+    memory: { used_bytes: 2 * 1024 ** 3, total_bytes: 8 * 1024 ** 3 },
+    swap: { used_bytes: 0, total_bytes: 0 },
+    disk: { used_bytes: 40 * 1024 ** 3, total_bytes: 100 * 1024 ** 3 },
+  }
   const state = {
     status,
     config,
     job,
     repo,
     software,
+    resourceUsage,
     total: 32,
     log: 'first\n'.repeat(200),
     cursor: '1',
@@ -170,6 +177,7 @@ export async function service(page: Page) {
         reset: !url.searchParams.get('cursor'),
       },
       usage: { usage: { rateLimits: { primary: { usedPercent: 42, windowDurationMins: 300 } } } },
+      'resource-usage': state.resourceUsage,
       models: { models: ['model-a'] },
       invitations: { trusted: [], invitations: [] },
     }

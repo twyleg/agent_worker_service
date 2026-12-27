@@ -38,6 +38,33 @@ test('dashboard, worker controls, themes and navigation', async ({ page }) => {
   await page.getByLabel('Theme').selectOption('dark')
   await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'dark')
 })
+test('resource usage refreshes only while the dashboard is open', async ({ page }) => {
+  const { state, reads } = await service(page)
+  await page.clock.install()
+  await page.goto('/')
+  const resources = page.getByRole('region', { name: 'Resource usage' })
+  await expect(resources.getByRole('progressbar', { name: 'CPU usage' })).toHaveAttribute('value', '25')
+  await expect(resources.getByText('2 GiB of 8 GiB')).toBeVisible()
+  await expect(resources.getByText('No swap configured')).toBeVisible()
+  await expect(resources.getByRole('progressbar', { name: 'Service disk usage' })).toHaveAttribute(
+    'value',
+    '40',
+  )
+
+  state.resourceUsage.cpu_percent = 0
+  state.resourceUsage.swap = { used_bytes: 256 * 1024 ** 2, total_bytes: 512 * 1024 ** 2 }
+  state.resourceUsage.disk = null
+  await page.clock.runFor(5100)
+  await expect(resources.getByRole('progressbar', { name: 'CPU usage' })).toHaveAttribute('value', '0')
+  await expect(resources.getByText('256 MiB of 512 MiB')).toBeVisible()
+  await expect(resources.getByText('Unavailable')).toBeVisible()
+
+  await page.getByRole('link', { name: 'Job history' }).click()
+  await expect(resources).toHaveCount(0)
+  const count = reads.filter((path) => path === 'resource-usage').length
+  await page.clock.runFor(10000)
+  expect(reads.filter((path) => path === 'resource-usage')).toHaveLength(count)
+})
 test('history follows URL and coalesces changes without resetting filters', async ({ page }) => {
   const { state, reads, send } = await service(page)
   await page.goto('/jobs')

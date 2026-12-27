@@ -31,6 +31,7 @@ from agent_worker_service.context import validate_identity, validate_repo
 from agent_worker_service.live import ChangeHub
 from agent_worker_service.log_stream import read_log
 from agent_worker_service.managed_update import UpdateError, mutations_blocked
+from agent_worker_service.resource_usage import ResourceUsage, read_resource_usage
 from agent_worker_service.runtime import Runtime
 from agent_worker_service.software import RefSource, SoftwareUpdates, available_refs
 from agent_worker_service.store import Conflict, Missing
@@ -314,6 +315,10 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     @api.get("/status", dependencies=[Depends(management)])
     def status():
         return service.status()
+
+    @api.get("/resource-usage", dependencies=[Depends(management)])
+    def resource_usage() -> ResourceUsage:
+        return read_resource_usage(paths.root)
 
     @api.get("/jobs", dependencies=[Depends(management)])
     def jobs(state: str | None = None, repo: str | None = None, kind: Literal["issue", "review"] | None = None,

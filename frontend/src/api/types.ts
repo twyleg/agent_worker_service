@@ -88,6 +88,16 @@ export interface Usage {
   error?: string
   usage?: { rateLimits?: Bucket; rateLimitsByLimitId?: Record<string, Bucket> }
 }
+export interface CapacityUsage {
+  used_bytes: number
+  total_bytes: number
+}
+export interface ResourceUsage {
+  cpu_percent: number | null
+  memory: CapacityUsage | null
+  swap: CapacityUsage | null
+  disk: CapacityUsage | null
+}
 export interface Job {
   id: number
   repo: string
