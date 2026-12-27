@@ -134,8 +134,10 @@ def test_live_codex_log_is_redacted_and_completion_updates_job(
                 receive(socket, "job.log.changed", job_id=job_id)
                 assert state(client, "running")
                 path = f"/api/v1/jobs/{job_id}/logs/stream"
-                log = client.get(path, headers=AUTH).json()
-                assert "[redacted]" in log["log"]
+                def redacted_log():
+                    log = client.get(path, headers=AUTH).json()
+                    return log if "[redacted]" in log["log"] else None
+                log = wait_for(redacted_log)
                 assert MACHINE not in log["log"] and MANAGEMENT not in log["log"]
                 assert client.get(path, headers=AUTH, params={"cursor": log["cursor"]}).json()["log"] == ""
                 assert client.get(path).status_code == 401
@@ -147,8 +149,9 @@ def test_live_codex_log_is_redacted_and_completion_updates_job(
                 finished = wait_for(lambda: state(client, "review"))
                 assert finished["pull_url"]
                 delta = client.get(path, headers=AUTH, params={"cursor": log["cursor"]}).json()
-                assert delta["log"].endswith("Final [redacted]")
-                assert '"type": "turn.completed"' in delta["log"]
+                assert "Final [redacted]" in delta["log"]
+                assert '"method": "turn/completed"' in delta["log"]
+                assert '"status": "completed"' in delta["log"]
         finally:
             gate.touch()
 

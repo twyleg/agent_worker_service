@@ -261,14 +261,17 @@ def test_inline_findings_use_changed_lines_and_preserve_unanchored_findings() ->
 
 
 def test_codex_review_runs_read_only_and_returns_structured_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def execute(args: list[str], **kwargs: Any) -> int:
-        assert args[:6] == ["codex", "--sandbox", "read-only", "--ask-for-approval", "never", "exec"]
-        assert "Do not edit files" in kwargs["input"]
-        assert "git diff BASE_SHA...HEAD_SHA" in kwargs["input"]
-        Path(args[args.index("--output-last-message") + 1]).write_text(json.dumps(result()))
-        return 0
+    from agent_worker_service import executor
 
-    monkeypatch.setattr(review, "run_process", execute)
+    def execute(workdir, task, directory, prompt, schema, validate, **kwargs):
+        assert kwargs["sandbox"] == "read-only"
+        assert "Do not edit files" in prompt
+        assert "git diff BASE_SHA...HEAD_SHA" in prompt
+        assert schema == review.SCHEMA
+        validate(result())
+        return result()
+
+    monkeypatch.setattr(executor, "execute_conversation", execute)
     assert review.run_review(tmp_path, {"head_sha": "a" * 40, "base_sha": "b" * 40}, tmp_path / "run")["findings"]
 
 

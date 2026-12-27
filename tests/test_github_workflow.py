@@ -419,20 +419,18 @@ def test_protection_removed_during_turn_blocks_publication(environment: Any, loc
 
 
 def test_codex_runs_with_structured_output_and_logs(environment: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def execute(args: list[str], **kwargs: Any) -> int:
-        assert args[:6] == ["codex", "--sandbox", "danger-full-access", "--ask-for-approval", "never", "exec"]
-        assert "--json" in args and "--output-schema" in args and args[-1] == "-"
-        assert "Do not use GitHub" in kwargs["input"]
-        assert kwargs["timeout"] == 7200
-        answer = Path(args[args.index("--output-last-message") + 1])
-        answer.write_text(json.dumps({"status": "waiting", "title": "Question", "message": "Please clarify"}))
-        return 0
+    def execute(workdir, task, directory, prompt, schema, validate, **kwargs):
+        assert workdir == tmp_path
+        assert kwargs["sandbox"] == "danger-full-access"
+        assert "Do not use GitHub" in prompt
+        assert schema == executor.RESULT_SCHEMA
+        result = {"status": "waiting", "title": "Question", "message": "Please clarify"}
+        validate(result)
+        return result
 
-    monkeypatch.setattr(executor, "account_snapshot", lambda: None)
-    monkeypatch.setattr(executor, "run_process", execute)
+    monkeypatch.setattr(executor, "execute_conversation", execute)
     result = executor.run_codex(tmp_path, {"issue": "Test"}, tmp_path / "run", "manager")
     assert result["status"] == "waiting"
-    assert (tmp_path / "run/codex.log").exists()
 
 
 def test_guest_checks_protected_flag_without_administration_access(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:

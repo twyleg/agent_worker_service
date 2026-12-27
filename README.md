@@ -8,7 +8,7 @@ a separate message broker or a production Node.js installation.
 
 ## Install and initialize
 
-Requirements are Python 3.11+, Git, pipx and the Codex CLI installed and
+Requirements are Python 3.11+, Git, pipx and Codex CLI 0.180.0 or newer installed and
 authenticated as the Linux account that will run the service. Check
 `git --version`, `codex --version` and `codex login status` on that machine.
 
@@ -43,7 +43,11 @@ passing `--home /absolute/path` before the subcommand. It contains
   inventory, blacklist, invitation history and trust identities, job history and transitions, assignments, notifications,
   investigations and polling state.
 - `state/worker.lock` with the exclusive process lock.
-- `state/runs/JOB_ID/` with the structured result, private task context and Codex log.
+- `state/runs/JOB_ID/` with the validated structured result, redacted Codex log,
+  execution telemetry and `codex-session.json` recording thread/turn request intent and IDs.
+- `state/codex-conversations/` with private per-conversation mappings, checkout
+  compatibility information and discussion version hashes. Codex stores the
+  actual conversation history in its normal persistent `CODEX_HOME`.
 - `checkouts/@REPOSITORY_ID/` with per-issue development branches and separate detached review checkouts. Migrated checkouts retain their existing paths.
 - `logs/workflow.log` with redacted rotating service logs.
 
@@ -185,10 +189,10 @@ fingerprint remains legitimate pending work. Previously processed notifications
 and local job history remain in SQLite. New monitoring and re-enabling use
 this same baseline.
 
-The schema and invitation authorization change advance managed state
-compatibility to generation 2. A generation 1 managed A/B installation must
-be stopped and upgraded offline, with a consistent backup of its state
-directory and checkout data. Record the current service home, listener and
+The inventory schema migration introduced managed state generation 2.
+Persistent Codex execution advances the recovery contract to generation 3.
+A generation 1 or 2 managed A/B installation must be stopped and upgraded
+offline, with a consistent backup of its state directory and checkout data. Record the current service home, listener and
 enablement, then uninstall the old managed integration using its existing
 `systemd uninstall` command (this stops the service and preserves its data).
 After backing up the private data directory, install the new wheel using
@@ -196,8 +200,15 @@ After backing up the private data directory, install the new wheel using
 home and listener options. Restore the desired enablement and start the service;
 do not reinitialize the credentials. The existing managed updater intentionally
 rejects cross-generation activation and rollback. Restart the upgraded service
-against the existing data directory to perform the migration. Future managed
-updates within generation 2 can use the normal update procedure.
+against the existing data directory to perform any legacy inventory migration.
+Generation 2 databases require no SQLite schema change for Codex execution.
+The new fields are added lazily to the existing execution JSON, and the
+conversation mappings and journals are created on demand. A generation 2
+executor cannot reconcile an uncertain App Server turn, so the existing A/B
+compatibility check rejects activation or rollback across this boundary.
+Subsequent managed updates within generation 3 can use the normal procedure.
+Back up the service's persistent Codex history as well as AWS state when moving
+to a new host. Retain the existing Codex authentication and configuration.
 
 The legacy registration endpoints and `verify --service-url` remain available
 for existing clients as inventory refresh requests. Registration does not grant
@@ -338,7 +349,11 @@ fixed state icons, with labels on hover. The Active jobs card links to the
 currently executing job when present. The dashboard also shows pending pause,
 job counts, repository status and errors. The last/next poll, heartbeat and
 rate-limit cooldown appear in the collapsed-by-default Current activity panel
-below Recent jobs.
+below Recent jobs. The Worker card shows the Codex App Server connection state.
+Current activity includes the CLI version, process uptime, last connection
+error and active thread and turn IDs. Starting, restarting or incompatible
+connections leave queued execution jobs waiting for a usable App Server.
+Publication of already validated results can continue independently.
 It also retrieves the Codex service account's 5-hour and weekly usage limits
 on load and every minute, showing used percentages and reset times in the
 browser's local time zone. Unreported limits are marked unavailable.
@@ -375,10 +390,12 @@ a label, the service setting applies, or the Codex default if it is unset.
 The worker reads current issue labels when starting each new job and stores the
 resolved configuration with the job. A label change alone does not queue work.
 To change the next turn, edit or remove the labels and write a manager comment
-(or submit PR feedback). Running jobs retain their selected options. Each turn
-uses a fresh Codex invocation with the complete conversation and existing
-checkout, including follow-up turns. The global Codex configuration is untouched.
-Standalone PR review requests continue to use service settings.
+(or submit PR feedback). Running jobs retain their selected options. Each job
+uses an App Server turn with explicit model and effort overrides. Follow-ups
+resume compatible stored threads and send the current GitHub metadata plus
+new or changed discussion. The global Codex configuration is untouched.
+Independent PR reviews resolve the current PR labels and service defaults in
+their own read-only conversation.
 
 Available models and effort combinations depend on the installed Codex CLI
 and authenticated account. The worker checks the local app-server model catalog
@@ -392,24 +409,113 @@ Adjust or remove the labels and write a new manager comment to try again.
 ```mermaid
 flowchart TD
     Claim[Claim issue job from monitored inventory] --> Refresh[Refresh issue and eligibility]
-    Refresh --> Resolve[Resolve current labels and defaults]
-    Resolve --> Validate{Configuration valid?}
+    Refresh --> Resolve[Resolve current labels and service defaults]
+    Resolve --> Prepare[Prepare checkout]
+    Prepare --> Validate{Configuration valid?}
     Validate -->|No| Reject[Record failed job and publish error]
-    Validate -->|Yes| Execute[Invoke Codex with job options]
+    Validate -->|Yes| Defaults[Resolve current Codex defaults]
+    Defaults --> Inspect{Compatible completed thread?}
+    Inspect -->|Yes| Resume[thread/read and thread/resume]
+    Inspect -->|No| Start[Record recovery reason and thread/start]
+    Resume --> Intent[Persist thread and turn intent]
+    Start --> Intent
+    Intent --> Execute[turn/start with explicit cwd, policy, model, effort and outputSchema]
+    Execute --> Events[Stream job-specific items and token usage]
     Execute -->|Configuration rejection| Reject
-    Execute -->|Result| Publish[Recheck eligibility and publish result]
+    Events --> Complete{Completed turn and valid structured result?}
+    Complete -->|No| Failure[Record failure or uncertainty and preserve checkout]
+    Complete -->|Yes| Save[Persist validated result]
+    Save --> Publish[Recheck eligibility and publish result]
     Reject --> Feedback[Manager corrects labels and comments]
     Feedback --> Claim
 ```
 
 The job details page and optional `execution.configuration` API metadata show
 requested values, their sources, and configuration errors. Unspecified CLI
-options are displayed as Codex defaults. Actual server-selected values are
-unknown when the CLI does not report them. Existing records without configuration
+options are displayed as Codex defaults. The selected model and reasoning
+effort are recorded separately for each attempt, including explicit turn
+overrides and model rerouting notifications when reported. Account catalog
+membership alone does not establish entitlement to use a model. Existing records without configuration
 metadata remain readable. Configuration stays attached to its original job,
 including during publication recovery. A final configuration failure uses the
 existing version 2 publication marker with the additional `failed` state,
 which prevents the same feedback from triggering execution again.
+
+### Persistent Codex App Server
+
+AWS directly starts one local `codex app-server` process when the service
+starts. The client initializes the stdio connection once, correlates concurrent
+JSON-RPC requests by ID, and independently dispatches notifications to the
+thread and turn associated with each job. Account, model catalog and usage
+queries share the same process while execution is active. The standalone
+usage command opens its own temporary connection outside the running service's
+process.
+
+```mermaid
+flowchart LR
+    Runtime --> Worker
+    Worker --> Queue[Persistent Queue]
+    Worker --> Executor[LocalExecutor]
+    Executor --> Conversation[ConversationExecution]
+    Conversation --> Client[CodexAppServerClient]
+    Web[Authenticated FastAPI REST] --> Client
+    Client <-->|JSON-RPC over stdio| Codex[Persistent codex app-server]
+    Codex --> Issue[Issue thread]
+    Issue --> T1[Initial turn]
+    Issue --> T2[Follow-up turn]
+    Codex --> Review[Independent PR review thread]
+    Review --> RT[Review turn]
+    Conversation --> Runs[Job journal, result, telemetry and log]
+    Worker --> GitHub[Git and GitHub publication]
+```
+
+Thread identities use GitHub repository and resource IDs when available.
+The worker checks the latest stored turn, checkout path and ancestry,
+reopening state and sandbox before resuming. Unavailable or incompatible
+threads are replaced with a fresh thread and a recorded reason. Each turn
+receives the current working directory, model, effort and approval policy.
+Codex's current defaults are read independently of earlier turn overrides,
+so removing a label restores the configured default. When a default cannot
+be resolved explicitly, a fresh thread lets Codex select it without inheriting
+an earlier override.
+
+Issue execution with repository unrestricted execution disabled uses a
+workspace-write policy restricted to the checkout, with network access and
+shared temporary write locations disabled. Independent reviews use read-only
+with network access disabled. Explicit unrestricted issue execution retains
+danger-full-access. Approval policy is always `never` and requests for
+additional permissions are declined. AWS continues to own Git and GitHub
+writes. The App Server has no external listener and is not exposed to the
+browser.
+
+Connection failures trigger bounded exponential restart backoff, up to 30
+seconds, with an initialization handshake on each reconnect. An unsupported
+CLI version or required method is reported as incompatible and stops job
+claims until the service is restarted with a supported version. There is no
+CLI execution fallback. The worker consumes execution events in order and
+streams redacted logs via the existing authenticated REST and WebSocket API.
+A completed turn must supply a valid schema-constrained final result before
+publication is possible.
+
+Before sending non-idempotent thread and turn creation requests, AWS records
+request intent in the job journal. If the connection fails or the result
+cannot be established, the job is unsuccessful. On retry the worker inspects
+available thread and turn history and only starts another turn when the earlier
+turn is known to have failed or been interrupted. An unresolved outcome,
+including a completed turn whose validated result was never saved, blocks
+re-execution of that job. Inspect the job log, journal, Codex history and
+checkout before deciding how to proceed. A new manager instruction authorizes
+a new job with the current context. Never delete the journal merely to force a
+retry. Saved validated results can still be published by the existing workflow.
+
+On SIGTERM or systemd stop, AWS prevents new claims, lets the active turn
+and its publication finish, then closes the App Server connection and reaps its
+process group before releasing the worker lease. The managed update gate
+continues to wait for active work and publication. There is no separate App
+Server systemd unit or additional authentication flow.
+
+See [Codex App Server developer notes](docs/codex-app-server.md) for protocol
+details, verification and an isolated concurrent-turn feasibility procedure.
 
 ### Issue execution comments and statistics
 
@@ -422,13 +528,17 @@ Standalone PR reviews retain their existing workflow.
 The authenticated job API includes an optional `execution` object containing
 the lifecycle marker, comment ID, publication state and individual execution
 attempts and aggregate totals. Historical jobs have a null execution object. Model and reasoning
-effort are captured at invocation time. Unspecified options are shown as
-Codex defaults. Elapsed time measures the Codex process, excluding queue time,
-account queries and publication retries. Missing measurements are unknown,
+effort, thread ID and turn ID are captured for both issue and review attempts.
+Unspecified options are shown as Codex defaults, with resolved effective
+values when available. Elapsed time measures the conversation execution,
+excluding queue time, account snapshots and publication retries. Missing measurements are unknown,
 and interrupted or incompletely measured attempts may have partial statistics.
 
-Token totals come from Codex JSON turn events. Cached input and reasoning output
-are subsets of input and output respectively. Account usage snapshots are
+Token totals come from App Server `thread/tokenUsage/updated` notifications.
+The worker subtracts the appropriate cumulative-thread baseline to obtain
+per-turn totals, including after a reconnect, and marks uncertain measurements
+partial. Cached input and reasoning output are subsets of input and output
+respectively. Account usage snapshots are
 best-effort observations before and after the invocation. Only matching quota
 windows with identical reset timestamps can be compared. The changes are
 account-wide percentage points and may include other sessions or reporting
@@ -452,7 +562,7 @@ management bearer credential (or HTTP Basic with a CSRF header for mutation).
 | --- | --- | --- |
 | GET | /health | Process health |
 | GET | /version | Package and API versions |
-| GET | /status | Phase, heartbeat, job, queue, poll schedule, settings, errors |
+| GET | /status | Phase, heartbeat, job, queue, poll schedule, settings, errors and App Server connection status |
 | GET | /jobs | Paginated history, optional state, repo, kind, offset and limit |
 | GET | /jobs/{id} | Context, GitHub links, state transitions, execution statistics and retry availability |
 | GET | /jobs/{id}/logs | Redacted Codex log tail, limit 1–65536 characters |
@@ -478,6 +588,7 @@ management bearer credential (or HTTP Basic with a CSRF header for mutation).
 | PATCH | /worker | Set paused state |
 | GET | /models | Available Codex models and any redacted discovery error |
 | GET | /usage | Codex rate limits or unavailable reason |
+| GET | /account | Codex account type and plan, without account identifiers or credentials |
 | GET | /software | Running version, active and retained installations, update prerequisites and transaction |
 | GET | /software/refs?source=tags or branches | Public upstream refs and exact commit SHAs |
 | POST | /software/install | Confirm and queue installation of a selected source, ref and SHA |
@@ -518,8 +629,8 @@ Change runtime fields `interval`,
 (positive integer seconds), `invitation_manager_enabled`, `auto_accept_enabled`
 (booleans), `agent_id`, `model` and
 `reasoning_effort` (minimal/low/medium/high/xhigh). Null clears model, effort or
-agent ID. Model/effort are passed to subsequent Codex invocations as CLI
-options. Settings are persisted, with effective settings and pending updates
+agent ID. Model/effort are resolved afresh and passed to subsequent App Server
+turns. Settings are persisted, with effective settings and pending updates
 displayed separately while a job is busy. Pausing prevents the next job claim
 while discovery can continue. Multiple poll requests coalesce. A request
 to poll issues received during Codex is handled after its turn and any rate-limit
@@ -550,7 +661,10 @@ flowchart LR
     Browser[React Router and Bootstrap] -->|Read data or submit changes| API[FastAPI REST]
     API --> Runtime
     Runtime --> Store[SQLite]
-    Runtime --> Hub[Change hub]
+    Runtime --> Client[CodexAppServerClient]
+    Client <-->|stdio JSON-RPC| Codex[Codex App Server]
+    Client -->|Connection and rate-limit changes| Hub[Change hub]
+    Runtime --> Hub
     Store -->|After commit| Hub
     Hub -->|WebSocket topics| Resources[Mounted React resources]
     Resources -->|Refresh affected data| API
@@ -576,7 +690,8 @@ through REST.
 | Event type | Meaning |
 | --- | --- |
 | `sync` | Initial connection or reconnection. Read current state. |
-| `worker.changed` | Worker phase, scheduling, errors, pause or poll request changed. |
+| `worker.changed` | Worker phase, App Server connection and active turn, scheduling, errors, pause or poll request changed. |
+| `usage.refresh` | Codex account reported a rate-limit change. |
 | `heartbeat.changed` | Heartbeat changed. `heartbeat` contains the Unix timestamp. |
 | `jobs.changed` | Job history, state, context or association changed. Optional `job_ids` narrows the change. |
 | `job.log.changed` | Redacted Codex output was flushed. Optional `log_job_ids` narrows the change. |
@@ -781,6 +896,8 @@ flowchart TD
     Launcher -.->|Atomic switch| B[Slot B pipx environment]
     A --> Home[Persistent AWS home]
     B --> Home
+    A -->|Owns process when active| Codex[Local Codex App Server]
+    B -->|Owns process when active| Codex
     Manager --> Helper[Transient update helper]
     Helper --> Record[Private transaction and operation lock]
     Helper --> A
@@ -829,8 +946,8 @@ flowchart TD
     Request[Confirm ref and SHA] --> Stage[Stage inactive installation]
     Stage --> Check{Compatible CLI and exact provenance?}
     Check -->|No| Failed[Report staging failure; keep active service]
-    Check -->|Yes| Drain[Gate new job claims; finish current publication]
-    Drain --> Stop[Graceful systemd stop and worker lease check]
+    Check -->|Yes| Drain[Gate new job claims; finish active turn and publication]
+    Drain --> Stop[Graceful systemd stop, reap App Server, check worker lease]
     Stop --> Backup[Consistent SQLite backup and activation record]
     Backup --> Switch[Atomically switch launcher]
     Switch --> Start[Start candidate with persistent gate]
@@ -862,7 +979,7 @@ cleared. The previous installation remains available until its inactive slot
 is reused for another update.
 
 Managed activation requires the same explicit startup protocol and persistent
-state generation, currently protocol `1` and state `2`. Versions predating this mechanism or
+state generation, currently protocol `1` and state `3`. Versions predating this mechanism or
 advertising a different generation are rejected before stopping AWS. The
 helper also compares the actual SQLite schema and `user_version` before and
 after candidate startup. The existing schema is initialized by `Queue` and
@@ -1054,8 +1171,11 @@ directories and the systemd unit work with this release. The inventory migration
 Managed activation requires versions that advertise the compatible startup and state contract.
 
 Tests use local HTTP servers for the real PyGithub adapter, fake GitHub representations
-for workflow tests, temporary Git repositories and a fake Codex executable.
-The end-to-end service test discovers an accessible repository and assigned issue, runs the executable, checks a responsive browser
+for workflow tests, temporary Git repositories and mock Codex App Servers. The transport tests
+exercise startup, concurrent requests, interleaved notifications, denied
+approval requests, interruption, reconnect, malformed messages and uncertain
+turn outcomes without model inference.
+The end-to-end service test discovers an accessible repository and assigned issue, starts a turn, checks a responsive browser
 and API during execution, publishes the result, restarts, recovers in a fresh
 database and processes one follow-up turn. Other coverage includes
 authentication, CSRF, admission, revocation during execution, settings,
@@ -1094,7 +1214,7 @@ The upstream GNU GPLv3 license applies to the adaptations.
 | agent_worker/guest/github_client.py | github_client.py (PyGithub API, discovery validators, pagination, rate limits, credentials) |
 | agent_worker/guest/github_review.py | github_review.py (review context, read-only runs, inline validation and markers) |
 | agent_worker/guest/git_credential.py | git_credential.py (temporary HTTPS helper using the service token file) |
-| agent_worker/guest/codex_usage.py | codex_usage.py (Codex app-server rate limit reporting) |
+| agent_worker/guest/codex_usage.py | codex_usage.py and codex_app_server.py (shared account and model queries) |
 | agent_worker/github.py | protection.py (observable machine checks and trusted manager verification) |
 | agent_worker/guest/dashboard.py, README.md | Behavior references for the React web interface and this documentation |
 

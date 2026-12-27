@@ -17,7 +17,7 @@ from .context import (
     branch_name, by_manager, collect_context, eligible_issue, fingerprint,
     issue_marker, latest_publication, parse_issue_marker, validate_poll_config,
 )
-from .executor import Executor, LocalExecutor
+from .executor import Executor, LocalExecutor, validate_result
 from .discovery import Discovery
 from .git_operations import atomic_json, command
 from .github_client import GitHub, RateLimitError
@@ -394,6 +394,7 @@ class Worker(Discovery):
         if saved_result.exists():
             LOGGER.info("Job=%s reusing completed Codex result from %s", job["id"], saved_result)
             result = self.redactor.value(json.loads(saved_result.read_text()))
+            validate_result(result)
         else:
             assert configuration is not None
             if not self.confirm_issue_eligibility(job):
@@ -406,7 +407,8 @@ class Worker(Discovery):
             authenticate(self.github, self.config)
             self.verify_repository(repo)
             try:
-                validate(configuration, path)
+                client = self.executor.client if isinstance(self.executor, LocalExecutor) else None
+                validate(configuration, path, **({"client": client} if client else {}))
             except InvalidJobConfiguration as error:
                 self.reject_configuration(job, configuration, str(error))
                 return
@@ -437,6 +439,7 @@ class Worker(Discovery):
             execution_started = time.monotonic()
             try:
                 result = self.redactor.value(self.executor.issue(path, context, directory, config))
+                validate_result(result)
                 atomic_json(saved_result, result)
                 attempt["state"] = "completed"
                 data["publication_state"] = "publication pending"
@@ -585,7 +588,8 @@ class Worker(Discovery):
             if not self.repository_allowed(repo):
                 self.queue.update(job, "cancelled")
                 return
-            current = github_review.context(self.github, self.config, repo, self.github.api(f"repos/{repo}/pulls/{number}"))
+            pull = self.github.api(f"repos/{repo}/pulls/{number}")
+            current = github_review.context(self.github, self.config, repo, pull)
             if current is None:
                 self.queue.update(job, "cancelled")
                 return
@@ -595,10 +599,51 @@ class Worker(Discovery):
                 return
             authenticate(self.github, self.config)
             self.verify_repository(repo)
-            review_task = dict(task, existing_reviews=reviews, inline_comments=self.github.items(f"repos/{repo}/pulls/{number}/comments"))
+            review_task = dict(current, existing_reviews=reviews, inline_comments=self.github.items(f"repos/{repo}/pulls/{number}/comments"))
             LOGGER.info("Review job=%s starting Codex: PR=%s#%s head=%s output=%s", job["id"], repo, number, task["head_sha"], directory / "codex.log")
-            result = self.executor.review(path, review_task, directory, self.config)
-            atomic_json(saved, result)
+            config = dict(self.config)
+            configuration = resolve(pull.get("labels", []), config)
+            data = self.queue.execution(job["id"])
+            try:
+                if self.redactor.value(configuration) != configuration:
+                    raise InvalidJobConfiguration("Configuration contains a sensitive value")
+                client = self.executor.client if isinstance(self.executor, LocalExecutor) else None
+                validate(configuration, path, **({"client": client} if client else {}))
+            except InvalidJobConfiguration as error:
+                configuration["error"] = str(error)
+                data["configuration"] = configuration
+                self.queue.save_execution(job["id"], self.redactor.value(data))
+                raise
+            for field in ("model", "reasoning_effort"):
+                config[field] = configuration[field]["value"]
+            data["configuration"] = configuration
+            attempt = {"model": config.get("model") or "Codex default",
+                       "reasoning_effort": config.get("reasoning_effort") or "Codex default",
+                       "started_at": utc_now(), "state": "running", "usage_state": "unknown"}
+            telemetry = directory / "telemetry.json"
+            telemetry.unlink(missing_ok=True)
+            data.setdefault("attempts", []).append(attempt)
+            self.queue.save_execution(job["id"], self.redactor.value(data))
+            try:
+                result = self.redactor.value(self.executor.review(path, review_task, directory, config))
+                github_review.validate_result(result)
+                atomic_json(saved, result)
+                attempt["state"] = "completed"
+                data["publication_state"] = "publication pending"
+            except InvalidJobConfiguration as error:
+                attempt["state"] = "failed"
+                configuration["error"] = str(error)
+                raise
+            except subprocess.TimeoutExpired:
+                attempt["state"] = "interrupted"
+                raise
+            except Exception:
+                attempt["state"] = "failed"
+                raise
+            finally:
+                attempt["finished_at"] = utc_now()
+                merge_measurement(attempt, telemetry)
+                self.queue.save_execution(job["id"], self.redactor.value(data))
         if self.git("git", "status", "--porcelain", cwd=path) or self.git("git", "rev-parse", "HEAD", cwd=path) != task["head_sha"]:
             raise RuntimeError("Review changed the checkout; refusing publication")
         if not self.repository_allowed(repo):
@@ -625,4 +670,3 @@ class Worker(Discovery):
         self.queue.update(job, "reviewed")
         with self.queue.db:
             self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind='pull'", (repo, number))
-

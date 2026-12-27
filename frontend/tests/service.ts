@@ -27,6 +27,13 @@ export async function service(page: Page) {
   const status = {
     paused: false,
     phase: 'idle',
+    app_server: {
+      state: 'starting',
+      version: '0.180.0',
+      last_error: '',
+      uptime_seconds: 10,
+      active_turns: [] as { thread_id: string; turn_id: string; job_id: number }[],
+    },
     running: true,
     queue: { queued: 1 },
     errors: {},

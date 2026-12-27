@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from agent_worker_service.codex_app_server import CodexAppServerClient, Incompatible
 from agent_worker_service.codex_usage import read_model_catalog, read_model_defaults
 
 LOGGER = logging.getLogger(__name__)
@@ -35,13 +36,15 @@ def resolve(labels: list[dict[str, Any] | str], defaults: dict[str, Any]) -> dic
     return configuration
 
 
-def validate(configuration: dict[str, Any], workdir: Path | None = None) -> None:
+def validate(configuration: dict[str, Any], workdir: Path | None = None, *, client: CodexAppServerClient | None = None) -> None:
     if configuration.get("error"):
         raise InvalidJobConfiguration(configuration["error"])
     if all(configuration[field]["source"] == "Default" for field in ("model", "reasoning_effort")):
         return
     try:
-        catalog = read_model_catalog(include_hidden=True, cwd=workdir)
+        catalog = read_model_catalog(include_hidden=True, cwd=workdir, **({"client": client} if client else {}))
+    except Incompatible:
+        raise
     except (RuntimeError, OSError, ValueError, KeyError, TypeError):
         LOGGER.warning("Codex model catalog unavailable; relying on invocation diagnostics")
         return
@@ -51,13 +54,15 @@ def validate(configuration: dict[str, Any], workdir: Path | None = None) -> None
         raise InvalidJobConfiguration("Requested model is unavailable in the Codex account catalog")
     if workdir is not None and (model is None or effort is None):
         try:
-            defaults = read_model_defaults(workdir)
+            defaults = read_model_defaults(workdir, **({"client": client} if client else {}))
             model = model or defaults.get("model")
             effort = effort or defaults.get("model_reasoning_effort")
             if model is None:
                 default_models = [item["model"] for item in catalog if item.get("isDefault") is True]
                 if len(default_models) == 1:
                     model = default_models[0]
+        except Incompatible:
+            raise
         except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError):
             LOGGER.warning("Codex defaults unavailable; relying on invocation diagnostics")
     selected = next((item for item in catalog if item["model"] == model), None)

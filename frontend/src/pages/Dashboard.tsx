@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { Fragment, useEffect } from 'react'
 import { Link } from 'react-router-dom'
 import { useResource, invalidate, useHeartbeat } from '../api/live'
 import type { History, Status, Usage, Repository } from '../api/types'
@@ -63,6 +63,15 @@ function Summary({ status: s, repos }: { status: Status; repos: Repository[] }) 
             <small>
               {s.running ? 'Running' : 'Unavailable'} · {phase}
             </small>
+            {s.app_server && (
+              <small
+                className={
+                  s.app_server.state === 'connected' ? 'text-success-emphasis' : 'text-warning-emphasis'
+                }
+              >
+                Codex · {s.app_server.state}
+              </small>
+            )}
           </article>
         </div>
         <div>
@@ -97,6 +106,40 @@ function Activity({ status: s }: { status: Status }) {
       <dl>
         <dt>Active job</dt>
         <dd>{s.active_job ? <Link to={'/jobs/' + s.active_job}>{s.active}</Link> : 'None'}</dd>
+        {s.app_server && (
+          <>
+            <dt>Codex App Server</dt>
+            <dd>
+              <span
+                className={
+                  'badge ' + (s.app_server.state === 'connected' ? 'text-bg-success' : 'text-bg-warning')
+                }
+              >
+                {s.app_server.state}
+              </span>{' '}
+              {s.app_server.version && 'CLI ' + s.app_server.version}
+              {s.app_server.started_at ? (
+                <>
+                  {' '}
+                  · <Elapsed start={s.app_server.started_at} /> uptime
+                </>
+              ) : (
+                s.app_server.uptime_seconds != null && ' · ' + s.app_server.uptime_seconds + 's uptime'
+              )}
+              {s.app_server.last_error && (
+                <div className="text-danger-emphasis">{s.app_server.last_error}</div>
+              )}
+            </dd>
+            {s.app_server.active_turns?.map((turn) => (
+              <Fragment key={turn.thread_id}>
+                <dt>Codex thread</dt>
+                <dd className="text-break">{turn.thread_id}</dd>
+                <dt>Codex turn</dt>
+                <dd className="text-break">{turn.turn_id || 'Starting'}</dd>
+              </Fragment>
+            ))}
+          </>
+        )}
         <dt>Heartbeat</dt>
         <dd>{stamp(Math.max(heartbeat, s.heartbeat || 0))}</dd>
         <dt>Last poll</dt>

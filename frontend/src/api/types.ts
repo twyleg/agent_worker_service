@@ -63,6 +63,14 @@ export interface Status {
   reconciliation_operation: string | null
   reconciliation_repository: string | null
   rate_limited_until: number
+  app_server?: {
+    state: string
+    version: string | null
+    last_error: string
+    uptime_seconds: number | null
+    started_at?: number | null
+    active_turns: { thread_id: string; turn_id: string | null; job_id: number | null }[]
+  }
   rate_limit?: { remaining: number; limit: number; reset: number } | null
 }
 interface WindowLimit {
@@ -108,6 +116,13 @@ export interface Details extends Job {
   transitions: { recorded_at: number; state: string; error: string }[]
   execution: null | {
     configuration?: { model: Option; reasoning_effort: Option; error?: string }
+    attempts?: {
+      thread_id?: string
+      turn_id?: string
+      effective_model?: string
+      effective_reasoning_effort?: string
+      conversation_recovery?: string
+    }[]
     totals: {
       duration_seconds: number | null
       duration_state: string

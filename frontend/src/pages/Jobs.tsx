@@ -134,6 +134,7 @@ export function Jobs() {
 function Execution({ job }: { job: Details }) {
   const config = job.execution?.configuration
   const totals = job.execution?.totals
+  const attempt = job.execution?.attempts?.at(-1)
   return (
     <section className="card">
       <dl>
@@ -166,6 +167,24 @@ function Execution({ job }: { job: Details }) {
               </Fragment>
             )
           })}
+        {attempt?.thread_id && (
+          <>
+            <dt>Codex thread</dt>
+            <dd className="text-break">{attempt.thread_id}</dd>
+            <dt>Codex turn</dt>
+            <dd className="text-break">{attempt.turn_id || 'Starting'}</dd>
+            <dt>Effective model</dt>
+            <dd>{attempt.effective_model || 'Unknown'}</dd>
+            <dt>Effective reasoning effort</dt>
+            <dd>{attempt.effective_reasoning_effort || 'Unknown'}</dd>
+            {attempt.conversation_recovery && (
+              <>
+                <dt>Conversation</dt>
+                <dd>{attempt.conversation_recovery}</dd>
+              </>
+            )}
+          </>
+        )}
         {config?.error && config.error !== job.error && (
           <>
             <dt>Configuration error</dt>

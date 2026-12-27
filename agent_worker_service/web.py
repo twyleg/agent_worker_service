@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.convertors import PathConvertor, register_url_convertor
 
 from agent_worker_service import API_VERSION, __version__
-from agent_worker_service.codex_usage import read_models, read_usage
+from agent_worker_service.codex_usage import read_account, read_models, read_usage
 from agent_worker_service.config import Paths
 from agent_worker_service.context import validate_identity, validate_repo
 from agent_worker_service.live import ChangeHub
@@ -435,7 +435,7 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     @api.get("/usage", dependencies=[Depends(management)])
     def usage():
         try:
-            data = read_usage(timeout=10)
+            data = read_usage(timeout=10, client=service.codex)
             limits = {key: data[key] for key in ("rateLimits", "rateLimitsByLimitId") if data.get(key)}
             if limits:
                 return {"available": True, "usage": public(limits)}
@@ -443,10 +443,17 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
             return {"available": False, "error": service.redactor.text(str(error))}
         return {"available": False, "error": "Codex did not report usage limits"}
 
+    @api.get("/account", dependencies=[Depends(management)])
+    def codex_account() -> dict:
+        try:
+            return public(read_account(client=service.codex))
+        except (RuntimeError, ValueError, OSError, TypeError, KeyError, AttributeError) as error:
+            return {"account": None, "error": service.redactor.text(str(error))}
+
     @api.get("/models", dependencies=[Depends(management)])
     def settings_models() -> dict:
         try:
-            models = [name for name in read_models(timeout=10) if public(name) == name]
+            models = [name for name in read_models(timeout=10, client=service.codex) if public(name) == name]
             return {"models": models, "model_error": None if models else "Codex did not report available models"}
         except (RuntimeError, ValueError, OSError, TypeError, KeyError, AttributeError) as error:
             return {"models": [], "model_error": service.redactor.text(str(error))}

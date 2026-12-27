@@ -223,6 +223,11 @@ def collect_context(
         "reviews": [event(item) for item in discussion],
         "publication": latest_publication(comments, config["developer"], pull),
     }
+    if issue.get("id") is not None:
+        context["resource_id"] = issue["id"]
+    repository_id = config.get("repository_ids", {}).get(repo)
+    if repository_id is not None:
+        context["repository_id"] = repository_id
     original = config.get("original_names", {}).get(repo, repo)
     if original != repo or repo in config.get("original_url_names", {}):
         context["fingerprint_repository"] = original

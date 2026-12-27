@@ -10,6 +10,13 @@ test('dashboard, worker controls, themes and navigation', async ({ page }) => {
   await expect(page.getByText('<script>unsafe</script>')).toBeVisible()
   await page.getByText('Current activity').click()
   await expect(page.getByText(/40 of 50/)).toBeVisible()
+  await expect(page.getByText('Codex · starting')).toBeVisible()
+  state.status.app_server.state = 'connected'
+  state.status.app_server.active_turns = [{ thread_id: 'thread-1', turn_id: 'turn-1', job_id: 1 }]
+  send('worker.changed')
+  await expect(page.getByText('Codex · connected')).toBeVisible()
+  await expect(page.getByText('thread-1')).toBeVisible()
+  await expect(page.getByText('turn-1')).toBeVisible()
   await page.getByText('Pause', { exact: true }).click()
   await page.getByText('Resume', { exact: true }).click()
   await page.getByText('Poll now').click()

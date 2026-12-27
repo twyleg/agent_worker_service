@@ -80,6 +80,7 @@ class FakeSystem:
         self.wrong_identity = set()
         self.change_schema = False
         self.incompatible = False
+        self.previous_state_generation = False
         self.wrong_commit = False
         self.quiescent = True
         self.home: Path | None = None
@@ -191,7 +192,9 @@ class FakeSystem:
             sha = args[-1].removeprefix(SOURCE)
             app = self.add_slot(PACKAGE + suffix, OLD if self.wrong_commit else sha)
             if self.incompatible:
-                self.infos[str(app)]["compatibility"] = {"protocol": 0, "state": 2}
+                self.infos[str(app)]["compatibility"] = {"protocol": 0, "state": COMPATIBILITY["state"]}
+            if self.previous_state_generation:
+                self.infos[str(app)]["compatibility"] = {"protocol": 1, "state": 2}
             return ""
         if name == PACKAGE:
             assert args[1:] == ["systemd", "metadata"]
@@ -511,7 +514,7 @@ def test_installing_active_commit_preserves_retained_slot(installed):
     assert managed.slot("a")["verified"] and len(fake.install_calls()) == 1
 
 
-@pytest.mark.parametrize("failure", ["fail_install", "incompatible", "wrong_commit"])
+@pytest.mark.parametrize("failure", ["fail_install", "incompatible", "previous_state_generation", "wrong_commit"])
 def test_staging_failure_leaves_original_running(installed, failure):
     fake, _integration, paths = installed
     setattr(fake, failure, True)
@@ -746,6 +749,7 @@ def test_worker_drains_active_job_and_reboot_gate(
                 )
             status = client.get("/api/v1/status", headers=AUTH).json()
             assert status["pause_pending"] and not status["update_quiescent"]
+            assert status["app_server"]["active_turns"]
             assert not Store(service_paths.database).paused()
         finally:
             codex_gate.touch()
@@ -755,6 +759,7 @@ def test_worker_drains_active_job_and_reboot_gate(
             ]
         )
         assert state(client, "review") and github.pull is not None
+        assert not client.get("/api/v1/status", headers=AUTH).json()["app_server"]["active_turns"]
         assert len(trace.read_text().splitlines()) == 1
         github.comments[1].append(
             {"id": 100, "body": "Follow-up", "user": {"login": "manager"}}

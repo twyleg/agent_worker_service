@@ -26,7 +26,7 @@ def check_cli(command: list[str], home: Path) -> None:
         subprocess.run([*args, "systemd", action, "--help"], check=True, stdout=subprocess.DEVNULL)
     metadata = json.loads(subprocess.check_output([*args, "systemd", "metadata"], text=True))
     assert metadata["version"] == installed_version.strip()
-    assert metadata["compatibility"] == {"protocol": 1, "state": 2}
+    assert metadata["compatibility"] == {"protocol": 1, "state": 3}
     assert not home.exists(), "Help and version must work before initialization"
 
 

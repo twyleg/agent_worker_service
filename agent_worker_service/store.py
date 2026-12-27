@@ -12,7 +12,7 @@ from pathlib import Path
 from agent_worker_service.changes import Notify, ignore_change
 from agent_worker_service.config import RuntimeSettings
 from agent_worker_service.context import validate_repo
-from agent_worker_service.execution_stats import aggregate
+from agent_worker_service.execution_stats import aggregate, merge_measurement
 from agent_worker_service.queue import Queue
 
 
@@ -315,6 +315,11 @@ class Store:
             if row is None:
                 raise Missing("Job not found")
             result = self.job_view(row, details=True)
+            execution = result.get("execution") or {}
+            attempts = execution.get("attempts", [])
+            if row["state"] == "running" and attempts and attempts[-1]["state"] == "running":
+                merge_measurement(attempts[-1], self.path.parent / "runs" / str(job_id) / "telemetry.json")
+                execution["totals"] = aggregate(attempts)
             result["retryable"] = bool(db.execute(
                 f"SELECT 1 FROM jobs WHERE id=? AND {self.retry_condition}", (job_id,)
             ).fetchone())
@@ -330,7 +335,7 @@ class Store:
         if job["execution"] is not None:
             job["execution"]["totals"] = aggregate(job["execution"].get("attempts", []))
             if job["state"] in ("cancelled", "superseded") and job["execution"].get("publication_state") not in (
-                "cancelled", "superseded", "done", "review", "waiting"
+                "cancelled", "superseded", "done", "review", "reviewed", "waiting"
             ):
                 job["execution"]["publication_update_unavailable"] = True
         parked = job["repo"].startswith("@")

@@ -85,13 +85,14 @@ class Queue:
 
     def recover_running(self, redactor: Redactor | None = None) -> int:
         with self.job_changes():
-            for row in self.db.execute("SELECT id, execution FROM jobs WHERE state='running' AND execution IS NOT NULL"):
+            for row in self.db.execute("SELECT id, kind, execution FROM jobs WHERE state='running' AND execution IS NOT NULL"):
                 data = json.loads(row["execution"])
                 attempts = data.get("attempts", [])
                 if attempts and attempts[-1]["state"] == "running":
                     attempt = attempts[-1]
                     directory = self.path.parent / "runs" / str(row["id"])
-                    attempt["state"] = "completed" if (directory / "result.json").exists() else "interrupted"
+                    result_name = "review-result.json" if row["kind"] == "review" else "result.json"
+                    attempt["state"] = "completed" if (directory / result_name).exists() else "interrupted"
                     merge_measurement(attempt, directory / "telemetry.json")
                     data["publication_state"] = "interrupted" if attempt["state"] == "interrupted" else "publication pending"
                 data = (redactor or Redactor()).value(data)
@@ -224,14 +225,30 @@ class Queue:
             )
             return True
 
-    def next(self, blocked: set[str] | None = None) -> sqlite3.Row | None:
-        return next((row for row in self.db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY id") if row["repo"] not in (blocked or set())), None)
+    def next(self, blocked: set[str] | None = None, *, execution_available: bool = True) -> sqlite3.Row | None:
+        for row in self.db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY id"):
+            if row["repo"] in (blocked or set()):
+                continue
+            if execution_available:
+                return row
+            # A saved result is already past execution and can be published
+            # independently of the Codex connection.
+            directory = self.path.parent / "runs" / str(row["id"])
+            result_name = "review-result.json" if row["kind"] == "review" else "result.json"
+            if (directory / result_name).is_file():
+                return row
+        return None
 
     def update(self, job: sqlite3.Row | dict[str, Any], state: str, error: str = "") -> None:
         previous = self.db.execute("SELECT state FROM jobs WHERE id=?", (job["id"],)).fetchone()
         with self.job_changes(job["id"]):
             self.db.execute("UPDATE jobs SET state=?, error=? WHERE id=? AND (state IS NOT ? OR error IS NOT ?)",
                             (state, error, job["id"], state, error))
+            if state == "reviewed":
+                data = self.execution(job["id"])
+                if data and data.get("publication_state") != "reviewed":
+                    data["publication_state"] = "reviewed"
+                    self.db.execute("UPDATE jobs SET execution=? WHERE id=?", (json.dumps(data), job["id"]))
         LOGGER.log(
             logging.ERROR if state == "failed" else logging.INFO,
             "Job=%s %s=%s#%s state %s -> %s%s",

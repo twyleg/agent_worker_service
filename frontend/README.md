@@ -52,7 +52,9 @@ For visual comparisons see [the migration screenshots](../docs/frontend/README.m
 - `src/api/live.ts` shares a socket across routes. Each resource subscribes to
   the relevant topics, coalesces bursts, serializes reads and cancels work
   on unmount or a URL change. Sync refreshes mounted resources on reconnect.
-  Heartbeats update directly. Codex usage retains its separate minute timer.
+  Heartbeats update directly. App Server connection and active turn changes
+  invalidate worker status. Codex rate-limit notifications invalidate usage,
+  which also retains its separate minute timer.
 - `src/pages/` holds workflow views. Job filters and offsets live in the URL.
   Settings track a draft and its original desired values separately from the
   latest configuration. Save sends only changed fields. A changed baseline
