@@ -295,9 +295,9 @@ requests, using existing job deduplication and assignment checks.
 Closure checks record HTTP 404 and 410 as an unavailable issue and clear the
 pending check while preserving job history. Temporary closure-check failures
 stay pending for polling to retry and are logged if encountered during reconciliation.
-Requests queue behind active Codex jobs, coalesce per repository, and resume
-after API cooldowns or temporary failures. The dashboard shows progress, pending
-requests, results and errors. The last successful reconciliation is persisted
+Requests coalesce per repository, can run alongside active Codex jobs, and
+resume after API cooldowns or temporary failures. The dashboard shows progress,
+pending requests, results and errors. The last successful reconciliation is persisted
 per GitHub repository identity. Requests for blacklisted or inaccessible
 repositories cannot be started. Clear **Enable monitoring** to cancel a pending request.
 
@@ -363,27 +363,32 @@ resolved configuration and the checkout are specific to each execution.
 `Runtime` coordinates one discovery loop and one `JobScheduler`. Responsibility,
 notification, inventory and invitation polling retain their schedules and
 share the GitHub client's conditional caches and rate-limit cooldown.
-`Queue.claim` chooses the oldest eligible job in a short SQLite transaction
-and skips repositories with an occupied slot, an active reconciliation or
-pending issue or pull request context. Pending closure checks do not hold
-queued jobs. Job History shows the current scheduling reason under the
-queued state, such as a paused worker, an occupied repository or all
-execution slots being occupied.
-Each slot owns one repository by immutable GitHub ID. Issue work, follow-ups
-and reviews from that repository run sequentially through checkout, execution,
-validation, publication and cleanup. An occupied slot also defers that
-repository's manual reconciliation and any history migration caused by a
-rename or transfer. Other repositories can continue to run.
+`Queue.claim` chooses the oldest eligible job in a short SQLite transaction.
+Each slot reserves one resource by immutable GitHub repository ID, resource
+type and number. Different issues and pull requests in the same repository
+can run together. Follow-ups for the same resource wait until its slot
+releases the checkout. The global limit applies across all repositories.
+Pending issue and pull request investigations hold the corresponding
+resource and any issue linked to that pull request. Pending closure checks
+do not hold queued jobs. Repository admission failures block the repository.
+Job History shows why each queued job is waiting, including an occupied
+resource or full global capacity.
 
 The checkout stays reserved even when discovery supersedes or cancels an
 active job. Before publishing, the worker rechecks feedback, assignment and
 repository admission. It serializes revocation with each irreversible
-mutation. GitHub API calls share one request lock. During a GitHub cooldown,
+mutation. Discovery and publication coordinate per resource. When a review
+uses an issue's workflow branch as its head or base, the worker also locks
+that branch's issue while it rechecks the revision and submits the review.
+Repository renames and transfers defer history migration until all of that
+repository's slots have drained. This change uses the existing SQLite schema
+and preserves stored jobs and publication markers.
+
+GitHub API calls share one request lock. During a GitHub cooldown,
 new claims wait and active Codex turns can finish. A completed result stays
 with its slot while publication is rate-limited and is reused when the
 cooldown expires. Worker shutdown and managed activation wait for those slots.
-Repository ownership coordinates checkouts and publication. Unrestricted
-Codex execution retains the service account's actual filesystem permissions.
+Unrestricted Codex execution retains the service account's filesystem permissions.
 
 ## Management API and browser
 
@@ -1335,7 +1340,7 @@ and management operations are coordinated by `Runtime`. Browser and REST
 mutations share the same runtime methods and management authorization. Manual
 reconciliation tests cover repository scoping, durable requests, API cooldowns,
 configuration migration, serial reconciliation and WebSocket invalidations.
-Parallel tests exercise atomic claims, repository ownership during supersession
+Parallel tests exercise atomic claims, resource ownership during supersession
 and publication, live settings changes, shared App Server failure, GitHub
 cooldown and multi-job drain. They use independent temporary repositories, a
 fake App Server and a controlled release for each active turn.

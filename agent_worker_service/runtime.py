@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator
 from functools import partial
 from logging.handlers import RotatingFileHandler
 from typing import Any
+from weakref import WeakValueDictionary
 
 from agent_worker_service.activity import read_activity
 from agent_worker_service.changes import Notify, ignore_change
@@ -31,7 +32,7 @@ from agent_worker_service.redaction import Redactor
 from agent_worker_service.scheduler import ExecutionSlot, JobScheduler
 from agent_worker_service.store import Conflict, Store
 from agent_worker_service.systemd import RUNNING_SOFTWARE
-from agent_worker_service.workflow import DiscoveryWorker, JobExecution, RepositoryRemoved
+from agent_worker_service.workflow import DiscoveryWorker, JobExecution, RepositoryRemoved, ResourceLocation
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
 
@@ -85,7 +86,7 @@ class Runtime:
         self.execution_settings: dict[str, Any] | None = None
         self.execution_generations: dict[str, str] = {}
         self.blocked: set[str] = set()
-        self.context_locks: dict[str, Any] = {}
+        self.context_locks: WeakValueDictionary[tuple[str, str, int], threading.RLock] = WeakValueDictionary()
         self.context_locks_guard = threading.Lock()
         self.heartbeat: float | None = None
         self.failure = ""
@@ -220,7 +221,7 @@ class Runtime:
         with claim_lock(self.paths.root), self.admission_lock:
             if frozen(self.paths.root) or self.stopping.is_set():
                 return False
-            record = self.store.claim_reconciliation(self.scheduler.repositories())
+            record = self.store.claim_reconciliation()
         if record is None:
             return False
         repo = record["name"]
@@ -286,9 +287,25 @@ class Runtime:
             self.store.retry(job_id)
             self.wake.set()
 
-    def context_guard(self, repo: str):
+    @contextlib.contextmanager
+    def context_guard(self, *resources: ResourceLocation) -> Iterator[None]:
+        # A PR operation may lock issue branches after locking the PR. Issue
+        # locks are taken in key order. All precede the publication gate and
+        # any database write. Codex execution holds none of these locks.
+        keys = set()
+        for repo, kind, number in resources:
+            if isinstance(repo, int):
+                repository = f"@{repo}"
+            else:
+                identifier = self.store.repository_identity(repo)
+                repository = f"@{identifier}" if identifier is not None else repo.lower()
+            keys.add((repository, kind, number))
         with self.context_locks_guard:
-            return self.context_locks.setdefault(repo, threading.RLock())
+            locks = [self.context_locks.setdefault(key, threading.RLock()) for key in sorted(keys)]
+        with contextlib.ExitStack() as stack:
+            for lock in locks:
+                stack.enter_context(lock)
+            yield
 
     def allowed(self, repo: str):
         return self.store.allowed(repo, self.generations.get(repo))
@@ -325,7 +342,7 @@ class Runtime:
         with self.lock:
             self.execution_settings = dict(worker.config)
             self.execution_generations = self.generations
-            self.blocked = set(worker.errors)
+            self.blocked = (worker.errors.keys() & {"poll", "responsibility"}) | worker.verification_blockers
         self.scheduler_wake.set()
 
     def schedule(self) -> None:
@@ -393,7 +410,7 @@ class Runtime:
             blocker = self.scheduling_blocker(settings)
             generations = self.execution_generations
             blocked = self.blocked
-            occupied = self.scheduler.repositories()
+            occupied = self.scheduler.resources()
             execution_blocker = self.execution_blocker()
         if blocker:
             for job in queued:
@@ -439,7 +456,9 @@ class Runtime:
                 return (allowed(repo) and queue.state(job["id"]) in states
                         and (not slot.progress.get("unrestricted") or unrestricted(repo)))
 
-            with self.context_guard(name), self.guard(name, allowed=publishable, repository_id=job["github_id"]):
+            with self.context_guard((name, job["kind"], job["issue"])), self.guard(
+                name, allowed=publishable, repository_id=job["github_id"],
+            ):
                 yield
 
         try:
@@ -795,6 +814,7 @@ class Runtime:
                                 worker.next_responsibility = 0
                                 worker.errors = {key: value for key, value in worker.errors.items()
                                                  if key in registered}
+                                worker.verification_blockers.intersection_update(registered)
                             worker.config.update(settings)
                             with self.lock:
                                 manual = self.poll_requested

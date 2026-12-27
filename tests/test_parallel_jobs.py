@@ -3,12 +3,15 @@
 # ruff: noqa: F811 (shared imported pytest fixtures)
 from __future__ import annotations
 
+import contextlib
+import copy
 import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -19,6 +22,7 @@ from agent_worker_service.queue import Queue
 from agent_worker_service.runtime import Runtime
 from agent_worker_service.scheduler import ExecutionSlot, JobScheduler
 from agent_worker_service.store import Store
+from test_github_reviews import ReviewGitHub
 from test_github_workflow import FakeGitHub, git
 from test_service import AUTH, connect, fake_codex, service_paths, wait_for  # noqa: F401
 
@@ -148,6 +152,75 @@ def release(gate: Path, repository_id: int) -> None:
     gate.with_name(f"{gate.name}-@{repository_id}").touch()
 
 
+def release_resource(gate: Path, checkout: str) -> None:
+    gate.with_name(f"{gate.name}-@1-{checkout}").touch()
+
+
+class SharedRepository(ReviewGitHub):
+    def __init__(self, base: str, *issues: int) -> None:
+        super().__init__(base, base)
+        self.issues = {
+            number: dict(self.issue, number=number, html_url=f"https://github.com/{FIRST}/issues/{number}",
+                         assignees=[{"login": "developer"}])
+            for number in issues
+        }
+        self.request.update(assignees=[{"login": "developer"}], pull_request={}, comments=0,
+                            updated_at=self.issue["updated_at"], repository=self.issue["repository"])
+        self.comments.update({number: [] for number in issues})
+        self.workflow_pulls: dict[int, dict[str, Any]] = {}
+        self.unavailable: set[int] = set()
+
+    def get_assigned_issues(self) -> list[dict]:
+        assigned = [issue for issue in self.issues.values() if issue["assignees"]]
+        return copy.deepcopy([self.request, *assigned])
+
+    def api(self, path: str, method: str = "GET", body: Any = None, pages: bool = False) -> Any:
+        if path == f"repos/{FIRST}/pulls" and method == "POST":
+            number = 100 + int(body["head"].rsplit("-", 1)[1])
+            assert number not in self.workflow_pulls
+            pull = dict(body, number=number, html_url=f"https://github.com/{FIRST}/pull/{number}",
+                        state="open", merged_at=None, user={"login": "developer"}, assignees=[],
+                        head={"ref": body["head"], "repo": {"full_name": FIRST}})
+            self.workflow_pulls[number] = pull
+            self.comments[number] = []
+            return copy.deepcopy(pull)
+        if "/issues/" in path and path.rsplit("/", 1)[-1].isdigit():
+            number = int(path.rsplit("/", 1)[1])
+            if number in self.issues and method == "GET":
+                if number in self.unavailable:
+                    raise RuntimeError("Issue context is temporarily unavailable")
+                return copy.deepcopy(self.issues[number])
+        if "/pulls/" in path and path.rsplit("/", 1)[-1].isdigit():
+            number = int(path.rsplit("/", 1)[1])
+            if number in self.workflow_pulls and method == "GET":
+                return copy.deepcopy(self.workflow_pulls[number])
+        if path.endswith("/assignees"):
+            number = int(path.split("/")[-2])
+            self.workflow_pulls[number]["assignees"] = [{"login": login} for login in body["assignees"]]
+            return {}
+        return super().api(path, method, body, pages)
+
+    def items(self, path: str) -> list[dict]:
+        if "/pulls?" in path:
+            pulls = [self.request, *self.workflow_pulls.values()]
+            head = parse_qs(urlsplit(path).query).get("head")
+            return copy.deepcopy([pull for pull in pulls if not head or head == ["owner:" + pull["head"].get("ref", "")]])
+        if path.endswith("/timeline") and not path.endswith("/issues/2/timeline"):
+            return []
+        if any(path.endswith(f"/pulls/{number}/comments") for number in self.workflow_pulls):
+            return []
+        return super().items(path)
+
+
+def shared_repository(account: RepositoryAccount, remotes: dict[str, Path], *issues: int) -> SharedRepository:
+    remote = remotes[FIRST]
+    base = git("rev-parse", "main", cwd=remote)
+    git("update-ref", "refs/pull/2/head", base, cwd=remote)
+    github = SharedRepository(base, *issues)
+    account.repositories[FIRST] = github
+    return github
+
+
 def test_runtime_increases_decreases_and_drains_while_discovery_continues(
     service_paths, fake_codex, local_repositories
 ) -> None:
@@ -175,10 +248,11 @@ def test_runtime_increases_decreases_and_drains_while_discovery_continues(
                 })
             wait_for(lambda: any(job["id"] != oldest and job["state"] == "queued" for job in jobs(client)))
             queued = next(job for job in jobs(client) if job["state"] == "queued")
-            assert queued["scheduling_reason"] == "Another job owns this repository"
+            assert queued["scheduling_reason"] == "Another job owns this resource"
             assert active(client)[0]["state"] == "superseded"
             assert client.post("/api/v1/repository-identities/1/reconciliation", headers=AUTH).status_code == 202
-            assert status(client)["reconciliation"]["pending"] == [FIRST]
+            wait_for(lambda: (status(client)["reconciliation"]["latest"] or {}).get("name") == FIRST)
+            assert active(client)[0]["job_id"] == oldest
 
             with account.lock:
                 account.names.update({SECOND: 2, THIRD: 3})
@@ -204,7 +278,7 @@ def test_runtime_increases_decreases_and_drains_while_discovery_continues(
             assert {turn["params"]["effort"] for turn in turns(trace)} == {"medium", "high"}
             assert client.post("/api/v1/repository-identities/2/reconciliation", headers=AUTH).status_code == 202
             wait_for(lambda: (status(client)["reconciliation"]["latest"] or {}).get("name") == SECOND)
-            assert status(client)["reconciliation"]["pending"] == [FIRST]
+            assert status(client)["reconciliation"]["pending"] == []
 
             assert client.patch("/api/v1/config", headers=AUTH, json={"max_concurrent_jobs": 1}).status_code == 200
             assert status(client)["execution"]["available_slots"] == 0
@@ -321,6 +395,156 @@ def test_independent_repositories_can_publish_at_the_same_time(
             publishing.abort()
 
 
+def test_same_repository_runs_two_issues_and_review_during_reconciliation(
+    service_paths, fake_codex, local_repositories, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    account = RepositoryAccount()
+    github = shared_repository(account, local_repositories, 3, 4, 5)
+    github.unavailable.add(3)
+    Store(service_paths.database).patch({"max_concurrent_jobs": 3})
+    trace, gate = fake_codex
+    publishing = threading.Barrier(3)
+    command = workflow.command
+
+    def synchronize_push(*args: str, **kwargs: Any) -> str:
+        if args[:2] == ("git", "push"):
+            publishing.wait(timeout=5)
+        return command(*args, **kwargs)
+
+    monkeypatch.setattr(workflow, "command", synchronize_push)
+    with connect(service_paths, account) as client:
+        try:
+            wait_for(lambda: len(turns(trace)) == 3)
+            slots = active(client)
+            assert {(slot["kind"], slot["issue"]) for slot in slots} == {("issue", 4), ("issue", 5), ("review", 2)}
+            assert {slot["repository_id"] for slot in slots} == {1}
+            assert status(client)["execution"]["available_slots"] == 0
+            assert status(client)["errors"][FIRST] == "Issue context is temporarily unavailable"
+            turn_by_checkout = {Path(turn["params"]["cwd"]).name: turn for turn in turns(trace)}
+            assert set(turn_by_checkout) == {"issue-4", "issue-5", "review-pr-2"}
+            assert len({turn["pid"] for turn in turn_by_checkout.values()}) == 1
+            assert len({turn["params"]["threadId"] for turn in turn_by_checkout.values()}) == 3
+            assert turn_by_checkout["review-pr-2"]["params"]["sandboxPolicy"]["type"] == "readOnly"
+
+            paths = [Path(turn["params"]["cwd"]) for turn in turn_by_checkout.values()]
+            change = paths[0] / "local-work"
+            change.write_text("work in progress")
+            with account.lock:
+                github.unavailable.clear()
+            assert client.post("/api/v1/repository-identities/1/reconciliation", headers=AUTH).status_code == 202
+            wait_for(lambda: (status(client)["reconciliation"]["latest"] or {}).get("reconciliation_result") == "succeeded")
+            assert {slot["job_id"] for slot in active(client)} == {slot["job_id"] for slot in slots}
+            assert all((path / ".git").is_dir() for path in paths)
+            assert change.read_text() == "work in progress"
+            change.unlink()
+            assert next(job for job in jobs(client) if job["issue"] == 3)["state"] == "queued"
+
+            client.patch("/api/v1/worker", headers=AUTH, json={"paused": True})
+            gate.touch()
+            publishing.wait(timeout=5)
+            wait_for(lambda: not active(client))
+            assert set(github.workflow_pulls) == {104, 105}
+            assert len(github.published) == 1
+            assert github.published[0]["commit_id"] == github.request["head"]["sha"]
+            for slot in slots:
+                job_id = slot["job_id"]
+                label = "review-pr" if slot["kind"] == "review" else "issue"
+                thread_id = turn_by_checkout[f"{label}-{slot['issue']}"]["params"]["threadId"]
+                directory = service_paths.state / "runs" / str(job_id)
+                events = [json.loads(line) for line in (directory / "codex.log").read_text().splitlines()]
+                assert {event["params"]["threadId"] for event in events if "threadId" in event.get("params", {})} == {thread_id}
+                file = "review-result.json" if slot["kind"] == "review" else "result.json"
+                assert (directory / file).is_file()
+                details = client.get(f"/api/v1/jobs/{job_id}", headers=AUTH).json()
+                assert details["execution"]["attempts"][0]["usage"]["total_tokens"] == 120
+        finally:
+            gate.touch()
+            publishing.abort()
+
+
+def test_review_rechecks_its_base_after_related_issue_push(
+    service_paths, fake_codex, local_repositories, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    account = RepositoryAccount()
+    github = shared_repository(account, local_repositories, 3)
+    branch = "agent-worker/issue-3"
+    github.request["base"]["ref"] = branch
+    Store(service_paths.database).patch({"max_concurrent_jobs": 2})
+    trace, gate = fake_codex
+    at_push = threading.Event()
+    allow_push = threading.Event()
+    review_waiting = threading.Event()
+    command = workflow.command
+    context_guard = Runtime.context_guard
+
+    def hold_push(*args: str, **kwargs: Any) -> str:
+        if args[:2] != ("git", "push"):
+            return command(*args, **kwargs)
+        at_push.set()
+        assert allow_push.wait(5)
+        response = command(*args, **kwargs)
+        new_base = git("rev-parse", branch, cwd=local_repositories[FIRST])
+        with account.lock:
+            github.request["base"]["sha"] = new_base
+        return response
+
+    @contextlib.contextmanager
+    def observe_guard(runtime: Runtime, *resources: workflow.ResourceLocation):
+        if resources == ((FIRST, "issue", 3),) and threading.current_thread().name == review_thread:
+            review_waiting.set()
+        with context_guard(runtime, *resources):
+            yield
+
+    review_thread = ""
+    monkeypatch.setattr(workflow, "command", hold_push)
+    monkeypatch.setattr(Runtime, "context_guard", observe_guard)
+    with connect(service_paths, account) as client:
+        try:
+            wait_for(lambda: len(turns(trace)) == 2)
+            review_job = next(slot["job_id"] for slot in active(client) if slot["kind"] == "review")
+            review_thread = f"codex-job-{review_job}"
+            client.patch("/api/v1/worker", headers=AUTH, json={"paused": True})
+            release_resource(gate, "issue-3")
+            assert at_push.wait(5)
+            release_resource(gate, "review-pr-2")
+            assert review_waiting.wait(5)
+            assert not github.published
+            allow_push.set()
+            wait_for(lambda: not active(client))
+            assert not github.published
+            assert {job["id"]: job["state"] for job in jobs(client)}[review_job] == "superseded"
+            assert any(job["kind"] == "review" and job["state"] == "queued" for job in jobs(client))
+            assert set(github.workflow_pulls) == {103}
+        finally:
+            allow_push.set()
+            gate.touch()
+
+
+def test_repository_removal_revokes_every_active_resource(
+    service_paths, fake_codex, local_repositories,
+) -> None:
+    account = RepositoryAccount()
+    github = shared_repository(account, local_repositories, 3)
+    Store(service_paths.database).patch({"max_concurrent_jobs": 2})
+    trace, gate = fake_codex
+    with connect(service_paths, account) as client:
+        try:
+            wait_for(lambda: len(turns(trace)) == 2)
+            checkouts = [Path(turn["params"]["cwd"]) for turn in turns(trace)]
+            assert client.patch("/api/v1/repository-identities/1/monitoring", headers=AUTH,
+                                json={"enabled": False}).status_code == 200
+            assert len(active(client)) == 2
+            assert all((path / ".git").is_dir() for path in checkouts)
+            gate.touch()
+            wait_for(lambda: not active(client))
+            assert {job["state"] for job in jobs(client)} == {"cancelled"}
+            assert not github.workflow_pulls and not github.published
+            assert not git("branch", "--list", "agent-worker/*", cwd=local_repositories[FIRST])
+            assert (next(path for path in checkouts if path.name == "issue-3") / "feature.txt").is_file()
+        finally:
+            gate.touch()
+
+
 def test_github_cooldown_retries_only_publication_and_keeps_slot(
     service_paths, fake_codex, local_repositories
 ) -> None:
@@ -392,14 +616,14 @@ def seed_jobs(store: Store, queue: Queue) -> dict[str, str]:
     return generations
 
 
-def test_atomic_claim_and_repository_lock_outlive_database_cancellation(tmp_path) -> None:
+def test_resource_reservation_outlives_database_cancellation(tmp_path: Path) -> None:
     store = Store(tmp_path / "queue.sqlite3")
     queue = Queue(store.path, initialize=False)
     generations = seed_jobs(store, queue)
     with queue.db:
         queue.investigate(FIRST, 18, "closure")
-    entered = {identifier: threading.Event() for identifier in (1, 2, 3)}
-    finish = {identifier: threading.Event() for identifier in (1, 2, 3)}
+    entered = {identifier: threading.Event() for identifier in (1, 2, 3, 4)}
+    finish = {identifier: threading.Event() for identifier in (1, 2, 3, 4)}
 
     def execute(slot: ExecutionSlot) -> None:
         identifier = slot.job["id"]
@@ -407,7 +631,7 @@ def test_atomic_claim_and_repository_lock_outlive_database_cancellation(tmp_path
         assert finish[identifier].wait(5)
         execution = Queue(store.path, initialize=False, execution_only=True)
         try:
-            execution.update(slot.job, "failed" if identifier == 1 else "done")
+            execution.update(slot.job, "failed" if identifier in (1, 2) else "done")
         finally:
             execution.db.close()
 
@@ -416,18 +640,26 @@ def test_atomic_claim_and_repository_lock_outlive_database_cancellation(tmp_path
     try:
         assert scheduler.claim(queue, config, generations, set(), execution_available=True)
         assert scheduler.claim(queue, config, generations, set(), execution_available=True)
-        assert entered[1].wait(3) and entered[3].wait(3)
-        assert [slot["job_id"] for slot in scheduler.snapshot()] == [1, 3]
+        assert entered[1].wait(3) and entered[2].wait(3)
+        assert [slot["job_id"] for slot in scheduler.snapshot()] == [1, 2]
+        assert not scheduler.claim(queue, config, generations, set(), execution_available=True)
         assert queue.db.execute("SELECT kind FROM investigations").fetchone()[0] == "closure"
         queue.cancel(FIRST, 1, "issue")
+        queue.enqueue({"repository": FIRST, "issue": {"number": 1, "title": "Reassigned"}})
+        finish[2].set()
+        wait_for(lambda: not scheduler.owns(2))
+        assert queue.state(2) == "failed"
+        assert scheduler.claim(queue, config, generations, set(), execution_available=True)
+        assert entered[3].wait(3)
         finish[3].set()
         wait_for(lambda: not scheduler.owns(3))
         assert not scheduler.claim(queue, config, generations, set(), execution_available=True)
+        assert queue.state(4) == "queued"
         finish[1].set()
         wait_for(lambda: not scheduler.owns(1))
-        assert scheduler.claim(queue, config, generations, set(), execution_available=True)
-        assert entered[2].wait(3)
         assert queue.state(1) == "cancelled"
+        assert scheduler.claim(queue, config, generations, set(), execution_available=True)
+        assert entered[4].wait(3)
     finally:
         for event in finish.values():
             event.set()
@@ -435,11 +667,16 @@ def test_atomic_claim_and_repository_lock_outlive_database_cancellation(tmp_path
         queue.db.close()
 
 
-def test_concurrent_queue_connections_claim_once_and_recover_all(tmp_path) -> None:
+def test_concurrent_queue_connections_claim_once_and_recover_all(tmp_path: Path) -> None:
     store = Store(tmp_path / "queue.sqlite3")
     queue = Queue(store.path, initialize=False)
     generations = seed_jobs(store, queue)
-    barrier = threading.Barrier(3)
+    with queue.db:
+        # Exercise the database reservation independently of enqueue deduplication
+        # and the in-memory scheduler lock.
+        queue.db.execute("INSERT INTO jobs(repo, issue, fingerprint, context, state, kind) "
+                         "SELECT repo, issue, fingerprint, context, 'queued', kind FROM jobs WHERE id=1")
+    barrier = threading.Barrier(4)
 
     def claim() -> int | None:
         connection = Queue(store.path, initialize=False)
@@ -450,16 +687,43 @@ def test_concurrent_queue_connections_claim_once_and_recover_all(tmp_path) -> No
         finally:
             connection.db.close()
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        results = [pool.submit(claim) for _ in range(3)]
-    assert {result.result() for result in results} == {None, 1, 3}
-    for job_id in (1, 3):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = [pool.submit(claim) for _ in range(4)]
+    assert {result.result() for result in results} == {1, 2, 3, None}
+    for job_id in (1, 2, 3):
         queue.save_execution(job_id, {"attempts": [{"state": "running"}]})
     completed = tmp_path / "runs" / "1"
     completed.mkdir(parents=True)
     (completed / "result.json").write_text("{}")
-    assert queue.recover_running() == 2
+    assert queue.recover_running() == 3
     assert queue.execution(1)["attempts"][0]["state"] == "completed"
     assert queue.execution(3)["attempts"][0]["state"] == "interrupted"
-    assert queue.state(1) == queue.state(3) == "queued"
+    assert queue.state(1) == queue.state(2) == queue.state(3) == "queued"
+    assert queue.claim(generations, set(), set(), execution_available=True)["id"] == 1
+    queue.cancel(FIRST, 1, "issue")
+    assert queue.claim(generations, set(), set(), execution_available=True)["id"] == 2
     queue.db.close()
+
+
+def test_investigations_hold_only_the_affected_resources(tmp_path: Path) -> None:
+    store = Store(tmp_path / "queue.sqlite3")
+    queue = Queue(store.path, initialize=False)
+    try:
+        generations = seed_jobs(store, queue)
+        queue.enqueue({"repository": FIRST, "issue": {"number": 2}})
+        queue.remember_association(FIRST, {"number": 1}, {"number": 2}, "fingerprint")
+        with queue.db:
+            queue.investigate(FIRST, 2, "pull")
+            queue.investigate(SECOND, 3, "issue")
+        reasons = queue.scheduling_reasons([1, 2, 3, 4], generations, set(), set(),
+                                           slots_full=False, execution_blocker=None)
+        for job_id in (1, 2, 3):
+            assert reasons[job_id] == "Waiting for issue or pull request investigations"
+        assert reasons[4] == "Waiting for the scheduler"
+        assert queue.claim(generations, set(), set(), execution_available=True)["id"] == 4
+        queue.resolve_investigation(FIRST, 2, "pull")
+        assert queue.claim(generations, set(), set(), execution_available=True)["id"] == 1
+        assert queue.claim(generations, set(), set(), execution_available=True)["id"] == 2
+        assert queue.claim(generations, set(), set(), execution_available=True) is None
+    finally:
+        queue.db.close()

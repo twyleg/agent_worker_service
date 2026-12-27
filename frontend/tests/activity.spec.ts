@@ -464,17 +464,16 @@ test('capture rendered activity views', async ({ page }) => {
   await page.screenshot({ path: `${destination}/activity-dashboard-light.png`, fullPage: true })
 })
 
-test('parallel dashboard, scoped activity, settings and drain status', async ({ page }) => {
+test('parallel dashboard jobs in one repository, scoped activity, settings and drain status', async ({ page }) => {
   const { state, reads, sockets, send, writes } = await service(page)
   fixture(state)
   const execution = state.status.execution
   const first = execution.active_jobs[0]
   first.title = 'Add structured execution activity'
-  Object.assign(state.job, { title: first.title })
+  Object.assign(state.job, { title: first.title, state: 'running' })
   const second = {
     ...first,
     job_id: 2,
-    repository: 'example/networking',
     issue: 17,
     started_at: first.started_at + 146,
     title: 'Review VM networking configuration',
@@ -493,14 +492,11 @@ test('parallel dashboard, scoped activity, settings and drain status', async ({ 
       repo: second.repository,
       issue: second.issue,
       kind: second.kind,
-      issue_url: 'https://github.com/example/networking/pull/17',
+      issue_url: 'https://github.com/example/project/pull/17',
     },
     activity: otherActivity,
   })
-  state.otherRepositories.push(
-    { ...state.repo, name: second.repository, github_id: 8 },
-    { ...state.repo, name: 'example/automation', github_id: 9 },
-  )
+  state.otherRepositories.push({ ...state.repo, name: 'example/automation', github_id: 9 })
   Object.assign(execution, { max_concurrent_jobs: 3, active_count: 2, available_slots: 1 })
   execution.active_jobs.push(second)
   state.config.desired.max_concurrent_jobs = 3
@@ -512,6 +508,7 @@ test('parallel dashboard, scoped activity, settings and drain status', async ({ 
   const active = page.getByRole('region', { name: 'Active executions' })
   const firstRow = active.getByRole('listitem').filter({ hasText: first.title })
   const secondRow = active.getByRole('listitem').filter({ hasText: second.title })
+  await expect(active.getByRole('listitem')).toHaveCount(2)
   await expect(firstRow).toContainText('Running pytest tests/test_activity.py')
   await expect(secondRow).toContainText('Checking the network test fixtures')
   expect(await secondRow.getByRole('link').getAttribute('href')).toBe('/jobs/2')
@@ -539,6 +536,9 @@ test('parallel dashboard, scoped activity, settings and drain status', async ({ 
   await secondRow.getByRole('link').click()
   await expect(page.getByText(second.title, { exact: true }).first()).toBeVisible()
   await expect(page.getByText('Running pytest tests/test_activity.py', { exact: true })).toHaveCount(0)
+  await page.getByRole('link', { name: 'Job history', exact: true }).click()
+  await expect(page.getByRole('row').filter({ hasText: first.title })).toContainText('running')
+  await expect(page.getByRole('row').filter({ hasText: second.title })).toContainText('running')
   await page.getByRole('link', { name: 'Dashboard', exact: true }).click()
   await page.getByRole('button', { name: 'Pause', exact: true }).click()
   await expect(page.getByText(/Pause requested. 2 active jobs remain/)).toBeVisible()
