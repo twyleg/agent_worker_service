@@ -40,6 +40,11 @@ header .container {
 .header-controls .bi {
   font-size: 1.05rem;
 }
+.header-usage,
+.header-controls time {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
 main,
 footer {
   margin: 2.5rem auto;
@@ -581,9 +586,15 @@ main .filters > label > .form-select {
 }
 .active-job-summary {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.3rem;
   font-size: 0.86rem;
   overflow-wrap: anywhere;
+}
+.active-job-action {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 @media (min-width: 1000px) {
   .job-information {

@@ -156,7 +156,9 @@ function ReconciliationLog({ text }: { text: string }) {
           follow.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 8
         }}
       >
-        {text}
+        {text.replace(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00(?= )/gm, (timestamp) =>
+          stamp(timestamp, timestamp),
+        )}
       </pre>
     </>
   )

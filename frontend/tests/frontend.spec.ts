@@ -1,6 +1,8 @@
 import { test, expect } from '@playwright/test'
 import { service, sha } from './service'
 
+test.use({ timezoneId: 'America/Los_Angeles' })
+
 test('dashboard, worker controls, themes and navigation', async ({ page }) => {
   const { writes, sockets, state, send } = await service(page)
   await page.goto('/')
@@ -9,6 +11,7 @@ test('dashboard, worker controls, themes and navigation', async ({ page }) => {
   await expect(header.getByRole('button', { name: 'Refresh' })).toHaveCount(0)
   await expect(header.getByText('v1.0')).toBeVisible()
   await expect(header.locator('time')).toHaveAttribute('datetime', '2026-12-27T15:56:28Z')
+  await expect(header.locator('time')).toHaveText('27.12.2026 07:56:28')
   await expect(page.getByText('42% used')).toBeVisible()
   await expect(page.getByText('Usage unavailable')).toBeVisible()
   await expect(page.locator('.stats article')).toHaveCount(4)
@@ -52,6 +55,44 @@ test('dashboard, worker controls, themes and navigation', async ({ page }) => {
   await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'dark')
   await theme.locator('label[title="System"]').click()
   await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'light')
+})
+
+test('sticky Codex usage shares updates and polling with the dashboard panel', async ({ page }) => {
+  const { state, reads, send } = await service(page)
+  await page.clock.install()
+  await page.goto('/settings')
+  const usage = page.getByRole('group', { name: 'Codex usage' })
+  await expect(usage).toContainText('5h 42%')
+  await expect(usage).toContainText('Weekly —')
+
+  const weekly = {
+    usedPercent: 0,
+    windowDurationMins: 10080,
+    resetsAt: Date.parse('2026-12-27T02:03:04Z') / 1000,
+  }
+  state.usage.usage = {
+    rateLimitsByLimitId: {
+      model: { primary: { usedPercent: 87, windowDurationMins: 300 } },
+      codex: { primary: weekly },
+    },
+  }
+  send('usage.refresh')
+  await expect(usage).toContainText('Weekly 0%')
+  await expect(usage.getByText('5h')).toHaveCount(0)
+  const usageReads = () => reads.filter((path) => path === 'usage').length
+  const count = usageReads()
+  await page.getByRole('link', { name: 'Dashboard', exact: true }).click()
+  await expect(page.getByText('Next reset 26.12.2026 18:03:04')).toBeVisible()
+  expect(usageReads()).toBe(count)
+
+  weekly.usedPercent = 13
+  await page.clock.runFor(60000)
+  await expect(usage).toContainText('Weekly 13%')
+  await expect(page.getByRole('progressbar', { name: 'codex Weekly usage' })).toHaveAttribute(
+    'value',
+    '13',
+  )
+  expect(usageReads()).toBe(count + 1)
 })
 test('resource usage refreshes only while the dashboard is open', async ({ page }) => {
   const { state, reads } = await service(page)
@@ -145,11 +186,11 @@ test('inventory filters, reconciliation and monitoring survive refresh', async (
   await page.getByText('Reconcile', { exact: true }).click()
   await expect.poll(() => writes.length).toBe(1)
   state.repo.reconciliation_status = 'running'
-  state.repo.reconciliation_log = 'Repository verified'
+  state.repo.reconciliation_log = '2026-12-27T02:03:04+00:00 Repository verified\n'
   send('repositories.changed')
   await expect(page.getByText('Reconcile', { exact: true })).toBeDisabled()
   await expect(page.getByRole('progressbar')).toBeVisible()
-  await expect(page.getByText('Repository verified')).toBeVisible()
+  await expect(page.getByText('26.12.2026 18:03:04 Repository verified')).toBeVisible()
   await expect(page.getByLabel('Allow unrestricted execution for example/project')).toBeDisabled()
   await page.getByLabel('Enable monitoring for example/project').click()
   await expect(page.getByText('ready · Blacklisted')).toBeVisible()

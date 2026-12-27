@@ -10,7 +10,7 @@ import type {
   Details,
   PlanStep,
 } from '../api/types'
-import { Feedback, stamp, State } from './Common'
+import { clockTime, Feedback, stamp, State, timestampDate } from './Common'
 
 const categories = {
   message: { label: 'Agent message', icon: 'chat-left-text' },
@@ -39,10 +39,6 @@ export function RunningTime({ start, end }: { start?: number | null; end?: numbe
     return () => clearInterval(timer)
   }, [start, end])
   return duration(start == null ? null : (end ?? now) - start)
-}
-
-function timeOfDay(value?: number | null) {
-  return value == null ? '—' : new Date(value * 1000).toISOString().slice(11, 19)
 }
 
 const Markdown = memo(function Markdown({ text }: { text: string }) {
@@ -248,13 +244,16 @@ function EntryDetails({ entry }: { entry: ActivityEntry }) {
 const TimelineEntry = memo(function TimelineEntry({ entry }: { entry: ActivityEntry }) {
   const [expanded, setExpanded] = useState(entry.type === 'message')
   const category = categories[entry.type] || categories.lifecycle
+  const timestamp = entry.started_at ?? entry.completed_at
+  const date = timestampDate(timestamp)
   return (
     <li className="activity-row">
       <time
         className="text-body-secondary"
-        dateTime={entry.started_at != null ? new Date(entry.started_at * 1000).toISOString() : undefined}
+        dateTime={date?.toISOString()}
+        title={date && stamp(timestamp)}
       >
-        {timeOfDay(entry.started_at ?? entry.completed_at)}
+        {clockTime(date)}
       </time>
       <span
         className={
@@ -387,7 +386,7 @@ function Timeline({
           className="activity-timeline"
           tabIndex={0}
           ref={view}
-          aria-label="Activity timeline, times in UTC"
+          aria-label="Activity timeline, local time"
           onScroll={(event) => {
             if (page || !visible) return
             const el = event.currentTarget

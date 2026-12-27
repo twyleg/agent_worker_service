@@ -1,10 +1,31 @@
 import { useState, useEffect, type ReactNode } from 'react'
 import { write } from '../api/client'
 import { invalidate } from '../api/live'
-export function stamp(seconds?: number | null) {
-  return seconds && seconds > 0
-    ? new Date(seconds * 1000).toISOString().slice(0, 19).replace('T', ' ') + ' UTC'
-    : '—'
+const localDate = new Intl.DateTimeFormat('de-DE', {
+  day: '2-digit',
+  month: '2-digit',
+  year: 'numeric',
+})
+const localTime = new Intl.DateTimeFormat('de-DE', {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+})
+
+export function timestampDate(value?: number | string | null) {
+  if (!value || (typeof value === 'number' && value <= 0)) return undefined
+  const date = new Date(typeof value === 'number' ? value * 1000 : value)
+  return Number.isFinite(date.getTime()) ? date : undefined
+}
+
+export function stamp(value?: number | string | null, fallback = '—') {
+  const date = timestampDate(value)
+  return date ? localDate.format(date) + ' ' + localTime.format(date) : fallback
+}
+
+export function clockTime(date?: Date) {
+  return date ? localTime.format(date) : '—'
 }
 export function Elapsed({ start }: { start: number | null }) {
   const [now, set] = useState(Date.now)

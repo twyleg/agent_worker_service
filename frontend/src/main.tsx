@@ -5,6 +5,8 @@ import 'bootstrap/dist/css/bootstrap.min.css'
 import 'bootstrap-icons/font/bootstrap-icons.css'
 import './style.css'
 import { useConnection, useResource } from './api/live'
+import { CodexUsageSummary, useCodexUsage } from './components/CodexUsage'
+import { stamp } from './components/Common'
 import { Dashboard } from './pages/Dashboard'
 import { Jobs, JobDetails } from './pages/Jobs'
 import { Repositories } from './pages/Repositories'
@@ -59,6 +61,7 @@ const pages = {
 function App() {
   const status = useConnection()
   const version = useResource<{ version: string; build_time?: string | null }>('version')
+  const usage = useCodexUsage()
   const buildTime = version.data?.build_time
   const connected = status === 'Connected'
   const { pathname } = useLocation()
@@ -98,11 +101,12 @@ function App() {
               <span className="visually-hidden">{status}</span>
             </span>
             <Theme />
+            <CodexUsageSummary resource={usage} />
             <small>
               <span className="d-block">v{version.data?.version ?? '…'}</span>
               {buildTime ? (
-                <time dateTime={buildTime} title={'Built ' + buildTime}>
-                  {buildTime.slice(0, 16).replace('T', ' ')} UTC
+                <time dateTime={buildTime} title={'Built ' + stamp(buildTime)}>
+                  {stamp(buildTime)}
                 </time>
               ) : (
                 version.data && <span>Build time unavailable</span>
@@ -113,7 +117,7 @@ function App() {
       </header>
       <main className="container">
         <Routes>
-          <Route path="/" element={<Dashboard />} />
+          <Route path="/" element={<Dashboard usage={usage} />} />
           <Route path="/jobs" element={<Jobs />} />
           <Route path="/jobs/:id" element={<JobDetails />} />
           <Route path="/repositories" element={<Repositories />} />

@@ -1,8 +1,9 @@
-import { Fragment, useEffect } from 'react'
+import { Fragment } from 'react'
 import { Link } from 'react-router-dom'
 import { useResource, invalidate, useHeartbeat } from '../api/live'
-import type { ActivitySnapshot, Details, History, Job, Status, Usage, Repository } from '../api/types'
+import type { ActivitySnapshot, Details, History, Job, Status, Repository } from '../api/types'
 import { Heading, Action, Feedback, stamp, Elapsed } from '../components/Common'
+import { CodexUsagePanel, type UsageResource } from '../components/CodexUsage'
 import { RunningTime } from '../components/Activity'
 import { JobTable } from './Jobs'
 import { ResourceUsagePanel } from './ResourceUsage'
@@ -34,7 +35,9 @@ function ActiveJob({ id, label, job }: { id: number; label: string | null; job?:
       <Link to={'/jobs/' + id}>{label || `Job #${id}`}</Link>
       {title && <div className="text-body text-break">{title}</div>}
       {activity?.current && (
-        <small className="text-body-secondary text-break">{activity.current.summary}</small>
+        <small className="active-job-action text-body-secondary" title={activity.current.summary}>
+          {activity.current.summary}
+        </small>
       )}
       {activity?.attempt?.status === 'running' && (
         <small className="text-body-secondary">
@@ -228,67 +231,7 @@ function Activity({ status: s }: { status: Status }) {
     </details>
   )
 }
-function CodexUsage() {
-  const resource = useResource<Usage>('usage', 'usage.refresh')
-  useEffect(() => {
-    const timer = setInterval(() => invalidate('usage.refresh'), 60000)
-    return () => clearInterval(timer)
-  }, [])
-  const usage = resource.data?.usage
-  let buckets = usage?.rateLimitsByLimitId || {}
-  const fallback = usage?.rateLimits
-  if (!Object.keys(buckets).length && fallback) buckets = { [fallback.limitId || 'codex']: fallback }
-  return (
-    <section className="card">
-      <h2>Codex usage</h2>
-      <Feedback resource={resource} />
-      {resource.data?.error && <p className="alert alert-warning">{resource.data.error}</p>}
-      {Object.entries(buckets).map(
-        ([id, bucket]) =>
-          bucket && (
-            <div key={id}>
-              <h3>{bucket.limitName || id}</h3>
-              <div className="row g-3">
-                {[300, 10080].map((duration) => {
-                  const limit = [bucket.primary, bucket.secondary].find(
-                    (window) => window?.windowDurationMins === duration,
-                  )
-                  const label = duration === 300 ? '5-hour' : 'Weekly'
-                  const percent = limit?.usedPercent
-                  return (
-                    <div key={duration} className="col-md-6">
-                      <div className="between">
-                        <strong>{label} limit</strong>
-                        {Number.isFinite(percent) ? percent + '% used' : 'Usage unavailable'}
-                      </div>
-                      {Number.isFinite(percent) && (
-                        <progress aria-label={id + ' ' + label + ' usage'} value={percent} max="100" />
-                      )}
-                      <small>
-                        Next reset{' '}
-                        {limit?.resetsAt
-                          ? new Date(limit.resetsAt * 1000).toLocaleString(undefined, {
-                              month: 'short',
-                              day: 'numeric',
-                              year: 'numeric',
-                              hour: 'numeric',
-                              minute: 'numeric',
-                              second: 'numeric',
-                              timeZoneName: 'short',
-                            })
-                          : 'unavailable'}
-                      </small>
-                    </div>
-                  )
-                })}
-              </div>
-            </div>
-          ),
-      )}
-    </section>
-  )
-}
-export function Dashboard() {
+export function Dashboard({ usage }: { usage: UsageResource }) {
   const worker = useResource<Status>('status', 'worker.changed jobs.changed repositories.changed')
   const repositories = useResource<Repository[]>('repositories', 'repositories.changed')
   const history = useResource<History>('jobs?limit=8', 'jobs.changed')
@@ -310,7 +253,7 @@ export function Dashboard() {
         />
       )}
       <ResourceUsagePanel />
-      <CodexUsage />
+      <CodexUsagePanel resource={usage} />
       <section className="card">
         <h2>Recent errors</h2>
         {s && !s.recent_errors.length && !errors.length ? (
