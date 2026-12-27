@@ -5,7 +5,8 @@ import json
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -47,6 +48,25 @@ class JobScheduler:
         self.finished = finished
         self.condition = threading.Condition()
         self.active: dict[ResourceKey, ExecutionSlot] = {}
+        self.cleaning: set[ResourceKey] = set()
+
+    @contextmanager
+    def reserve_checkout(self, key: ResourceKey) -> Iterator[bool]:
+        with self.condition:
+            reserved = key not in self.active and key not in self.cleaning
+            if reserved:
+                self.cleaning.add(key)
+        try:
+            yield reserved
+        finally:
+            if reserved:
+                with self.condition:
+                    self.cleaning.remove(key)
+                self.changed()
+
+    def cleaning_resources(self) -> set[ResourceKey]:
+        with self.condition:
+            return set(self.cleaning)
 
     def repositories(self) -> set[int]:
         return {key[0] for key in self.resources()}
@@ -64,13 +84,18 @@ class JobScheduler:
             return any(slot.job["id"] == job_id for slot in self.active.values())
 
     def claim(self, queue: Queue, config: dict[str, Any], generations: dict[str, str], blocked: set[str],
-              *, execution_available: bool) -> bool:
+              *, execution_available: bool, recovery_available: bool = True,
+              recovery_requires_checkout: Callable[[sqlite3.Row], bool] | None = None) -> bool:
         with self.condition:
             if len(self.active) >= config["max_concurrent_jobs"]:
                 return False
             # Discovery can change the row's state before its thread exits.
             # Serialize claims with registration and release of these slots.
-            job = queue.claim(generations, blocked, set(self.active), execution_available=execution_available)
+            job = queue.claim(
+                generations, blocked, set(self.active), execution_available=execution_available,
+                cleaning=self.cleaning, recovery_available=recovery_available,
+                recovery_requires_checkout=recovery_requires_checkout,
+            )
             if job is None:
                 return False
             slot = ExecutionSlot(job, config)

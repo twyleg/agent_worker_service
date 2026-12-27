@@ -391,15 +391,17 @@ connections leave queued execution jobs waiting for a usable App Server.
 Publication of already validated results can continue independently.
 
 The Resource usage panel shows CPU utilization across all logical CPUs, used
-memory and swap, and disk usage for the filesystem that contains the service
-directory. It refreshes every five seconds while the dashboard is open.
+memory and swap, and storage on the checkout filesystem. It also shows the
+state filesystem when it is on a different device. The dashboard refreshes
+CPU and memory every five seconds while open and receives live storage changes
+through the worker's WebSocket.
 The sticky header shows Codex service account usage on every page. It shows
 the weekly percentage and includes the 5-hour percentage when available.
 The dashboard's Codex usage panel also shows reset times. Both views refresh
 on load, every minute and when Codex reports a rate-limit change. The web
 interface displays dates and times as `DD.MM.YYYY HH:mm:ss` in the browser's
 local time zone.
-Settings groups configuration into General, Codex and GitHub.
+Settings groups configuration into General, Codex, GitHub and Storage.
 General shows read-only identity and editable worker settings. GitHub groups
 discovery, trusted inviters and invitations. Monitoring and manual reconciliation
 remain on Repositories. Save and Discard apply to edits across configuration
@@ -903,6 +905,86 @@ Use a trusted test repository and the same management login on multiple pages.
    can trigger REST requests.
 7. Repeat through an HTTPS proxy. Confirm `wss://`, authenticated live updates
    and reconnect after a restart.
+
+
+### Checkout storage management
+
+The worker inventories its independent issue and pull request review checkouts
+and periodically collects eligible storage. The dashboard reports checkout
+usage, protected storage and estimated reclaimable space. It counts artifacts
+inside a checkout eligible for complete removal only once. Estimates use
+allocated filesystem blocks and can differ from actual free space gained,
+especially on filesystems with shared blocks, compression or hard links.
+The detailed inventory is cached between scans.
+
+| Storage setting | Default |
+| --- | --- |
+| Automatic garbage collection | Enabled |
+| Cleanup interval | 3600 seconds |
+| Completed checkout retention | 24 hours |
+| Inactive development artifact retention | 24 hours |
+| Low disk warning | 5 GiB |
+| Minimum free space for execution | 2 GiB |
+
+**Settings → Storage** applies these settings to existing installations using
+the same persistent configuration. Retention considers recorded job activity
+and local filesystem activity. A checkout must also satisfy the retention
+period of any artifacts it contains before automatic complete removal.
+
+Artifact cleanup can reclaim an inactive checkout's ignored Python virtual
+environments (`venv` and `.venv`), tox 4 environments, npm installations
+with tracked lockfiles, and pytest caches. Cleanup checks tool-specific
+markers and the Git index. It can remove recognized nested artifacts, such as
+`frontend/node_modules`. Keep local configuration and one-off work outside
+tool-managed environments and caches. A subsequent job may need to recreate
+its development environment or reinstall dependencies.
+
+Complete cleanup considers terminal implementations, closed issues, merged
+workflow pull requests, completed reviews and unmonitored repositories. The
+worker checks that the checkout belongs to the expected repository, verifies
+its working tree and local Git objects against GitHub, and preserves checkouts
+when it cannot establish safety. Untracked and unrecognized ignored files,
+local commits or tags without remote evidence, unusual Git layouts, and
+inaccessible remotes can all prevent complete removal. Running or queued
+jobs, interrupted execution, pending publication and recoverable failed or
+waiting jobs protect their checkout. The collector does not follow directory
+symlinks or traverse mounted subdirectories.
+
+Use **Run cleanup** in the dashboard's **Resource usage** panel even if
+automatic cleanup is disabled. Read the preview and confirm to remove the
+eligible checkouts and artifact directories. To include items still within
+retention, select the checkbox before requesting a preview. The worker checks
+eligibility again when it runs. The dashboard shows progress, results,
+protected items, errors and available disk space after cleanup. The same
+authenticated operations are available through `GET /api/v1/storage`,
+`POST /api/v1/storage/preview` and `POST /api/v1/storage/cleanup`. The
+preview accepts `bypass_retention`. Confirmation requires the returned
+`preview.id` as `preview_id` and `confirmed: true`.
+
+The warning threshold alerts without stopping work. Below the execution
+threshold on either filesystem, new Codex executions wait in the queue.
+Active jobs continue. A saved result with a prepared checkout can still
+complete lightweight publication when sufficient space remains. Under
+critical pressure the worker requests automatic cleanup if enabled, with
+a cooldown between attempts. Scheduling resumes when space recovers.
+If cleanup leaves too little space, use the protection reasons to inspect
+valuable local work and free space on the affected filesystem. Active jobs
+can still fill the disk.
+
+An interrupted removal may leave a hidden `.aws-gc-*` staging directory under
+the checkout root. Check the cleanup diagnostics and its `restore.json` for
+the original location. The worker retries removal of intact, approved staged
+data. For unverified or partially removed data, inspect and back up the
+remaining files. With the service stopped, restore a verified intact checkout
+only if the original path is vacant. Otherwise recover needed work separately
+from the staged files before discarding them. Future jobs can recreate the
+original checkout independently of the staging directory.
+
+Checkout removal leaves the GitHub issue, pull request, published fingerprints,
+job history, results, logs, statistics and Codex session references intact.
+The worker uses published fingerprints to avoid rerunning old task contexts
+after cleanup. New manager feedback can create a fresh checkout through the
+normal job workflow.
 
 ## Systemd user service
 

@@ -304,6 +304,11 @@ class GitHub:
             if method == "PUT" and len(tail) == 2:
                 invitation = repo.add_to_collaborators(tail[1], permission=body["permission"])
                 return snapshot(invitation) if invitation else None
+        if tail == ["git", "matching-refs", "tags"] and method == "GET" and pages:
+            return [snapshot(ref) for ref in repo.get_git_matching_refs("tags/")]
+        if len(tail) == 2 and tail[0] == "compare" and method == "GET":
+            base, head = tail[1].split("...", 1)
+            return repo.compare(base, head, comparison_commits_per_page=1).raw_data
         if tail[:1] == ["branches"] and method == "GET":
             if len(tail) == 1 and pages:
                 return [snapshot(branch) for branch in repo.get_branches()]

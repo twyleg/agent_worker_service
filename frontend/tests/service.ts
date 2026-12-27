@@ -6,6 +6,7 @@ import type {
   ChangeSet,
   ExecutionAttempt,
   ResourceUsage,
+  StorageUsage,
   Usage,
 } from '../src/api/types'
 
@@ -26,6 +27,12 @@ export async function service(page: Page) {
     invitation_manager_enabled: false,
     auto_accept_enabled: false,
     max_concurrent_jobs: 1,
+    automatic_gc_enabled: true,
+    gc_interval: 3600,
+    checkout_retention_hours: 24,
+    artifact_retention_hours: 24,
+    low_disk_warning_gib: 5,
+    minimum_free_space_gib: 2,
   }
   const config = {
     desired,
@@ -99,6 +106,7 @@ export async function service(page: Page) {
     otherRepositories: [] as (typeof repo)[],
     otherJobs: new Map<number, { job: typeof job; activity: ActivitySnapshot }>(),
     resourceUsage,
+    storage: null as StorageUsage | null,
     usage,
     total: 32,
     log: 'first\n'.repeat(200),
@@ -138,6 +146,13 @@ export async function service(page: Page) {
       if (path === 'worker') {
         status.paused = body.paused && status.execution.active_count === 0
         status.pause_pending = body.paused && status.execution.active_count > 0
+      }
+      if (path === 'storage/preview' && state.storage) {
+        state.storage.operation = { trigger: 'preview', phase: 'requested', scanned_checkouts: 0 }
+      }
+      if (path === 'storage/cleanup' && state.storage) {
+        state.storage.operation = { trigger: 'manual', phase: 'requested', scanned_checkouts: 0 }
+        state.storage.preview = null
       }
       if (path === 'config') {
         Object.assign(desired, body)
@@ -194,6 +209,7 @@ export async function service(page: Page) {
       },
       usage: state.usage,
       'resource-usage': state.resourceUsage,
+      storage: state.storage,
       models: { models: ['model-a'] },
       invitations: { trusted: [], invitations: [] },
     }

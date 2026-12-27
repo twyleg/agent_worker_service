@@ -3,7 +3,6 @@ from __future__ import annotations
 import contextlib
 import io
 import json
-import os
 import subprocess
 import sys
 import threading
@@ -16,7 +15,6 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from github import Auth, Github
 
-from agent_worker_service import protection as host
 from agent_worker_service import github_client as client
 from agent_worker_service import workflow, git_operations
 from agent_worker_service import git_credential
@@ -59,6 +57,10 @@ def api_server() -> Iterator[tuple[str, list[tuple[str, str, Any, str | None]]]]
                 result = [{"name": name, "protected": True}]
                 if page == "1":
                     link = f'<{repo_url}/branches?page=2>; rel="next"'
+            elif path == "/repos/owner/project/git/matching-refs/tags%2F":
+                result = [{"ref": "refs/tags/1.0", "object": {"sha": "a" * 40, "type": "commit"}}]
+            elif path == "/repos/owner/project/compare/" + "a" * 40 + "..." + "b" * 40:
+                result = {"status": "ahead", "merge_base_commit": {"sha": "a" * 40}}
             elif path == "/repos/owner/project/branches/main":
                 result = {"name": "main", "protected": True, "protection_url": repo_url + "/branches/main/protection"}
             elif path == "/repos/owner/project/branches/main/protection":
@@ -138,6 +140,21 @@ def adapter(base: str) -> client.GitHub:
         auth=Auth.Token("test-token-sensitive"), base_url=base, per_page=100, retry=0, seconds_between_requests=0, seconds_between_writes=0
     )
     return instance
+
+
+
+def test_storage_verification_uses_read_only_git_refs_and_comparison(api_server: Any) -> None:
+    base, requests = api_server
+    github = adapter(base)
+    repo = "repos/owner/project"
+    try:
+        assert github.items(f"{repo}/git/matching-refs/tags")[0]["object"]["sha"] == "a" * 40
+        comparison = github.api(f"{repo}/compare/{'a' * 40}...{'b' * 40}")
+        assert comparison["status"] == "ahead"
+        assert comparison["merge_base_commit"]["sha"] == "a" * 40
+        assert all(method == "GET" for method, *_ in requests)
+    finally:
+        github.client.close()
 
 
 def test_real_pygithub_pagination_and_workflow_operations(api_server: Any) -> None:
