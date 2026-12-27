@@ -81,7 +81,17 @@ class WorkflowOperations:
         self.eligibility_guard = eligibility_guard or contextlib.nullcontext
         self.progress = progress or (lambda **fields: None)
         self.errors: dict[str, str] = {}
+        self.error_timestamps: dict[str, float] = {}
         self.verification_blockers: set[str] = set()
+
+    def record_error(self, scope: str, message: str) -> None:
+        if self.errors.get(scope) != message:
+            self.errors[scope] = message
+            self.error_timestamps[scope] = time.time()
+
+    def clear_error(self, scope: str) -> None:
+        self.errors.pop(scope, None)
+        self.error_timestamps.pop(scope, None)
 
     def repository_allowed(self, repo: str) -> bool:
         return repo in self.config["repositories"] and self.allowed(repo)
@@ -205,7 +215,7 @@ class JobExecution(WorkflowOperations):
             self.queue.update(job, "queued")
             with self.queue.db:
                 self.queue.investigate(job["repo"], job["issue"], "issue")
-            self.errors[job["repo"]] = str(error)
+            self.record_error(job["repo"], str(error))
             LOGGER.warning("Issue=%s#%s context refresh failed; retained pending investigation", job["repo"], job["issue"])
             return None
         if context is None:
@@ -777,6 +787,7 @@ class DiscoveryWorker(Discovery, WorkflowOperations):
             previous = self.snapshot
             self.snapshot = self.redactor.value({
                 "errors": self.errors.copy(),
+                "error_timestamps": self.error_timestamps.copy(),
                 "last_poll": self.last_poll,
                 "developer": self.config["developer"],
                 "agent_id": self.config.get("agent_id"),

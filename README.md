@@ -691,6 +691,12 @@ Legacy `active_job` and `active` describe the oldest occupied slot and are null
 only when all slots are empty. `pause_pending` means the worker is draining.
 `paused` indicates that the gate is active and the slots are empty.
 
+`GET /status` includes `error_timestamps` keyed by worker error scope and adds
+`recorded_at` and `event_id` to recent failed jobs. `GET /repositories` includes
+`error_recorded_at` for current repository errors. Timestamps are Unix seconds
+and may be null for older records with no recorded error time. Existing state
+directories gain the repository timestamp field automatically at startup.
+
 Examples from a client with access to the service management token file.
 The shell function writes the authorization header to curl's stdin rather
 than placing the credential in an argument.
@@ -745,6 +751,12 @@ runtime configuration field at startup. API clients must omit
 
 The service uses a heartbeat and independent SQLite read connections while
 the execution thread is blocked, so status, history and logs stay available.
+
+The dashboard's Recent errors panel shows job, worker and repository errors
+with timestamps in the browser's local time. Use **Dismiss** for an individual
+error or **Clear all** for the displayed list. Dismissals are saved in that
+browser and affect only the panel. New errors and later failures of the same
+job can still appear.
 
 The management-only `GET /api/v1/resource-usage` endpoint returns
 `cpu_percent` (0–100) and `memory`, `swap` and `disk` objects with

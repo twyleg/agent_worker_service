@@ -68,7 +68,7 @@ class Runtime:
         self.cycle_lock = threading.RLock()
         self.access_wake = threading.Event()
         self.inventory_initialized = threading.Event()
-        self.access_errors: dict[str, str] = {}
+        self.access_errors: dict[str, tuple[str, float]] = {}
         self.access_thread: threading.Thread | None = None
         self.wake = threading.Event()
         self.stopping = threading.Event()
@@ -90,6 +90,7 @@ class Runtime:
         self.context_locks_guard = threading.Lock()
         self.heartbeat: float | None = None
         self.failure = ""
+        self.failure_recorded_at: float | None = None
         self.generations: dict[str, str] = {}
         self.lease = None
         self.log_handler = None
@@ -236,7 +237,7 @@ class Runtime:
                 log=lambda message: self.store.log_reconciliation(identifier, self.redactor.text(message)),
             )
         except RateLimitError as error:
-            worker.errors["poll"] = self.redactor.text(str(error))
+            worker.record_error("poll", self.redactor.text(str(error)))
             worker.phase = "rate-limit cooldown"
             self.store.finish_reconciliation(identifier, self.redactor.text(str(error)),
                                              max(time.time() + 1, getattr(worker.github, "retry_at", 0)))
@@ -357,7 +358,7 @@ class Runtime:
                 if not self.stopping.is_set():
                     self.scheduler_wake.wait(min(cooldown, 60) if cooldown else 60)
         except Exception as error:
-            self.failure = self.redactor.text(str(error))
+            self.record_failure(error)
             LOGGER.exception("Job scheduler stopped unexpectedly")
         finally:
             self.scheduler.drain()
@@ -642,13 +643,32 @@ class Runtime:
         with self.lock:
             access_errors = dict(self.access_errors)
             failure = self.failure
-        result["errors"] = dict(result.get("errors", {}), **access_errors)
+            failure_recorded_at = self.failure_recorded_at
+        errors = dict(result.get("errors", {}))
+        timestamps = dict(result.get("error_timestamps", {}))
+        for scope, (message, recorded_at) in access_errors.items():
+            errors[scope] = message
+            timestamps[scope] = recorded_at
         if failure:
             result["phase"] = "failed"
-            result["errors"] = dict(result.get("errors", {}), worker=failure)
+            errors["worker"] = failure
+            timestamps["worker"] = failure_recorded_at
+        result.update(errors=errors, error_timestamps=timestamps)
         if self.stopping.is_set():
             result["phase"] = "stopping" if result["running"] else "stopped"
         return self.redactor.value(result)
+
+    def record_failure(self, error: Exception) -> None:
+        with self.lock:
+            self.failure = self.redactor.text(str(error))
+            self.failure_recorded_at = time.time()
+
+    def record_access_error(self, scope: str, error: Exception) -> None:
+        message = self.redactor.text(str(error))
+        with self.lock:
+            previous = self.access_errors.get(scope)
+            if previous is None or previous[0] != message:
+                self.access_errors[scope] = (message, time.time())
 
     def healthy(self) -> bool:
         return not self.failure and all(thread is not None and thread.is_alive() for thread in (
@@ -690,8 +710,7 @@ class Runtime:
                 with self.lock:
                     self.access_errors.pop("invitations", None)
             except (RuntimeError, ValueError, OSError, KeyError, TypeError, sqlite3.Error) as error:
-                with self.lock:
-                    self.access_errors["invitations"] = self.redactor.text(str(error))
+                self.record_access_error("invitations", error)
                 LOGGER.warning("Invitation discovery failed: %s", error)
         deferred: set[int] = set()
         if discovery_due:
@@ -700,8 +719,7 @@ class Runtime:
                 with self.lock:
                     self.access_errors.pop("repository discovery", None)
             except (RuntimeError, ValueError, OSError, KeyError, TypeError, sqlite3.Error) as error:
-                with self.lock:
-                    self.access_errors["repository discovery"] = self.redactor.text(str(error))
+                self.record_access_error("repository discovery", error)
                 LOGGER.warning("Repository discovery failed: %s", error)
             finally:
                 self.inventory_initialized.set()
@@ -748,8 +766,7 @@ class Runtime:
                 delay = max(0.1, min(next_discovery, next_invitations) - time.monotonic())
                 self.access_wake.wait(min(delay, 60))
         except Exception as error:
-            with self.lock:
-                self.access_errors["repository discovery"] = self.redactor.text(str(error))
+            self.record_access_error("repository discovery", error)
             LOGGER.exception("Access scheduler stopped unexpectedly")
             self.inventory_initialized.set()
             self.wake.set()
@@ -812,8 +829,8 @@ class Runtime:
                                                      checkout_namespaces={row["name"]: row["checkout_namespace"] for row in records},
                                                      repository_aliases=self.inventory.aliases())
                                 worker.next_responsibility = 0
-                                worker.errors = {key: value for key, value in worker.errors.items()
-                                                 if key in registered}
+                                for scope in worker.errors.keys() - ready.keys():
+                                    worker.clear_error(scope)
                                 worker.verification_blockers.intersection_update(registered)
                             worker.config.update(settings)
                             with self.lock:
@@ -823,15 +840,15 @@ class Runtime:
                                     self.notify("worker.changed")
                         if worker.config["repositories"]:
                             collected, checked, processed_pulls = worker.poll(manual=manual)
-                            worker.errors.pop("poll", None)
+                            worker.clear_error("poll")
                         else:
                             # Access discovery wakes the worker when eligible
                             # repositories become available.
                             worker.phase = "idle"
                             worker.next_responsibility = time.monotonic() + settings["interval"]
-                            worker.errors.pop("poll", None)
+                            worker.clear_error("poll")
                 except Exception as error:
-                    worker.errors["poll"] = self.redactor.text(str(error))
+                    worker.record_error("poll", self.redactor.text(str(error)))
                     worker.phase = "rate-limit cooldown" if isinstance(error, RateLimitError) else "idle"
                     LOGGER.error("Poll failed: %s", error)
                     if isinstance(error, RateLimitError) and manual:
@@ -869,7 +886,7 @@ class Runtime:
                     delay = max(delay, cooldown)
                 self.wake.wait(delay)
         except Exception as error:
-            self.failure = self.redactor.text(str(error))
+            self.record_failure(error)
             LOGGER.exception("Worker stopped unexpectedly")
         finally:
             queue.db.close()

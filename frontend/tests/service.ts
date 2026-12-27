@@ -6,6 +6,7 @@ import type {
   ChangeSet,
   ExecutionAttempt,
   ResourceUsage,
+  Status,
   Usage,
 } from '../src/api/types'
 
@@ -54,8 +55,9 @@ export async function service(page: Page) {
       active_jobs: [] as ActiveExecution[],
     },
     queue: { queued: 1 },
-    errors: {},
-    recent_errors: [],
+    errors: {} as Status['errors'],
+    error_timestamps: {} as Status['error_timestamps'],
+    recent_errors: [] as Status['recent_errors'],
     reconciliation: { pending: [] },
     rate_limit: { remaining: 40, limit: 50, reset: 1800000000 },
   }
@@ -64,6 +66,8 @@ export async function service(page: Page) {
     github_id: 7,
     blacklisted: 0,
     state: 'ready',
+    error: '',
+    error_recorded_at: null as number | null,
     permissions: { push: true },
     reconciliation_status: 'never',
     reconciliation_log: '',

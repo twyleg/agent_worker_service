@@ -3,6 +3,39 @@ import { service, sha } from './service'
 
 test.use({ timezoneId: 'America/Los_Angeles' })
 
+test('recent errors show timestamps and support persistent dismissal', async ({ page }) => {
+  const { state, send, writes } = await service(page)
+  const recordedAt = Date.parse('2026-12-27T15:56:28Z') / 1000
+  state.status.recent_errors = [{ id: 1, error: 'Job failed', event_id: 7, recorded_at: recordedAt }]
+  state.status.errors = { poll: 'Poll failed' }
+  state.status.error_timestamps = { poll: recordedAt + 1 }
+  state.repo.error = 'Repository access denied'
+  await page.goto('/')
+
+  const panel = page.getByRole('region', { name: 'Recent errors' })
+  const job = panel.getByRole('listitem').filter({ hasText: 'Job failed' })
+  await expect(job.getByRole('link')).toHaveAttribute('href', '/jobs/1')
+  await expect(job.locator('time')).toHaveAttribute('datetime', '2026-12-27T15:56:28.000Z')
+  await expect(job.locator('time')).toHaveText('27.12.2026 07:56:28')
+  await expect(panel.getByText('Time unavailable')).toBeVisible()
+
+  await job.getByRole('button', { name: 'Dismiss error for Job #1' }).click()
+  await expect(job).toHaveCount(0)
+  await expect(panel.getByText('Poll failed')).toBeVisible()
+  await expect(panel.getByText('Repository access denied')).toBeVisible()
+  await panel.getByRole('button', { name: 'Clear all' }).click()
+  await expect(panel.getByText('No recent errors.')).toBeVisible()
+  await expect(panel.getByRole('button', { name: 'Clear all' })).toBeDisabled()
+
+  await page.reload()
+  await expect(panel.getByText('No recent errors.')).toBeVisible()
+  state.status.recent_errors[0].event_id = 9
+  send('jobs.changed')
+  await expect(job).toBeVisible()
+  await expect(panel.getByRole('listitem')).toHaveCount(1)
+  expect(writes).toEqual([])
+})
+
 test('dashboard, worker controls, themes and navigation', async ({ page }) => {
   const { writes, sockets, state, send } = await service(page)
   await page.goto('/')

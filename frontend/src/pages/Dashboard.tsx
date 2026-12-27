@@ -5,6 +5,7 @@ import type { ActiveExecution, ActivitySnapshot, History, Status, Repository } f
 import { Heading, Action, Feedback, stamp, Elapsed } from '../components/Common'
 import { CodexUsagePanel, type UsageResource } from '../components/CodexUsage'
 import { RunningTime } from '../components/Activity'
+import { RecentErrors } from '../components/RecentErrors'
 import { JobTable } from './Jobs'
 import { ResourceUsagePanel } from './ResourceUsage'
 
@@ -258,10 +259,6 @@ export function Dashboard({ usage }: { usage: UsageResource }) {
   )
   const s = worker.data
   const repos = repositories.data || []
-  const errors = [
-    ...Object.entries(s?.errors || {}),
-    ...repos.filter((r) => r.error).map((r) => [r.name, r.error]),
-  ]
   return (
     <>
       <Feedback resource={worker} />
@@ -269,25 +266,7 @@ export function Dashboard({ usage }: { usage: UsageResource }) {
       {s && <Summary status={s} repos={repos} />}
       <ResourceUsagePanel />
       <CodexUsagePanel resource={usage} />
-      <section className="card">
-        <h2>Recent errors</h2>
-        {s && !s.recent_errors.length && !errors.length ? (
-          <p className="text-body-secondary">No current errors.</p>
-        ) : (
-          <ul className="text-danger-emphasis">
-            {s?.recent_errors.map((job) => (
-              <li key={job.id}>
-                <Link to={'/jobs/' + job.id}>Job #{job.id}</Link> {job.error}
-              </li>
-            ))}
-            {errors.map(([scope, error]) => (
-              <li key={scope}>
-                <strong>{scope}</strong> {error}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
+      <RecentErrors status={s} repositories={repositories.data} />
       <section className="card">
         <div className="between">
           <h2>Recent jobs</h2>
