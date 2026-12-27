@@ -153,7 +153,7 @@ export async function service(page: Page) {
     }
     const responses: Record<string, unknown> = {
       session: { csrf: 'current-token' },
-      version: { version: '1.0' },
+      version: { version: '1.0', build_time: '2026-12-27T15:56:28Z' },
       status,
       config,
       software,

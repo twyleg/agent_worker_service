@@ -17,23 +17,35 @@ const headings = [
   'Reconciliation status',
 ]
 const statuses = {
-  all: 'All',
   monitored: 'Monitored',
   blacklisted: 'Blacklisted',
   insufficient: 'Insufficient permissions',
   blocked: 'Blocked',
   inaccessible: 'No longer accessible',
 }
+const visibilityOptions = ['public', 'private', 'Unknown']
+const permissionOptions = ['admin', 'maintain', 'push', 'triage', 'pull', 'None', 'Unknown']
+
+function permissionsFor(repo: Repository): string[] {
+  if (!repo.permissions) return ['Unknown']
+  const permissions = Object.keys(repo.permissions).filter((key) => repo.permissions?.[key])
+  return permissions.length ? permissions : ['None']
+}
+
+function monitoringStates(repo: Repository): string[] {
+  if (repo.state === 'ready') return [repo.blacklisted ? 'blacklisted' : 'monitored']
+  return repo.blacklisted ? [repo.state, 'blacklisted'] : [repo.state]
+}
+
+function matchesSelection(selected: string[], values: string[]) {
+  return !selected.length || selected.some((value) => values.includes(value))
+}
+
 function cells(repo: Repository) {
-  const permissions = repo.permissions
-    ? Object.keys(repo.permissions)
-        .filter((key) => repo.permissions?.[key])
-        .join(', ') || 'None'
-    : 'Unknown'
   return [
     repo.name,
     repo.visibility || 'Unknown',
-    permissions,
+    permissionsFor(repo).join(', '),
     repo.state + (repo.blacklisted ? ' · Blacklisted' : ''),
     repo.blacklisted ? 'No' : 'Yes',
     repo.unrestricted ? 'Yes' : 'No',
@@ -42,18 +54,55 @@ function cells(repo: Repository) {
     repo.reconciliation_status === 'succeeded' ? 'Completed (succeeded)' : repo.reconciliation_status,
   ]
 }
-function matches(repo: Repository, params: URLSearchParams, filters: Record<number, string>) {
-  const status = params.get('status')
-  if (status === 'monitored' && (repo.state !== 'ready' || repo.blacklisted)) return false
-  if (status === 'blacklisted' && !repo.blacklisted) return false
-  if (['insufficient', 'inaccessible', 'blocked'].includes(status || '') && repo.state !== status)
-    return false
-  if (!repo.name.toLowerCase().includes((params.get('search') || '').toLowerCase())) return false
+function matchesText(repo: Repository, filters: Record<number, string>) {
   const values = cells(repo)
-  values[3] += ' ' + repo.error
   values[8] += ' ' + repo.reconciliation_error
   return values.every((value, index) =>
     value.toLowerCase().includes(filters[index]?.trim().toLowerCase() || ''),
+  )
+}
+
+function ChecklistFilter({
+  label,
+  options,
+  selected,
+  onChange,
+  labels,
+}: {
+  label: string
+  options: string[]
+  selected: string[]
+  onChange: (selection: string[]) => void
+  labels?: Record<string, string>
+}) {
+  const selectionLabel = selected.length ? selected.length + ' selected' : 'All'
+  return (
+    <details className="column-filter">
+      <summary
+        className="form-control form-control-sm dropdown-toggle"
+        aria-label={'Filter ' + label + ': ' + selectionLabel}
+      >
+        {selectionLabel}
+      </summary>
+      <div className="column-filter-options border rounded p-2" role="group" aria-label={label}>
+        {options.map((option) => (
+          <label key={option} className="d-flex align-items-baseline gap-2">
+            <input
+              type="checkbox"
+              checked={selected.includes(option)}
+              onChange={(event) =>
+                onChange(
+                  event.target.checked
+                    ? [...selected, option]
+                    : selected.filter((value) => value !== option),
+                )
+              }
+            />
+            {labels && Object.hasOwn(labels, option) ? labels[option] : option}
+          </label>
+        ))}
+      </div>
+    </details>
   )
 }
 function Toggle({
@@ -237,24 +286,98 @@ function Row({
   )
 }
 export function Repositories() {
-  const [params, set] = useSearchParams()
-  const [filters, filter] = useState<Record<number, string>>({})
+  const [params, setParams] = useSearchParams()
+  const [otherTextFilters, setOtherTextFilters] = useState<Record<number, string>>({})
+  const [visibility, setVisibility] = useState<string[]>([])
+  const [permissions, setPermissions] = useState<string[]>([])
   const repos = useResource<Repository[]>('repositories', 'repositories.changed')
   const worker = useResource<Status>('status', 'worker.changed repositories.changed')
   const config = useResource<Config>('config', 'configuration.changed')
+
+  const inventory = repos.data ?? []
+  const visibilityValues = [
+    ...new Set([
+      ...visibilityOptions,
+      ...inventory.map((repo) => repo.visibility || 'Unknown'),
+      ...visibility,
+    ]),
+  ]
+  const permissionValues = [
+    ...new Set([...permissionOptions, ...inventory.flatMap(permissionsFor), ...permissions]),
+  ]
+  const monitoringValues = [
+    ...new Set([...Object.keys(statuses), ...inventory.flatMap(monitoringStates)]),
+  ]
+  const monitoring = params.getAll('status').filter((status) => status !== 'all')
+  const search = params.get('search') ?? ''
+  const textFilters: Record<number, string> = { ...otherTextFilters, 0: search }
+
+  function updateQuery(key: string, values: string[]) {
+    const next = new URLSearchParams(params)
+    next.delete(key)
+    for (const value of values) next.append(key, value)
+    setParams(next, { replace: true })
+  }
+
   function input(index: number) {
+    if (index === 1) {
+      return (
+        <ChecklistFilter
+          label={headings[index]}
+          options={visibilityValues}
+          selected={visibility}
+          onChange={setVisibility}
+        />
+      )
+    }
+    if (index === 2) {
+      return (
+        <ChecklistFilter
+          label={headings[index]}
+          options={permissionValues}
+          selected={permissions}
+          onChange={setPermissions}
+        />
+      )
+    }
+    if (index === 3) {
+      return (
+        <ChecklistFilter
+          label={headings[index]}
+          options={[...new Set([...monitoringValues, ...monitoring])]}
+          selected={monitoring}
+          onChange={(selection) => updateQuery('status', selection)}
+          labels={statuses}
+        />
+      )
+    }
     return (
       <input
         className="form-control form-control-sm"
         type="search"
         aria-label={'Filter ' + headings[index]}
         placeholder={index === 4 || index === 5 ? 'Yes / No' : headings[index]}
-        value={filters[index] || ''}
-        onChange={(event) => filter({ ...filters, [index]: event.target.value })}
+        value={textFilters[index] || ''}
+        onChange={(event) => {
+          const value = event.target.value
+          if (index === 0) {
+            updateQuery('search', value ? [value] : [])
+          } else {
+            setOtherTextFilters({ ...otherTextFilters, [index]: value })
+          }
+        }}
       />
     )
   }
-  const rows = repos.data?.map((repo) => ({ repo, hidden: !matches(repo, params, filters) }))
+  const rows = repos.data?.map((repo) => ({
+    repo,
+    hidden: !(
+      matchesSelection(visibility, [repo.visibility || 'Unknown']) &&
+      matchesSelection(permissions, permissionsFor(repo)) &&
+      matchesSelection(monitoring, monitoringStates(repo)) &&
+      matchesText(repo, textFilters)
+    ),
+  }))
   return (
     <>
       <Heading title="Repositories" subtitle="Repositories accessible to the machine account">
@@ -262,31 +385,6 @@ export function Repositories() {
           Refresh repositories
         </Action>
       </Heading>
-      <form
-        key={params.toString()}
-        className="filters"
-        onSubmit={(event) => {
-          event.preventDefault()
-          const form = new FormData(event.currentTarget)
-          set({ search: String(form.get('search')), status: String(form.get('status')) })
-        }}
-      >
-        <label>
-          Search
-          <input className="form-control" name="search" defaultValue={params.get('search') || ''} />
-        </label>
-        <label>
-          Status
-          <select className="form-select" name="status" defaultValue={params.get('status') || 'all'}>
-            {Object.entries(statuses).map(([key, title]) => (
-              <option key={key} value={key}>
-                {title}
-              </option>
-            ))}
-          </select>
-        </label>
-        <button className="btn btn-primary">Filter</button>
-      </form>
       <Feedback resource={repos} />
       <Feedback resource={worker} />
       <Feedback resource={config} />

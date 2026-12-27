@@ -4,6 +4,11 @@ import { service, sha } from './service'
 test('dashboard, worker controls, themes and navigation', async ({ page }) => {
   const { writes, sockets, state, send } = await service(page)
   await page.goto('/')
+  const header = page.getByRole('banner')
+  await expect(header.getByRole('status')).toHaveAttribute('title', 'Connected')
+  await expect(header.getByRole('button', { name: 'Refresh' })).toHaveCount(0)
+  await expect(header.getByText('v1.0')).toBeVisible()
+  await expect(header.locator('time')).toHaveAttribute('datetime', '2026-12-27T15:56:28Z')
   await expect(page.getByText('42% used')).toBeVisible()
   await expect(page.getByText('Usage unavailable')).toBeVisible()
   await expect(page.locator('.stats article')).toHaveCount(4)
@@ -28,15 +33,25 @@ test('dashboard, worker controls, themes and navigation', async ({ page }) => {
   await expect(page.getByText(/40 of 50/)).toBeVisible()
   await page.emulateMedia({ colorScheme: 'dark' })
   await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'dark')
-  await page.getByLabel('Theme').selectOption('light')
+  const theme = header.getByRole('radiogroup', { name: 'Theme' })
+  await expect(theme.getByRole('radio').nth(0)).toHaveAccessibleName('Light')
+  await expect(theme.getByRole('radio').nth(1)).toHaveAccessibleName('System')
+  await expect(theme.getByRole('radio').nth(2)).toHaveAccessibleName('Dark')
+  await expect(theme.getByRole('radio', { name: 'System' })).toBeChecked()
+  await theme.getByRole('radio', { name: 'System' }).press('ArrowLeft')
+  await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'light')
   await page.getByRole('link', { name: 'Job history' }).click()
   await page.getByRole('link', { name: 'Repositories' }).click()
   await page.getByRole('link', { name: 'Settings' }).click()
   expect(sockets).toHaveLength(1)
   await page.reload()
   await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'light')
-  await page.getByLabel('Theme').selectOption('dark')
+  await theme.locator('label[title="Dark"]').click()
   await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'dark')
+  await page.emulateMedia({ colorScheme: 'light' })
+  await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'dark')
+  await theme.locator('label[title="System"]').click()
+  await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'light')
 })
 test('resource usage refreshes only while the dashboard is open', async ({ page }) => {
   const { state, reads } = await service(page)
@@ -122,7 +137,7 @@ test('direct job access, scoped cursor updates and scroll follow', async ({ page
 test('inventory filters, reconciliation and monitoring survive refresh', async ({ page }) => {
   const { state, send, writes } = await service(page)
   await page.goto('/repositories')
-  await expect(page.getByRole('searchbox', { includeHidden: true })).toHaveCount(9)
+  await expect(page.getByRole('searchbox', { includeHidden: true })).toHaveCount(6)
   await page.getByLabel('Filter Repository', { exact: true }).fill('missing')
   await expect(page.getByText('No matching repositories.')).toBeVisible()
   await page.getByLabel('Filter Repository', { exact: true }).fill('example')
@@ -139,6 +154,61 @@ test('inventory filters, reconciliation and monitoring survive refresh', async (
   await page.getByLabel('Enable monitoring for example/project').click()
   await expect(page.getByText('ready · Blacklisted')).toBeVisible()
   expect(writes.at(-1)).toEqual({ path: 'repository-identities/7/monitoring', body: { enabled: false } })
+})
+
+test('repository dropdown filters combine selections and preserve bookmarked filters', async ({
+  page,
+}) => {
+  const { state, send } = await service(page)
+  const publicRepo = { ...state.repo, visibility: 'public' }
+  const privateRepo = {
+    ...publicRepo,
+    github_id: 8,
+    name: 'example/private',
+    visibility: 'private',
+    permissions: { pull: true },
+    state: 'insufficient',
+  }
+  await page.route('**/api/v1/repositories', (route) =>
+    route.fulfill({ json: [publicRepo, privateRepo] }),
+  )
+  await page.goto('/repositories?search=example&status=monitored')
+  const project = page.getByRole('link', { name: publicRepo.name })
+  const privateProject = page.getByRole('link', { name: privateRepo.name })
+  const openFilter = (label: string) => page.getByLabel(new RegExp('^Filter ' + label + ':')).click()
+  const option = (label: string, value: string) =>
+    page
+      .getByRole('group', { name: label, exact: true })
+      .getByRole('checkbox', { name: value, exact: true })
+
+  await expect(page.getByRole('searchbox', { name: 'Filter Repository', exact: true })).toHaveValue(
+    'example',
+  )
+  await expect(project).toBeVisible()
+  await expect(privateProject).toBeHidden()
+  await openFilter('Monitoring status')
+  await expect(option('Monitoring status', 'Monitored')).toBeChecked()
+  await option('Monitoring status', 'Insufficient permissions').click()
+  await expect(option('Monitoring status', 'Insufficient permissions')).toBeChecked()
+  await expect(privateProject).toBeVisible()
+  await expect(project).toBeVisible()
+
+  await openFilter('Visibility')
+  await option('Visibility', 'private').check()
+  await expect(privateProject).toBeVisible()
+  await expect(project).toBeHidden()
+  await openFilter('Permissions')
+  await option('Permissions', 'push').check()
+  await expect(page.getByText('No matching repositories.')).toBeVisible()
+  await option('Permissions', 'pull').check()
+  await expect(privateProject).toBeVisible()
+  privateRepo.permissions = { pull: false }
+  send('repositories.changed')
+  await expect(page.getByText('No matching repositories.')).toBeVisible()
+  await expect(option('Permissions', 'pull')).toBeChecked()
+  await option('Permissions', 'push').uncheck()
+  await option('Permissions', 'pull').uncheck()
+  await expect(privateProject).toBeVisible()
 })
 test('settings preserve drafts through conflicts, errors and reconnect', async ({ page }) => {
   const { state, send, sockets, writes } = await service(page)
@@ -250,6 +320,9 @@ test('mobile layout keeps wide content inside scroll containers', async ({ page 
       360,
     )
   }
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(0)
+  await expect.poll(async () => (await page.getByRole('banner').boundingBox())?.y).toBe(0)
 })
 
 test('log catch-up drains chunks and handles rotation without mixing files', async ({ page }) => {

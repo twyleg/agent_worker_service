@@ -135,8 +135,11 @@ membership affiliations, for both public and private repositories. Public
 repositories outside those affiliations are excluded. The default discovery
 interval is 60 seconds, separate from the issue and notification intervals.
 The repository page shows access, effective permissions, monitoring state,
-last discovery and the local execution opt-in. Type in the column filters to
-search the displayed inventory immediately. Use the two checkboxes at the
+last discovery and the local execution opt-in. The column filters update the
+inventory immediately. Open the visibility, permissions or monitoring dropdown
+to select multiple values. A repository must match at least one selection in
+each filtered column. A dropdown with no selections shows all values.
+Use the two checkboxes at the
 right of each row to enable monitoring or allow unrestricted execution.
 Use **Refresh repositories**
 to request discovery immediately. Full paginated responses are collected and
@@ -1205,8 +1208,11 @@ convention. Untagged checkouts report a development version including the
 commit hash. Use a full Git checkout with tags when building releases.
 The build embeds the calculated version in the wheel and source distribution,
 so installed packages can report their version independently of Git.
-The build configuration remains in `pyproject.toml`, with a minimal `setup.py`
-for Versioneer's setuptools hooks.
+`/api/v1/version` also returns `build_time`, the wheel build timestamp in UTC,
+which the dashboard displays below the version. Wheel builds honor
+`SOURCE_DATE_EPOCH` when set. Source and editable installs return `null`.
+The build configuration remains in `pyproject.toml`, with `setup.py` providing
+Versioneer's setuptools hooks and recording the wheel build timestamp.
 
 ### Frontend development
 

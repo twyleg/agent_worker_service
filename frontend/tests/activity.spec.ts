@@ -327,7 +327,7 @@ test('historical jobs and safe Markdown in both themes', async ({ page }) => {
   await expect(page.locator('.activity-markdown pre code')).toContainText('print("test")')
   await expect(page.locator('.activity-markdown img')).toHaveCount(0)
   await expect(page.locator('.activity-markdown a')).not.toHaveAttribute('href', /javascript:/)
-  await page.getByLabel('Theme').selectOption('dark')
+  await page.locator('label[for="theme-dark"]').click()
   await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'dark')
   await page.setViewportSize({ width: 360, height: 740 })
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360)
@@ -388,7 +388,7 @@ test('capture rendered activity views', async ({ page }) => {
       .join('\n') + '\n'
   await page.setViewportSize({ width: 1366, height: 950 })
   await page.goto('/jobs/1')
-  await page.getByLabel('Theme').selectOption('light')
+  await page.locator('label[for="theme-light"]').click()
   await expect(page.getByText('Running pytest tests/test_activity.py', { exact: true })).toBeVisible()
   const command = page.locator('.activity-entry').filter({ hasText: 'pytest tests/test_activity.py' })
   await command.locator('summary').click()
@@ -403,14 +403,14 @@ test('capture rendered activity views', async ({ page }) => {
     fullPage: true,
     animations: 'disabled',
   })
-  await page.getByLabel('Theme').selectOption('dark')
+  await page.locator('label[for="theme-dark"]').click()
   await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'dark')
   await page.screenshot({
     path: `${destination}/activity-timeline-dark.png`,
     fullPage: true,
     animations: 'disabled',
   })
-  await page.getByLabel('Theme').selectOption('light')
+  await page.locator('label[for="theme-light"]').click()
   await page.getByRole('tab', { name: 'Changes' }).click()
   await page.locator('.change-file').first().locator('summary').click()
   await expect(page.locator('.diff-add').first()).toBeVisible()
