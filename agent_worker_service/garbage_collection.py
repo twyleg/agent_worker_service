@@ -31,6 +31,7 @@ from agent_worker_service.checkout_git import (
     CheckoutGit,
     artifact_policy,
     find_artifacts,
+    recognized_artifact,
 )
 from agent_worker_service.checkout_inventory import (
     MAX_ID,
@@ -742,9 +743,9 @@ class GarbageCollector:
         artifact_paths = ["/".join(artifact.parts) + "/" for artifact in artifacts]
         if any(
             not any(path.startswith(prefix) for prefix in artifact_paths)
-            for path in candidate.tree.empty_directories
+            for path in candidate.tree.git_placeholders
         ):
-            candidate.reason = "Checkout contains unrecognized empty directories"
+            candidate.reason = "Checkout contains unrecognized .git files"
             return
         branch = branch_name(checkout.number) if checkout.kind == "issue" else ""
         candidate.reason = git.complete_protection(ignored, artifacts, branch=branch) or ""
@@ -849,12 +850,20 @@ class GarbageCollector:
             git = CheckoutGit(fd, root.mount, Path(scratch))
             assert checkout.repository is not None
             path = "/".join(artifact) + "/"
+            tracked = git.tracked()
             if (
                 git.origin not in checkout.repository.aliases
                 or path not in git.ignored()
-                or any(name.startswith(path) for name in git.tracked())
+                or any(name.startswith(path) for name in tracked)
             ):
                 raise UnsafeCheckout("Development artifact is no longer ignored or contains tracked files")
+            parent = path[: -len(artifact[-1]) - 1]
+            with (
+                root.open(checkout.parts + artifact[:-1]) as parent_fd,
+                root.open(checkout.parts + artifact) as target,
+            ):
+                if not recognized_artifact(target, artifact[-1], parent_fd, parent, tracked, root.mount):
+                    raise UnsafeCheckout("Development artifact markers changed during cleanup")
 
         def validate() -> None:
             if artifact_policy(root, checkout.parts, artifact) != policy:

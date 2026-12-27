@@ -474,9 +474,15 @@ test('storage preview, confirmation, progress and warnings update live', async (
   }
   await page.goto('/')
   const resources = page.getByRole('region', { name: 'Resource usage' })
+  const disk = resources.getByRole('progressbar', { name: 'Service disk usage' })
+  await expect(disk).toHaveAttribute('value', '95')
+  await expect(resources.getByText('19 GiB of 20 GiB')).toBeVisible()
+  await expect(resources.getByRole('progressbar', { name: 'Checkout filesystem usage' })).toBeHidden()
+  await expect(resources.getByRole('button', { name: 'Run cleanup' })).toBeHidden()
+  await expect(resources.getByRole('alert')).toContainText('Insufficient disk space for execution')
+  await resources.getByText('Checkout storage', { exact: true }).click()
   await expect(resources.getByRole('progressbar', { name: 'Checkout filesystem usage' })).toHaveAttribute('value', '95')
   await expect(resources.getByText('10 GiB · 3 GiB protected')).toBeVisible()
-  await expect(resources.getByRole('alert')).toContainText('Insufficient disk space for execution')
   await resources.getByLabel('Include checkouts and artifacts still in retention').check()
   await resources.getByRole('button', { name: 'Run cleanup' }).click()
   await expect.poll(() => writes[0]).toEqual({ path: 'storage/preview', body: { bypass_retention: true } })
@@ -507,7 +513,7 @@ test('storage preview, confirmation, progress and warnings update live', async (
     available_bytes: 6 * gib,
     estimated_reclaimed_bytes: 5 * gib,
     errors: 1,
-    diagnostics: ['Could not remove artifact'],
+    diagnostics: ['Could not remove artifact', ...Array.from({ length: 25 }, (_, index) => `Diagnostic ${index}`)],
   }
   state.storage.level = 'normal'
   state.storage.execution_blocker = null
@@ -516,8 +522,14 @@ test('storage preview, confirmation, progress and warnings update live', async (
   await expect(resources.getByText(/Removed 1 checkout and 3 artifact directories/)).toBeVisible()
   await expect(resources.getByText(/6 GiB available on the checkout filesystem after cleanup/)).toBeVisible()
   await expect(resources.getByText('Cleanup errors · 1')).toBeVisible()
+  await expect(resources.getByText('Could not remove artifact')).toBeHidden()
   await resources.getByText('Protection reasons and cleanup diagnostics').click()
   await expect(resources.getByText('Could not remove artifact')).toBeVisible()
+  const diagnostics = resources.locator('.cleanup-diagnostics')
+  await expect.poll(() => diagnostics.evaluate((list) => list.scrollHeight > list.clientHeight)).toBe(true)
+  await resources.getByText('Checkout storage', { exact: true }).click()
+  await expect(resources.getByText('Could not remove artifact')).toBeHidden()
+  await expect(disk).toBeVisible()
   await expect(resources.getByRole('alert')).toHaveCount(0)
 
   await page.getByRole('link', { name: 'Job history' }).click()

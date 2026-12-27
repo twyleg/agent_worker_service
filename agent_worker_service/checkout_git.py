@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import stat
 import subprocess
@@ -170,6 +171,7 @@ class CheckoutGit:
             "--ignored",
             "--exclude-standard",
             "--directory",
+            "--no-empty-directory",
             "-z",
         )
         return set(ignored.rstrip("\0").split("\0")) - {""}
@@ -242,86 +244,204 @@ class CheckoutGit:
         return reachable
 
 
-def tox_temporary_files(fd: int, mount: str) -> bool:
-    with directory(fd, ".tmp", mount) as temporary:
-        entries = set(os.listdir(temporary))
-        if not entries:
-            return True
-        if entries != {"package"}:
-            return False
-        with directory(temporary, "package", mount) as packages:
-            for name in os.listdir(packages):
-                if not name.isascii() or not name.isdecimal():
-                    return False
-                with directory(packages, name, mount) as package:
-                    if any(not entry.endswith((".whl", ".tar.gz", ".zip")) for entry in os.listdir(package)):
-                        return False
+def regular_empty_file(info: os.stat_result) -> bool:
+    return stat.S_ISREG(info.st_mode) and info.st_size == 0
+
+
+def cache_tag(fd: int) -> bool:
+    return read_marker(fd, "CACHEDIR.TAG", 4096).splitlines()[:1] == [CACHE_TAG]
+
+
+def python_environment(fd: int, mount: str) -> bool:
+    config = read_marker(fd, "pyvenv.cfg", 65536)
+    if not re.search(r"^home\s*=\s*\S", config, re.MULTILINE):
+        return False
+    with directory(fd, "bin", mount) as binary:
+        for name in os.listdir(binary):
+            if re.fullmatch(r"python(?:3(?:\.[0-9]+)?)?", name):
+                mode = os.stat(name, dir_fd=binary, follow_symlinks=False).st_mode
+                if stat.S_ISREG(mode) or stat.S_ISLNK(mode):
+                    return True
+    return False
+
+
+def tox_package_output(fd: int, mount: str, *, staging: bool = True) -> bool:
+    for name in os.listdir(fd):
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if regular_empty_file(info) and re.fullmatch(r"(?:file|[0-9]*)\.lock", name):
+            continue
+        if stat.S_ISREG(info.st_mode) and name.endswith((".whl", ".tar.gz", ".zip")):
+            continue
+        if staging and re.fullmatch(r"[0-9]+", name) and stat.S_ISDIR(info.st_mode):
+            with directory(fd, name, mount) as package:
+                if tox_package_output(package, mount, staging=False):
+                    continue
+        return False
     return True
 
 
-def recognized_artifact(fd: int, name: str, parent: str, tracked: set[str], mount: str) -> bool:
+def tox_bootstrap(fd: int, mount: str) -> bool:
+    for name in os.listdir(fd):
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if re.fullmatch(r"[0-9a-f]{16}\.lock", name) and regular_empty_file(info):
+            continue
+        if not (re.fullmatch(r"[0-9a-f]{16}", name) and stat.S_ISDIR(info.st_mode)):
+            return False
+        with directory(fd, name, mount) as env:
+            if not python_environment(env, mount):
+                return False
+    return True
+
+
+def tox_artifact(fd: int, names: set[str], mount: str) -> bool:
+    # Tox work directories mix environments, lock files and build caches.
+    # Treat a known lock as a file before trying to open environment directories.
+    for name in names - {"CACHEDIR.TAG", ".gitignore"}:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if re.fullmatch(r"[A-Za-z0-9_.-]*\.lock", name) and regular_empty_file(info):
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        with directory(fd, name, mount) as entry:
+            files = set(os.listdir(entry))
+            if name == ".tmp":
+                if not files:
+                    continue
+                if files == {"package"}:
+                    with directory(entry, "package", mount) as packages:
+                        if tox_package_output(packages, mount):
+                            continue
+                return False
+            if name == ".virtualenv-bootstrap":
+                if tox_bootstrap(entry, mount):
+                    continue
+                return False
+            if (
+                re.fullmatch(r"\.pkg(?:-[A-Za-z0-9]+)?", name)
+                and files <= {"file.lock"}
+                and (
+                    not files or regular_empty_file(os.stat("file.lock", dir_fd=entry, follow_symlinks=False))
+                )
+            ):
+                continue
+            details = json.loads(read_marker(entry, ".tox-info.json"))
+            environment = details.get("ToxEnv") if isinstance(details, dict) else None
+            if not isinstance(environment, dict) or environment.get("name") != name:
+                return False
+            if not python_environment(entry, mount):
+                return False
+    return True
+
+
+def vite_cache(fd: int, mount: str) -> bool:
+    names = set(os.listdir(fd))
+    if not names or names - {"deps", "deps_ssr"}:
+        return False
+    for name in names:
+        with directory(fd, name, mount) as cache:
+            metadata = json.loads(read_marker(cache, "_metadata.json"))
+            if not isinstance(metadata, dict) or not isinstance(metadata.get("browserHash"), str):
+                return False
+            if not all(isinstance(metadata.get(field), dict) for field in ("optimized", "chunks")):
+                return False
+    return True
+
+
+def npm_artifact(fd: int, parent_fd: int, lockfile: str, mount: str) -> bool:
+    lock = json.loads(read_marker(parent_fd, lockfile, 32 * 1024**2))
+    packages = lock.get("packages") if isinstance(lock, dict) else None
+    if not isinstance(packages, dict) or lock.get("lockfileVersion") not in (2, 3):
+        return False
+
+    def installed(parent: int, name: str, path: str) -> bool:
+        entry = packages.get("node_modules/" + path)
+        if not isinstance(entry, dict):
+            return False
+        mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+        if stat.S_ISLNK(mode):
+            container = posixpath.dirname("node_modules/" + path)
+            resolved = entry.get("resolved")
+            link = os.readlink(name, dir_fd=parent)
+            return (
+                entry.get("link") is True
+                and isinstance(resolved, str)
+                and not posixpath.isabs(resolved)
+                and not posixpath.isabs(link)
+                and posixpath.normpath(posixpath.join(container, link)) == posixpath.normpath(resolved)
+                and not posixpath.normpath(resolved).startswith("../")
+            )
+        if not stat.S_ISDIR(mode):
+            return False
+        # A tracked lockfile identifies the packages that can be reinstalled.
+        # The generated installation lock is optional and can include extras.
+        with directory(parent, name, mount) as package:
+            manifest = json.loads(read_marker(package, "package.json"))
+        return (
+            isinstance(manifest, dict)
+            and isinstance(entry.get("version"), str)
+            and manifest.get("version") == entry["version"]
+            and manifest.get("name") == entry.get("name", path)
+        )
+
+    package_seen = False
+    for name in set(os.listdir(fd)) - {".bin", ".package-lock.json"}:
+        if name in {".cache", ".vite", ".vite-temp"}:
+            with directory(fd, name, mount) as cache:
+                if not os.listdir(cache):
+                    continue
+                if name == ".cache" and cache_tag(cache):
+                    continue
+                if name == ".vite" and "node_modules/vite" in packages and vite_cache(cache, mount):
+                    continue
+            return False
+        if name.startswith("@"):
+            with directory(fd, name, mount) as scope:
+                members = os.listdir(scope)
+                if not all(installed(scope, package, f"{name}/{package}") for package in members):
+                    return False
+                package_seen = package_seen or bool(members)
+        elif installed(fd, name, name):
+            package_seen = True
+        else:
+            return False
+    return package_seen
+
+
+def recognized_artifact(
+    fd: int, name: str, parent_fd: int, parent: str, tracked: set[str], mount: str
+) -> bool:
     names = set(os.listdir(fd))
     if name in {"venv", ".venv"}:
-        # POSIX venv and virtualenv both write this marker and interpreter.
-        # The allowlist keeps custom top-level files out of the removal set.
-        if not names <= {
+        # uv and virtualenv can add locks, cache tags and documentation.
+        if ".lock" in names and not regular_empty_file(os.stat(".lock", dir_fd=fd, follow_symlinks=False)):
+            return False
+        layout = {
             "pyvenv.cfg",
             "bin",
             "include",
             "lib",
             "lib64",
             "share",
+            "man",
             ".gitignore",
             "CACHEDIR.TAG",
-        }:
-            return False
-        config = read_marker(fd, "pyvenv.cfg", 65536)
-        if not re.search(r"^home\s*=\s*\S", config, re.MULTILINE):
-            return False
-        with directory(fd, "bin", mount) as binary:
-            interpreter = os.stat("python", dir_fd=binary, follow_symlinks=False)
-        return stat.S_ISREG(interpreter.st_mode) or stat.S_ISLNK(interpreter.st_mode)
+            ".lock",
+        }
+        return names <= layout and python_environment(fd, mount)
     if name == "node_modules":
-        if (
-            parent + "package.json" not in tracked
-            or not {parent + "package-lock.json", parent + "npm-shrinkwrap.json"} & tracked
-        ):
+        if parent + "package.json" not in tracked:
             return False
-        lock = json.loads(read_marker(fd, ".package-lock.json", 32 * 1024**2))
-        packages = lock.get("packages") if isinstance(lock, dict) else None
-        if not isinstance(packages, dict) or lock.get("lockfileVersion") not in (2, 3):
-            return False
-        roots = {path.split("/")[1] for path in packages if path.startswith("node_modules/")}
-        if not names <= roots | {".bin", ".package-lock.json"}:
-            return False
-        for scope in sorted(item for item in names if item.startswith("@")):
-            with directory(fd, scope, mount) as scoped:
-                if any(f"node_modules/{scope}/{package}" not in packages for package in os.listdir(scoped)):
-                    return False
-        return True
-    if not read_marker(fd, "CACHEDIR.TAG", 4096).startswith(CACHE_TAG + "\n"):
+        for lockfile in ("npm-shrinkwrap.json", "package-lock.json"):
+            if parent + lockfile in tracked:
+                return npm_artifact(fd, parent_fd, lockfile, mount)
+        return False
+    if not cache_tag(fd):
         return False
     if name == ".pytest_cache":
         return names <= {"CACHEDIR.TAG", "README.md", ".gitignore", "v"}
     if not {parent + file for file in ("tox.ini", "tox.toml", "pyproject.toml", "setup.cfg")} & tracked:
         return False
-    if ".tmp" in names and not tox_temporary_files(fd, mount):
-        return False
-    for environment in names - {"CACHEDIR.TAG", ".gitignore", ".lock", ".tmp"}:
-        try:
-            with directory(fd, environment, mount) as tox:
-                files = set(os.listdir(tox))
-                if re.fullmatch(r"\.pkg(?:-[A-Za-z0-9]+)?", environment) and files <= {"file.lock"}:
-                    # tox can reserve a package environment before creating it.
-                    continue
-                details = json.loads(read_marker(tox, ".tox-info.json"))
-                if not isinstance(details, dict) or (details.get("ToxEnv") or {}).get("name") != environment:
-                    return False
-                if "pyvenv.cfg" not in files:
-                    return False
-        except FileNotFoundError:
-            return False
-    return True
+    return tox_artifact(fd, names, mount)
 
 
 def find_artifacts(
@@ -343,8 +463,11 @@ def find_artifacts(
             continue
         parent = path[: -len(name) - 1]
         try:
-            with root.open(checkout + parts) as fd:
-                if not recognized_artifact(fd, name, parent, tracked, root.mount):
+            with (
+                root.open(checkout + parts[:-1]) as parent_fd,
+                directory(parent_fd, name, root.mount) as fd,
+            ):
+                if not recognized_artifact(fd, name, parent_fd, parent, tracked, root.mount):
                     diagnostics.append(f"{path} lacks recognized development artifact markers")
                     continue
                 tree = measure(fd, root.mount)
@@ -357,10 +480,13 @@ def find_artifacts(
     return artifacts, diagnostics
 
 
+FileStamp = tuple[int, int, int, int, int, int]
+
+
 def artifact_policy(root: CheckoutRoot, checkout: tuple[str, ...], artifact: tuple[str, ...]) -> tuple:
     """Identify the index and ignore policy used to prove an artifact disposable."""
 
-    def stamp(fd: int, name: str) -> tuple | None:
+    def stamp(fd: int, name: str) -> FileStamp | None:
         try:
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -385,4 +511,10 @@ def artifact_policy(root: CheckoutRoot, checkout: tuple[str, ...], artifact: tup
     for depth in range(len(artifact)):
         with root.open(checkout + artifact[:depth]) as ancestor:
             ignore_files.append(stamp(ancestor, ".gitignore"))
-    return index, config, excludes, tuple(ignore_files)
+    npm_inputs: tuple[FileStamp | None, ...] = ()
+    if artifact[-1] == "node_modules":
+        with root.open(checkout + artifact[:-1]) as parent:
+            npm_inputs = tuple(
+                stamp(parent, name) for name in ("package.json", "npm-shrinkwrap.json", "package-lock.json")
+            )
+    return index, config, excludes, tuple(ignore_files), npm_inputs

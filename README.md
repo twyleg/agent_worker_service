@@ -934,8 +934,11 @@ period of any artifacts it contains before automatic complete removal.
 Artifact cleanup can reclaim an inactive checkout's ignored Python virtual
 environments (`venv` and `.venv`), tox 4 environments, npm installations
 with tracked lockfiles, and pytest caches. Cleanup checks tool-specific
-markers and the Git index. It can remove recognized nested artifacts, such as
-`frontend/node_modules`. Keep local configuration and one-off work outside
+markers and the Git index. It recognizes tox lock files and bootstrap
+environments, and uses the tracked npm lockfile and installed package
+manifests so npm's generated installation lock is optional. It can remove
+recognized nested artifacts, such as `frontend/node_modules`. Keep local
+configuration and one-off work outside
 tool-managed environments and caches. A subsequent job may need to recreate
 its development environment or reinstall dependencies.
 
@@ -945,13 +948,18 @@ worker checks that the checkout belongs to the expected repository, verifies
 its working tree and local Git objects against GitHub, and preserves checkouts
 when it cannot establish safety. Untracked and unrecognized ignored files,
 local commits or tags without remote evidence, unusual Git layouts, and
-inaccessible remotes can all prevent complete removal. Running or queued
-jobs, interrupted execution, pending publication and recoverable failed or
+inaccessible remotes can all prevent complete removal. Empty directories
+are eligible for complete removal. Nested Git repositories and linked Git
+metadata protect the affected paths. Inert `.git` fixtures inside recognized
+artifacts can be removed with those artifacts. Running or queued jobs,
+interrupted execution, pending publication and recoverable failed or
 waiting jobs protect their checkout. The collector does not follow directory
 symlinks or traverse mounted subdirectories.
 
-Use **Run cleanup** in the dashboard's **Resource usage** panel even if
-automatic cleanup is disabled. Read the preview and confirm to remove the
+Open **Checkout storage** in the dashboard's **Resource usage** panel and
+select **Run cleanup** even if automatic cleanup is disabled. Expand the
+cleanup diagnostics to review individual protection reasons and errors.
+Read the preview and confirm to remove the
 eligible checkouts and artifact directories. To include items still within
 retention, select the checkbox before requesting a preview. The worker checks
 eligibility again when it runs. The dashboard shows progress, results,

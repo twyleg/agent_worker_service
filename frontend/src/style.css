@@ -261,6 +261,10 @@ pre {
   min-height: 8rem;
   overflow-anchor: none;
 }
+.cleanup-diagnostics {
+  max-block-size: min(14rem, 35vh);
+  overflow-wrap: anywhere;
+}
 progress {
   display: block;
   width: 100%;

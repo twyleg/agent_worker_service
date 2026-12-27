@@ -76,7 +76,7 @@ class Tree:
     bytes: int
     activity: float
     nested_repository: bool
-    empty_directories: tuple[str, ...]
+    git_placeholders: tuple[str, ...]
 
 
 def measure(fd: int, mount: str, *, checkout: bool = False) -> Tree:
@@ -87,13 +87,21 @@ def measure(fd: int, mount: str, *, checkout: bool = False) -> Tree:
     activity = max(root.st_mtime, root.st_ctime)
     nested = False
     seen = {identity(root)}
-    empty_directories = []
+    git_placeholders = []
 
     def visit(parent: int, parts: tuple[str, ...]) -> None:
         nonlocal size, activity, nested
         names = sorted(os.listdir(parent))
-        if checkout and not names and parts and parts[0] != ".git":
-            empty_directories.append("/".join(parts) + "/")
+        in_primary_metadata = checkout and parts and parts[0] == ".git"
+        if not in_primary_metadata and {"HEAD", "objects", "refs"} <= set(names):
+            # Bare repositories can also contain unpublished objects and refs.
+            nested = (
+                all(
+                    stat.S_ISDIR(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode)
+                    for name in ("objects", "refs")
+                )
+                or nested
+            )
         for name in names:
             info = os.stat(name, dir_fd=parent, follow_symlinks=False)
             inode = identity(info)
@@ -105,15 +113,38 @@ def measure(fd: int, mount: str, *, checkout: bool = False) -> Tree:
             digest.update(
                 f"{inode}:{info.st_mode}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}\n".encode()
             )
-            if name == ".git" and not (not parts and checkout):
-                nested = True
+            inspect_git = name == ".git" and not in_primary_metadata and not (checkout and not parts)
             if stat.S_ISDIR(info.st_mode):
                 with directory(parent, name, mount) as child:
                     if identity(os.fstat(child)) != inode:
                         raise UnsafeCheckout("Directory changed while scanning")
+                    if inspect_git:
+                        entries = set(os.listdir(child))
+                        if entries & {
+                            "HEAD",
+                            "objects",
+                            "refs",
+                            "config",
+                            "index",
+                            "logs",
+                            "packed-refs",
+                            "commondir",
+                        }:
+                            nested = True
+                        elif entries:
+                            git_placeholders.append("/".join((*parts, name)))
                     visit(child, (*parts, name))
                 digest.update(b"\0")
-            elif not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+            elif stat.S_ISLNK(info.st_mode):
+                if inspect_git:
+                    nested = True
+            elif stat.S_ISREG(info.st_mode):
+                if inspect_git:
+                    if info.st_size > 4096 or git_directory_pointer(parent, name):
+                        nested = True
+                    elif info.st_size:
+                        git_placeholders.append("/".join((*parts, name)))
+            else:
                 raise UnsafeCheckout("Tree contains a special file")
 
     visit(fd, ())
@@ -128,7 +159,7 @@ def measure(fd: int, mount: str, *, checkout: bool = False) -> Tree:
         size,
         activity,
         nested,
-        tuple(empty_directories),
+        tuple(git_placeholders),
     )
 
 
@@ -141,6 +172,14 @@ def read_marker(fd: int, name: str, limit: int = 1024 * 1024) -> str:
     if len(data) > limit:
         raise UnsafeCheckout("Cleanup marker exceeds the supported size")
     return data.decode("utf-8")
+
+
+def git_directory_pointer(fd: int, name: str) -> bool:
+    try:
+        # Linked worktrees and submodules can hold their Git data elsewhere.
+        return read_marker(fd, name, 4096).startswith("gitdir:")
+    except UnicodeError:
+        return False
 
 
 class CheckoutRoot:

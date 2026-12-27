@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -219,7 +222,10 @@ def test_artifacts_require_markers_and_preserve_local_work(workspace: Workspace,
     (tox / "py314" / ".tox-info.json").write_text('{"ToxEnv":{"name":"py314","type":"VirtualEnvRunner"}}')
     node = path / "frontend" / "node_modules"
     (node / "react").mkdir(parents=True)
-    (node / ".package-lock.json").write_text('{"lockfileVersion":3,"packages":{"node_modules/react":{}}}')
+    (node / "react" / "package.json").write_text('{"name":"react","version":"1.0.0"}')
+    lock = path / "frontend" / "package-lock.json"
+    lock.write_text('{"lockfileVersion":3,"packages":{"node_modules/react":{"version":"1.0.0"}}}')
+    git("add", str(lock), cwd=path)
     private = path / "private"
     private.mkdir()
     (private / "secrets").write_text("local")
@@ -866,3 +872,142 @@ def test_unmonitored_checkout_can_be_removed_but_namespace_links_are_preserved(
     assert not checkout.exists()
     assert link.is_symlink()
     assert (outside / "work.txt").read_text() == "only copy"
+
+
+def test_empty_directories_do_not_protect_complete_checkout(workspace: Workspace) -> None:
+    path = workspace.checkout()
+    workspace.job("done")
+    (path / "private" / "empty").mkdir(parents=True)
+    (path / "empty" / ".git").mkdir(parents=True)
+    assert workspace.perform("manual")["removed_checkouts"] == 1
+    assert not path.exists()
+
+
+def create_virtualenv(path: Path) -> None:
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(path)], check=True, timeout=60)
+
+
+def test_cleanup_real_virtualenv_with_tool_lock(workspace: Workspace) -> None:
+    path = workspace.checkout()
+    workspace.job("done")
+    environment = path / ".venv"
+    create_virtualenv(environment)
+    (environment / ".lock").touch()
+    (path / "README.md").write_text("In-progress implementation")
+    result = workspace.perform("manual")
+    assert result["removed_artifacts"] == 1
+    assert not environment.exists()
+    assert (path / "README.md").read_text() == "In-progress implementation"
+
+
+def test_cleanup_real_tox_with_build_and_bootstrap_locks(workspace: Workspace) -> None:
+    tox = shutil.which("tox")
+    if tox is None:
+        pytest.skip("tox executable is required for the tool integration test")
+    path = workspace.checkout()
+    workspace.job("done")
+    (path / "tox.ini").write_text("[testenv]\npackage = skip\ncommands = python -V\n")
+    subprocess.run(
+        [tox, "run", "-e", "py", "--no-provision", "-c", str(path / "tox.ini")],
+        cwd=path,
+        check=True,
+        timeout=60,
+    )
+    environment = path / ".tox"
+    assert (environment / "py" / ".tox-info.json").is_file()
+    (environment / "py.lock").touch()
+    bootstrap = environment / ".virtualenv-bootstrap"
+    bootstrap.mkdir()
+    create_virtualenv(bootstrap / "0123456789abcdef")
+    (bootstrap / "0123456789abcdef.lock").touch()
+    package_staging = environment / ".tmp" / "package" / "1"
+    package_staging.mkdir(parents=True)
+    (package_staging / "file.lock").touch()
+    result = workspace.perform("manual")
+    assert result["removed_artifacts"] == 1
+    assert not environment.exists()
+    assert (path / "tox.ini").is_file()
+
+
+def test_cleanup_real_npm_install_with_inert_git_fixture(workspace: Workspace) -> None:
+    npm = shutil.which("npm")
+    if npm is None:
+        pytest.skip("npm executable is required for the tool integration test")
+    path = workspace.checkout()
+    workspace.job("done")
+    frontend = path / "frontend"
+    dependency = frontend / "dependency"
+    dependency.mkdir()
+    (dependency / "package.json").write_text('{"name":"fixture-package","version":"1.0.0"}')
+    npm_options = [
+        "--offline",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+        "--cache",
+        str(workspace.paths.root / "npm"),
+    ]
+    subprocess.run([npm, "pack", *npm_options, "./dependency"], cwd=frontend, check=True, timeout=60)
+    (frontend / "package.json").write_text(
+        '{"name":"example","version":"1.0.0","dependencies":{"fixture-package":"file:fixture-package-1.0.0.tgz"}}'
+    )
+    subprocess.run([npm, "install", *npm_options], cwd=frontend, check=True, timeout=60)
+    git("add", "frontend", cwd=path)
+    git("commit", "-m", "Track dependency lockfile", cwd=path)
+    workspace.github.branches[BRANCH] = git("rev-parse", "HEAD", cwd=path)
+    modules = frontend / "node_modules"
+    installed = modules / "fixture-package"
+    assert (installed / "package.json").is_file()
+    # npm's generated lock is optional. Verify against the tracked lock and
+    # installed package manifests, including packages containing test data.
+    (modules / ".package-lock.json").unlink(missing_ok=True)
+    (modules / ".vite-temp").mkdir()
+    fixture = installed / ".git"
+    fixture.mkdir()
+    (fixture / "fixture.txt").write_text("Sample data for dependency tests")
+    assert workspace.perform("preview")["eligible_checkouts"] == 1
+    (path / "README.md").write_text("Preserve checkout for another turn")
+    manual_package = modules / "manual-package"
+    manual_package.mkdir()
+    local_work = manual_package / "only-copy.txt"
+    local_work.write_text("Preserve manually added files")
+    assert workspace.perform("manual")["removed_artifacts"] == 0
+    assert local_work.read_text() == "Preserve manually added files"
+    local_work.unlink()
+    manual_package.rmdir()
+    result = workspace.perform("manual")
+    assert result["removed_artifacts"] == 1
+    assert not modules.exists()
+    assert (frontend / "package-lock.json").is_file()
+
+
+@pytest.mark.parametrize("layout", ["checkout", "bare", "gitfile"])
+def test_real_nested_git_state_protects_artifact(workspace: Workspace, layout: str) -> None:
+    path = workspace.checkout()
+    workspace.job("done")
+    environment = python_environment(path / ".venv")
+    project = environment / "lib" / "dependency"
+    project.mkdir(parents=True)
+    if layout == "gitfile":
+        (project / ".git").write_text("gitdir: /some/other/worktree\n")
+    elif layout == "bare":
+        git("init", "--bare", str(project))
+    else:
+        git("init", str(project))
+        (project / "only-copy").write_text("Unpublished local development")
+        git("add", "only-copy", cwd=project)
+        git(
+            "-c",
+            "user.name=Developer",
+            "-c",
+            "user.email=developer@example.com",
+            "commit",
+            "-m",
+            "Local change",
+            cwd=project,
+        )
+    result = workspace.perform("manual")
+    assert result["removed_artifacts"] == 0
+    assert result["removed_checkouts"] == 0
+    assert "Checkout contains a nested Git repository" in result["reasons"]
+    assert project.exists()

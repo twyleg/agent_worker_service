@@ -55,9 +55,9 @@ export function ResourceUsagePanel() {
             percent={usage.cpu_percent}
             detail={usage.cpu_percent === null ? 'Unavailable' : undefined}
           />
-          {(['memory', 'swap', 'disk'] as const).filter((metric) => metric !== 'disk' || !storage.data).map((metric) => {
+          {(['memory', 'swap', 'disk'] as const).map((metric) => {
             const label = { memory: 'Memory', swap: 'Swap', disk: 'Service disk' }[metric]
-            const capacity = usage[metric]
+            const capacity = metric === 'disk' && storage.data ? storage.data.checkout : usage[metric]
             if (!capacity?.total_bytes) {
               const detail = metric === 'swap' && capacity ? 'No swap configured' : 'Unavailable'
               return <UsageMeter key={metric} label={label} percent={null} detail={detail} />
@@ -67,7 +67,9 @@ export function ResourceUsagePanel() {
               <UsageMeter
                 key={metric}
                 label={label}
-                percent={(100 * used) / total}
+                percent={metric === 'disk' && storage.data?.checkout
+                  ? storage.data.checkout.utilization
+                  : (100 * used) / total}
                 detail={formatCapacity(used, total) + ' of ' + formatCapacity(total, total)}
               />
             )
@@ -108,7 +110,7 @@ function CleanupDetails({ result }: { result: CleanupSummary }) {
       {(Object.keys(result.reasons).length > 0 || result.diagnostics.length > 0) && (
         <details className="text-break">
           <summary>Protection reasons and cleanup diagnostics</summary>
-          <ul>
+          <ul className="cleanup-diagnostics overflow-auto mb-0">
             {Object.entries(result.reasons).map(([reason, count]) => <li key={reason}>{count} · {reason}</li>)}
             {result.diagnostics.map((diagnostic, index) => <li key={index}>{diagnostic}</li>)}
           </ul>
@@ -184,11 +186,7 @@ function CheckoutStorage({ usage }: { usage: StorageUsage }) {
     })
   }
   return (
-    <div className="border-top mt-3 pt-3">
-      <div className="row row-cols-1 row-cols-md-2 g-3">
-        <DiskMeter label="Checkout filesystem" disk={usage.checkout} />
-        {usage.state_separate && <DiskMeter label="State filesystem" disk={usage.state} />}
-      </div>
+    <>
       {usage.level !== 'normal' && (
         <div role="alert" className="alert alert-warning mt-3">
           {usage.execution_blocker || `Low disk space · ${usage.limiting_filesystem} · warning threshold ${bytes(usage.warning_bytes)}`}
@@ -201,59 +199,65 @@ function CheckoutStorage({ usage }: { usage: StorageUsage }) {
           )}
         </div>
       )}
-      <div className="d-flex flex-wrap gap-3 align-items-start mt-3">
-        <div className="flex-grow-1">
-          <h3>Checkout storage</h3>
-          {inventory ? (
-            <dl className="mb-2">
-              <dt>Total storage</dt>
-              <dd>{bytes(inventory.checkout_bytes)} · {bytes(inventory.protected_bytes)} protected</dd>
-              <dt>Estimated reclaimable storage</dt>
-              <dd>{bytes(inventory.reclaimable_checkout_bytes)} in full checkouts · {bytes(inventory.reclaimable_artifact_bytes)} in development artifacts</dd>
-            </dl>
-          ) : <p className="text-body-secondary">Waiting for the first storage inventory.</p>}
+      <details className="checkout-storage border-top mt-3 pt-3">
+        <summary>Checkout storage{operation && <small className="text-body-secondary ms-2">Storage operation {operation.phase}</small>}</summary>
+        <div className="row row-cols-1 row-cols-md-2 g-3">
+          <DiskMeter label="Checkout filesystem" disk={usage.checkout} />
+          {usage.state_separate && <DiskMeter label="State filesystem" disk={usage.state} />}
         </div>
-        <div>
-          <button type="button" className="btn btn-outline-primary" onClick={requestPreview} disabled={busy || !!operation}>
-            Run cleanup
-          </button>
-          <label className="form-check mt-2">
-            <input
-              type="checkbox"
-              className="form-check-input"
-              checked={bypass}
-              onChange={(event) => setBypass(event.target.checked)}
-              disabled={busy || !!operation}
-            />
-            Include checkouts and artifacts still in retention
-          </label>
+        <div className="d-flex flex-wrap gap-3 align-items-start mt-3">
+          <div className="flex-grow-1">
+            {inventory ? (
+              <dl className="mb-2">
+                <dt>Total storage</dt>
+                <dd>{bytes(inventory.checkout_bytes)} · {bytes(inventory.protected_bytes)} protected</dd>
+                <dt>Estimated reclaimable storage</dt>
+                <dd>{bytes(inventory.reclaimable_checkout_bytes)} in full checkouts · {bytes(inventory.reclaimable_artifact_bytes)} in development artifacts</dd>
+              </dl>
+            ) : <p className="text-body-secondary">Waiting for the first storage inventory.</p>}
+          </div>
+          <div>
+            <button type="button" className="btn btn-outline-primary" onClick={requestPreview} disabled={busy || !!operation}>
+              Run cleanup
+            </button>
+            <label className="form-check mt-2">
+              <input
+                type="checkbox"
+                className="form-check-input"
+                checked={bypass}
+                onChange={(event) => setBypass(event.target.checked)}
+                disabled={busy || !!operation}
+              />
+              Include checkouts and artifacts still in retention
+            </label>
+          </div>
         </div>
-      </div>
-      {operation && (
-        <div role="status" className="text-break">
-          Storage {operation.trigger === 'preview' ? 'preview' : operation.trigger === 'inventory' ? 'inventory' : 'cleanup'} {operation.phase}.
-          {' '}{operation.scanned_checkouts} checkouts inspected.
-          {operation.checkout && <> Checking {operation.checkout}.</>}
-          {!!(operation.removed_checkouts || operation.removed_artifacts) &&
-            <> Removed {operation.removed_checkouts ?? 0} checkouts and {operation.removed_artifacts ?? 0} artifact directories.</>}
-        </div>
-      )}
-      {result && (
-        <div className="mt-2">
-          <h3>Last cleanup</h3>
-          <p>
-            {stamp(result.finished_at)} · {result.trigger}{result.interrupted ? ' · interrupted' : ''}.
-            {' '}Removed {result.removed_checkouts} {result.removed_checkouts === 1 ? 'checkout' : 'checkouts'} and{' '}
-            {result.removed_artifacts} artifact {result.removed_artifacts === 1 ? 'directory' : 'directories'}.
-            {' '}Estimated reclaim {bytes(result.estimated_reclaimed_bytes)}.
-            {result.available_bytes !== null && <> {bytes(result.available_bytes)} available on the checkout filesystem after cleanup.</>}
-            {usage.state_separate && result.state_available_bytes !== null &&
-              <> {bytes(result.state_available_bytes)} available on the state filesystem after cleanup.</>}
-          </p>
-          <CleanupDetails result={result} />
-        </div>
-      )}
-      {!confirmPreview && error}
+        {operation && (
+          <div role="status" className="text-break">
+            Storage {operation.trigger === 'preview' ? 'preview' : operation.trigger === 'inventory' ? 'inventory' : 'cleanup'} {operation.phase}.
+            {' '}{operation.scanned_checkouts} checkouts inspected.
+            {operation.checkout && <> Checking {operation.checkout}.</>}
+            {!!(operation.removed_checkouts || operation.removed_artifacts) &&
+              <> Removed {operation.removed_checkouts ?? 0} checkouts and {operation.removed_artifacts ?? 0} artifact directories.</>}
+          </div>
+        )}
+        {result && (
+          <div className="mt-2">
+            <h3>Last cleanup</h3>
+            <p>
+              {stamp(result.finished_at)} · {result.trigger}{result.interrupted ? ' · interrupted' : ''}.
+              {' '}Removed {result.removed_checkouts} {result.removed_checkouts === 1 ? 'checkout' : 'checkouts'} and{' '}
+              {result.removed_artifacts} artifact {result.removed_artifacts === 1 ? 'directory' : 'directories'}.
+              {' '}Estimated reclaim {bytes(result.estimated_reclaimed_bytes)}.
+              {result.available_bytes !== null && <> {bytes(result.available_bytes)} available on the checkout filesystem after cleanup.</>}
+              {usage.state_separate && result.state_available_bytes !== null &&
+                <> {bytes(result.state_available_bytes)} available on the state filesystem after cleanup.</>}
+            </p>
+            <CleanupDetails result={result} />
+          </div>
+        )}
+        {!confirmPreview && error}
+      </details>
       {confirmPreview && (
         <CleanupDialog
           preview={confirmPreview}
@@ -264,6 +268,6 @@ function CheckoutStorage({ usage }: { usage: StorageUsage }) {
           confirm={confirm}
         />
       )}
-    </div>
+    </>
   )
 }
