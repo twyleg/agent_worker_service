@@ -11,8 +11,10 @@ import re
 import sys
 import tempfile
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 DEPENDENCY = "PyGithub~=2.10.0"
@@ -105,6 +107,9 @@ class GitHub:
         self.notification_interval: int | None = None
         self.notification_polled_at = 0.0
         self.discovery_requests = 0
+        self.api_requests = 0
+        self.conditional_responses = 0
+        self.request_observer: Callable[[], None] | None = None
         self.not_modified = 0
 
     def api(self, path: str, method: str = "GET", body: Any = None, pages: bool = False) -> Any:
@@ -120,7 +125,8 @@ class GitHub:
         if self.retry_at > now:
             raise RateLimitError(f"GitHub API rate limited; retry after {self.retry_at:.0f} (in {self.retry_at - now:.0f}s)")
         try:
-            result = operation()
+            with self.observe_requests():
+                result = operation()
             # The Requester already tracks these response headers. The high-level
             # properties can call /rate_limit when headers are unavailable.
             requester = self.client.requester
@@ -164,6 +170,34 @@ class GitHub:
             ) from None
         except RequestException:
             raise RuntimeError("GitHub API connection failed; check connectivity and retry") from None
+
+    @contextmanager
+    def observe_requests(self) -> Iterator[None]:
+        # PyGithub operations can issue several JSON requests, including
+        # pagination and lazy resource loads. Observe its public request method
+        # for the duration of a discovery operation without issuing requests.
+        requester = self.client.requester
+        request = requester.requestJson
+
+        def counted(*args: Any, **kwargs: Any) -> Any:
+            self.api_requests += 1
+            observer = self.request_observer
+            if observer is not None:
+                observer()
+            try:
+                response = request(*args, **kwargs)
+                if response[0] == 304:
+                    self.conditional_responses += 1
+                return response
+            finally:
+                if observer is not None:
+                    observer()
+
+        requester.requestJson = counted
+        try:
+            yield
+        finally:
+            requester.requestJson = request
 
     def get_assigned_issues(self) -> list[dict[str, Any]]:
         return self._collection("/issues", {"filter": "assigned", "state": "open", "per_page": 100})

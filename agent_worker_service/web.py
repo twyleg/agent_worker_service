@@ -340,6 +340,11 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         service.patch(changes.model_dump(exclude_unset=True))
         return configuration()
 
+    @api.post("/reconciliations", status_code=202, dependencies=[Depends(mutation)])
+    def reconcile() -> dict[str, str]:
+        service.request_reconciliation()
+        return {"status": "queued"}
+
     @api.post("/polls", status_code=202, dependencies=[Depends(mutation)])
     def poll():
         service.request_poll()
@@ -395,7 +400,7 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
     app.include_router(api)
 
     fragments = {
-        "dashboard.html": {"worker-summary", "activity", "recent-errors", "recent-jobs", "codex-usage"},
+        "dashboard.html": {"reconciliation", "worker-summary", "activity", "recent-errors", "recent-jobs", "codex-usage"},
         "jobs.html": {"history-table"},
         "job.html": {"job-state", "job-transitions", "job-context"},
         "repositories.html": {"repository-table"},
@@ -426,6 +431,8 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
             return render(request, "dashboard.html", **dashboard_usage())
         if fragment == "recent-jobs":
             return render(request, "dashboard.html", history=jobs(offset=0, limit=8))
+        if fragment == "reconciliation":
+            return render(request, "dashboard.html", status=service.status())
         data = {"status": service.status(), "repos": repositories()}
         if not request.headers.get("X-Live-Fragment"):
             data["history"] = jobs(offset=0, limit=8)
@@ -484,6 +491,11 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
                                   confirmed: Annotated[bool, Form()] = False) -> Response:
         software_rollback(SoftwareRollback(selection=selection, confirmed=confirmed))
         return redirect(request, "/settings")
+
+    @app.post("/actions/reconcile", dependencies=[Depends(browser_mutation)])
+    def browser_reconcile(request: Request) -> Response:
+        service.request_reconciliation()
+        return redirect(request, "/")
 
     @app.post("/actions/poll", dependencies=[Depends(browser_mutation)])
     def browser_poll(request: Request) -> Response:

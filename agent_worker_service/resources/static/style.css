@@ -39,3 +39,11 @@ button:disabled,select:disabled{opacity:.6;cursor:default}
 .activity-details summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 @media(max-width:900px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:680px){.cards{grid-template-columns:1fr}}
+
+.reconciliation-progress {
+    width: 100%;
+    accent-color: var(--accent);
+}
+
+.state.completed {background: var(--ready-bg); color: var(--ready-text)}
+.state.completed_with_errors, .state.interrupted, .state.rate_limited {background: var(--notice-bg); color: var(--notice-text)}

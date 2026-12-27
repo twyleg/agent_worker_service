@@ -9,10 +9,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import github_review
-from .context import collect_context, eligible_issue, is_workflow_pull
-from .github_client import RateLimitError
-from .protection import authenticate, check_repository
+from agent_worker_service import github_review
+from agent_worker_service.context import collect_context, eligible_issue, is_workflow_pull
+from agent_worker_service.github_client import RateLimitError
+from agent_worker_service.protection import authenticate, check_repository
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
 
@@ -235,6 +235,12 @@ class Discovery:
             if job and job["state"] == "cancelled":
                 self.queue.update(job, "done")
 
+    def enqueue_discovered(self, context: dict[str, Any]) -> bool:
+        queued = self.queue.enqueue(context)
+        if queued:
+            self.reconciliation.queued(context["repository"])
+        return queued
+
     def investigate_issue(self, repo: str, number: int, reconcile: bool = False) -> bool:
         if not self.repository_allowed(repo):
             self.queue.cancel(repo, number, "issue")
@@ -243,12 +249,13 @@ class Discovery:
         if not eligible_issue(self.config, issue):
             self.queue.cancel(repo, number, "issue")
             return False
+        self.reconciliation.operation(repo, "Collecting issue context")
         context = collect_context(self.github, self.config, repo, issue, self.queue, reconcile)
         pull = context["pull_request"]
         if pull and pull["state"] == "closed":
             self.queue.cancel(repo, number, "issue", "done" if pull["merged_at"] else "cancelled")
             return False
-        return self.queue.enqueue(context)
+        return self.enqueue_discovered(context)
 
     def workflow_issue(self, repo: str, pull: dict[str, Any]) -> int | None:
         head = pull.get("head") or {}
@@ -281,6 +288,7 @@ class Discovery:
                 raise RuntimeError("Developer assignment was not confirmed by GitHub")
             LOGGER.info("Assigned @%s to workflow PR %s#%s", developer, repo, number)
         except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
+            self.reconciliation.error(repo, str(error), unresolved=True)
             LOGGER.warning("Workflow PR %s#%s assignment failed; will retry during reconciliation: %s", repo, number, error)
 
     def investigate_issue_once(self, repo: str, number: int, collected: dict[tuple[str, int], bool], reconcile: bool = False) -> bool:
@@ -323,7 +331,7 @@ class Discovery:
                         self.queue.update(job, "reviewed")
             self.queue.cancel(repo, number, "review")
             return queued
-        return queued + self.queue.enqueue(task)
+        return queued + self.enqueue_discovered(task)
 
     def collect_pending(self, collected: dict[tuple[str, int], bool], checked: set[str], processed_pulls: set[tuple[str, int]], reconcile: bool = False) -> int:
         started = time.monotonic()
@@ -341,8 +349,12 @@ class Discovery:
                 with self.queue.db:
                     self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind=?", (repo, number, kind))
                 continue
+            if reconcile and not self.reconciliation.includes(repo):
+                continue
             if not self.repository_allowed(repo):
                 continue  # Approved, but machine access is temporarily blocked.
+            if reconcile:
+                self.reconciliation.operation(repo, f"Investigating {kind}")
             if kind == "closure":
                 try:
                     if (repo, number) not in responsibilities:
@@ -353,6 +365,7 @@ class Discovery:
                     raise
                 except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
                     # A failed history check must not block work on other issues.
+                    self.reconciliation.error(repo, str(error), unresolved=True)
                     LOGGER.warning("Issue=%s#%s closure verification failed; will retry: %s", repo, number, error)
                 continue
             if kind == "pull" and (repo, number) in processed_pulls:
@@ -376,6 +389,7 @@ class Discovery:
                 raise
             except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
                 self.errors[repo] = str(error)
+                self.reconciliation.error(repo, str(error))
                 LOGGER.error("Repository=%s context poll failed; work blocked: %s", repo, error)
         LOGGER.info(
             "%s in %.3fs: collections=%s newly_queued=%s pull_investigations=%s",
@@ -387,22 +401,49 @@ class Discovery:
         )
         return queued
 
-    def reconcile(self, collected: dict[tuple[str, int], bool], checked: set[str], processed_pulls: set[tuple[str, int]]) -> int:
+    def reconcile(self, collected: dict[tuple[str, int], bool], checked: set[str], processed_pulls: set[tuple[str, int]],
+                  *, started_at: float | None = None, baseline: tuple[int, int] | None = None) -> int:
+        if self.reconciliation.running():
+            return self.finish_reconciliation(collected, checked, processed_pulls)
+        with self.reconciliation.attempt(list(self.config["repositories"]), started_at=started_at, baseline=baseline):
+            self.reconciliation_started()
+            return self.finish_reconciliation(collected, checked, processed_pulls)
+
+    def finish_reconciliation(self, collected: dict[tuple[str, int], bool],
+                              checked: set[str], processed_pulls: set[tuple[str, int]]) -> int:
         started = time.monotonic()
         before = len(collected)
+        queued = self.reconcile_repositories(self.reconciliation.repositories(), collected, checked, processed_pulls)
+        counts = self.reconciliation.snapshot()["repositories"]
+        state = "completed_with_errors" if counts["failed"] or counts["skipped"] else "completed"
+        successful_at = time.time() if state == "completed" and not self.errors.get("responsibility") else None
+        self.reconciliation.finish(state, successful_at=successful_at)
+        if successful_at is not None:
+            self.last_reconciliation = successful_at
+        LOGGER.info(
+            "Full reconciliation in %.3fs: newly_queued=%s last_success=%s collections=%s",
+            time.monotonic() - started, queued, self.last_reconciliation, len(collected) - before,
+        )
+        return queued
+
+    def reconcile_repositories(self, repositories: list[str], collected: dict[tuple[str, int], bool],
+                               checked: set[str], processed_pulls: set[tuple[str, int]]) -> int:
         self.phase = "reconciliation"
         self.publish_status()
         with self.queue.db:
             for repo, issue in self.queue.responsibilities() - collected.keys():
                 self.queue.investigate(repo, issue, "issue")
         queued = self.collect_pending(collected, checked, processed_pulls, reconcile=True)
-        for repo in self.config["repositories"]:
+        for repo in repositories:
             if not self.repository_allowed(repo):
+                self.reconciliation.complete_repository(repo, "skipped", "Repository unavailable or approval revoked")
                 continue
+            self.reconciliation.operation(repo, "Checking repository access")
             try:
                 if repo not in checked:
                     check_repository(self.github, repo)
                     checked.add(repo)
+                self.reconciliation.operation(repo, "Listing open pull requests")
                 pulls = self.github.items(f"repos/{repo}/pulls?state=open")
                 open_numbers = {pull["number"] for pull in pulls if pull["state"] == "open"}
                 for pull in pulls:
@@ -412,14 +453,17 @@ class Discovery:
                         with self.queue.db:
                             self.queue.investigate(repo, number, "pull")
                         processed_pulls.add((repo, number))
+                        self.reconciliation.operation(repo, "Collecting pull request context")
                         queued += self.investigate_pull(repo, pull, collected)
                         with self.queue.db:
                             self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind='pull'", (repo, number))
                     actual = self.workflow_issue(repo, pull)
                     if actual is not None and (repo, actual) in self.queue.responsibilities():
+                        self.reconciliation.operation(repo, "Checking workflow assignment")
                         self.ensure_workflow_assignment(repo, pull)
                         if getattr(self.github, "retry_at", 0) > time.time():
                             raise RateLimitError("GitHub API rate-limit cooldown is active")
+                self.reconciliation.operation(repo, "Resolving stale investigations")
                 for job in self.queue.summary():
                     if job["repo"] == repo and job["kind"] == "review" and job["issue"] not in open_numbers:
                         self.queue.cancel(repo, job["issue"], "review")
@@ -440,23 +484,31 @@ class Discovery:
             except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
                 self.errors[repo] = str(error)
                 LOGGER.error("Repository=%s reconciliation poll failed; work blocked: %s", repo, error)
-        if (all(self.repository_allowed(repo) and repo not in self.errors for repo in self.config["repositories"])
-                and not self.errors.get("responsibility")):
-            self.last_reconciliation = time.time()
-            with self.queue.db:
-                self.queue.set_setting("last_reconciliation", self.last_reconciliation)
+            if repo in self.errors:
+                self.reconciliation.error(repo, self.errors[repo])
+            if not self.repository_allowed(repo):
+                self.reconciliation.complete_repository(repo, "skipped", "Repository approval revoked")
+            else:
+                self.reconciliation.complete_repository(repo, "failed" if repo in self.errors else "completed")
         self.next_reconciliation = time.monotonic() + self.config["reconciliation_interval"]
-        LOGGER.info(
-            "Full reconciliation in %.3fs: newly_queued=%s last_success=%s collections=%s",
-            time.monotonic() - started,
-            queued,
-            self.last_reconciliation,
-            len(collected) - before,
-        )
         return queued
 
-    def poll(self, manual: bool = False) -> None:
+    def poll(self, manual: bool = False, full: bool = False) -> None:
+        if not full:
+            self.poll_cycle(manual, full=False)
+            return
+        with self.reconciliation.attempt(list(self.config["repositories"])):
+            self.reconciliation_started()
+            self.poll_cycle(manual=True, full=True)
+            if self.reconciliation.running():
+                # Responsibility discovery must succeed before a full scan.
+                self.reconciliation.operation(None, "Responsibility discovery failed")
+                self.reconciliation.finish("failed", self.errors["responsibility"])
+
+    def poll_cycle(self, manual: bool, full: bool) -> None:
         started = time.monotonic()
+        started_at = time.time()
+        baseline = self.reconciliation.counters()
         if getattr(self.github, "retry_at", 0) > time.time():
             raise RateLimitError("GitHub API rate-limit cooldown is active")
         self.phase = "lightweight polling"
@@ -472,6 +524,7 @@ class Discovery:
                 "No repositories registered. Adding a GitHub collaborator does not register a project; run 'agent-worker-service verify OWNER/REPO' on a trusted machine"
             )
         if not self.authenticated:
+            self.reconciliation.operation(None, "Authenticating with GitHub")
             authenticate(self.github, self.config)
             self.authenticated = True
         self.publish_status()
@@ -480,6 +533,7 @@ class Discovery:
         if manual or started >= self.next_responsibility:
             self.next_responsibility = started + self.config["interval"]
             try:
+                self.reconciliation.operation(None, "Discovering assigned issues")
                 self.discover_responsibilities()
                 self.errors.pop("responsibility", None)
             except RateLimitError:
@@ -489,6 +543,7 @@ class Discovery:
                 LOGGER.error("Responsibility discovery failed: %s", error)
         if time.time() >= self.notification_polled_at + self.notification_interval:
             try:
+                self.reconciliation.operation(None, "Discovering notifications")
                 self.discover_notifications()
                 self.errors.pop("notifications", None)
             except RateLimitError:
@@ -499,10 +554,15 @@ class Discovery:
         collected: dict[tuple[str, int], bool] = {}
         checked: set[str] = set()
         processed_pulls: set[tuple[str, int]] = set()
-        queued = self.collect_pending(collected, checked, processed_pulls)
+        # A requested full scan collects all pending targets itself, so their
+        # jobs and diagnostics belong to that run. Ordinary polls keep the
+        # targeted-first scheduling optimization.
+        queued = 0
+        if not full or self.errors.get("responsibility"):
+            queued = self.collect_pending(collected, checked, processed_pulls)
         # Give newly discovered jobs a chance to execute before unrelated scans.
-        if not queued and started >= self.next_reconciliation and not self.errors.get("responsibility"):
-            queued += self.reconcile(collected, checked, processed_pulls)
+        if (full or (not queued and started >= self.next_reconciliation)) and not self.errors.get("responsibility"):
+            queued += self.reconcile(collected, checked, processed_pulls, started_at=started_at, baseline=baseline)
         counts = {state: sum(job["state"] == state for job in self.queue.summary()) for state in ("queued", "waiting", "review", "failed")}
         LOGGER.info(
             "Poll completed in %.3fs: queued=%s waiting=%s review=%s failed=%s newly_queued=%s discovery_requests=%s conditional_304=%s",

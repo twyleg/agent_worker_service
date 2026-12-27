@@ -26,6 +26,7 @@ from .queue import Queue
 from .redaction import Redactor
 from . import github_review
 from agent_worker_service.job_configuration import InvalidJobConfiguration, resolve, validate
+from agent_worker_service.reconciliation import Reconciliation
 from agent_worker_service.execution_stats import merge_measurement, statistics, utc_now
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
@@ -42,6 +43,7 @@ class Worker(Discovery):
         redactor: Redactor | None = None,
         allowed: Callable[[str], bool] | None = None,
         mutation_guard: Callable[[str], Any] | None = None,
+        reconciliation_started: Callable[[], None] | None = None,
     ) -> None:
         validate_poll_config(config)
         self.config, self.github, self.queue = config, github, queue
@@ -65,6 +67,8 @@ class Worker(Discovery):
         self.last_poll: float | None = queue.setting("last_poll")
         self.snapshot_lock = threading.Lock()
         self.snapshot: dict[str, Any] = {}
+        self.reconciliation = Reconciliation(queue, github, self.redactor)
+        self.reconciliation_started = reconciliation_started or (lambda: None)
 
     def publish_status(self) -> None:
         now = time.time()

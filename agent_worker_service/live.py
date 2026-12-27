@@ -11,7 +11,7 @@ import anyio
 from fastapi import WebSocket, WebSocketDisconnect
 
 TOPICS = frozenset({"worker.changed", "jobs.changed", "repositories.changed",
-                    "configuration.changed", "job.log.changed", "heartbeat.changed", "software.changed"})
+                    "configuration.changed", "job.log.changed", "heartbeat.changed", "software.changed", "reconciliation.changed"})
 MAX_JOB_IDS = 64
 
 

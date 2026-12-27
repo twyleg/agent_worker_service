@@ -173,6 +173,7 @@ const regions = [...document.querySelectorAll('[data-live]')].map(region => {
             settingsBaseline = desired;
         }
         localizeResetTimes(next);
+        if (name === "reconciliation") updateReconciliationTimes(next);
         replaceRegion(current, next);
         if (name === 'software-update') {
             const selection = document.querySelector('[data-software-selection]');
@@ -353,6 +354,7 @@ document.addEventListener('submit', async event => {
         const topics = path.includes('/software/') ? ['software.changed'] :
             path.includes('/settings') ? ['configuration.changed'] :
             path.includes('/retry/') ? ['jobs.changed'] :
+            path.includes('/reconcile') ? ['reconciliation.changed'] :
             path.includes('/repository') || path.includes('/remove/') ? ['repositories.changed'] : ['worker.changed'];
         refreshTopics(topics);
     } catch (error) {
@@ -385,4 +387,22 @@ if (usageRegion) {
     setInterval(() => {
         if (!stopped) usageRegion.refresh.request();
     }, 60000);
+}
+
+// Reconciliation timings advance locally, including during blocked API calls.
+function updateReconciliationTimes(region = document) {
+    const now = Date.now() / 1000;
+    region.querySelectorAll('[data-elapsed]').forEach(node => {
+        const value = Math.max(0, Math.floor(now - Number(node.dataset.elapsed) + Number(node.dataset.elapsedOffset || 0))) + 's';
+        if (node.textContent !== value) node.textContent = value;
+    });
+    region.querySelectorAll('[data-stalled]').forEach(node => {
+        node.hidden = now - Number(node.dataset.stalled) < 45;
+    });
+}
+if (document.querySelector('[data-live="reconciliation"]')) {
+    updateReconciliationTimes();
+    setInterval(() => {
+        if (!stopped) updateReconciliationTimes();
+    }, 1000);
 }

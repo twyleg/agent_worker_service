@@ -42,7 +42,7 @@ def main() -> None:
             "templates/base.html", "templates/dashboard.html", "templates/jobs.html",
             "templates/job.html", "templates/repositories.html", "templates/settings.html",
             "templates/job_table.html", "static/style.css", "static/live.js",
-            "templates/activity.html", "templates/recent-jobs.html",
+            "templates/activity.html", "templates/reconciliation.html", "templates/recent-jobs.html",
             "templates/worker-summary.html", "templates/recent-errors.html",
             "templates/codex-usage.html", "templates/codex-model.html",
             "templates/job-state.html", "templates/job-transitions.html", "templates/job-context.html",

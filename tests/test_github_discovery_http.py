@@ -312,6 +312,12 @@ def test_benchmark_idle_poll_with_eleven_repositories_and_eighteen_issues(
                 assert github.rate_limits is not None
                 reconciliation = (time.monotonic() - start, len(requests) - initial[1], 5000 - github.rate_limits["remaining"] - initial[2])
                 assert worker.last_reconciliation is not None
+                summary = worker.reconciliation.snapshot()
+                assert summary["github_discovery_requests"] == reconciliation[1]
+                assert summary["conditional_responses"] == sum(
+                    request["status"] == 304 for request in requests[initial[1]:]
+                )
+                assert summary["repositories"]["total"] == len(repositories)
                 worker.notification_polled_at = time.time()
                 for conditional in (False, True):
                     start_count = len(requests)
@@ -333,6 +339,13 @@ def test_benchmark_idle_poll_with_eleven_repositories_and_eighteen_issues(
             assert idle[1:] == (2, 1)
             assert [request["path"] for request in requests[-2:]] == ["/issues", "/notifications"]
             assert [request["status"] for request in requests[-2:]] == [304, 200]
+            initial_count = len(requests)
+            worker.poll(manual=True, full=True)
+            manual = worker.reconciliation.snapshot()
+            assert manual["github_discovery_requests"] == len(requests) - initial_count
+            assert manual["conditional_responses"] == sum(
+                request["status"] == 304 for request in requests[initial_count:]
+            ) >= 1
             assert "collections=0 newly_queued=0" in caplog.text
             print(f"\nLocal benchmark (duration seconds, HTTP requests, simulated quota): initial={initial}, reconciliation={reconciliation}, idle={idle}")
             for record in caplog.records:

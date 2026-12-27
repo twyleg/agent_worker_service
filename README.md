@@ -231,6 +231,53 @@ when scrolled to the bottom. Scroll up to inspect earlier lines, or use
 **Jump to latest** to resume following. Settings retain unsaved edits and offer
 to load the latest desired configuration if another session changes it.
 
+### Repository reconciliation
+
+The dashboard's **Repository reconciliation** panel shows the current or most
+recent full reconciliation, including its processed/total repository count,
+percentage, current repository and operation, elapsed time, new jobs, GitHub
+requests and HTTP 304 responses. Expand **Repository details** to inspect
+pending, running, completed, skipped and failed repositories, their cumulative
+processing time, newly queued jobs and any redacted error or skip reason.
+A pending repository may already have completed targeted investigations and
+be waiting for its remaining scan.
+The denominator is fixed when the scan starts. Repositories in that inventory
+whose access is unavailable or whose approval is revoked are skipped.
+A repository contributes to the processed count once it completes, fails or
+is skipped.
+
+The reconciliation state is independent of the worker activity state.
+
+| State | Meaning |
+| --- | --- |
+| Idle | No recorded full reconciliation yet. |
+| Running | Full reconciliation is in progress. |
+| Completed | All repositories in the run were reconciled successfully (including an empty inventory). |
+| Completed with errors | The scan finished with failed or skipped repositories. |
+| Failed | A failure prevented the scan from finishing. |
+| Rate limited | GitHub rate limiting interrupted the run. |
+| Interrupted | The service restarted before a running scan could persist its final result. |
+
+The most recent attempt is stored in SQLite. Its final diagnostics survive
+restarts. An interrupted run retains its initial inventory and start
+information. Its final duration and partial progress are unknown after an
+abrupt restart. The separate last successful full reconciliation timestamp
+advances only for a successful scan. Next reconciliation and GitHub cooldown
+timestamps indicate when the scheduler and API permit further work.
+
+Select **Reconcile now** to request a full scan even when the regular full
+scan is not due. The request coalesces with duplicate requests and an already
+running reconciliation. It waits for the current Codex job, operator pause
+and API cooldown, and a pending request is visible on the dashboard.
+Ordinary automatic discovery can still continue while job execution is paused.
+The existing **Poll now** control continues to request lightweight polling
+with the usual scheduling rules.
+
+The current operation duration and time since last progress advance locally
+in the browser. After 45 seconds without progress a warning suggests the
+current operation may be waiting for GitHub. It is informational and does not
+cancel or retry the operation. Existing rate-limit and timeout handling applies.
+
 ### Issue-specific Codex configuration
 
 Add `model:<model_id>` and/or `reasoning:<reasoning_effort>` labels to an
@@ -322,7 +369,7 @@ management bearer credential (or HTTP Basic with a CSRF header for mutation).
 | --- | --- | --- |
 | GET | /health | Process health |
 | GET | /version | Package and API versions |
-| GET | /status | Phase, heartbeat, job, queue, poll schedule, settings, errors |
+| GET | /status | Phase, heartbeat, job, queue, poll schedule, settings, errors and reconciliation |
 | GET | /jobs | Paginated history, optional state, repo, kind, offset and limit |
 | GET | /jobs/{id} | Context, GitHub links, state transitions, execution statistics and retry availability |
 | GET | /jobs/{id}/logs | Redacted Codex log tail, limit 1–65536 characters |
@@ -336,6 +383,7 @@ management bearer credential (or HTTP Basic with a CSRF header for mutation).
 | GET | /config | Identity and desired/effective runtime settings |
 | PATCH | /config | Validated partial runtime configuration |
 | POST | /polls | Request a poll, respecting cooldowns |
+| POST | /reconciliations | Request a full reconciliation, respecting pause and cooldown |
 | PATCH | /worker | Set paused state |
 | GET | /usage | Codex rate limits or unavailable reason |
 | GET | /software | Running version, active and retained installations, update prerequisites and transaction |
@@ -360,6 +408,7 @@ management "$base/software"
 management "$base/software/refs?source=tags"
 management "$base/jobs?state=failed&limit=10"
 management -X POST "$base/polls"
+management -X POST "$base/reconciliations"
 management -X PATCH -H 'Content-Type: application/json' -d '{"paused":true}' "$base/worker"
 management -X PATCH -H 'Content-Type: application/json' -d '{"model":"gpt-5.4","reasoning_effort":"high","interval":10}' "$base/config"
 management "$base/config"
@@ -381,6 +430,38 @@ while discovery can continue. Multiple poll requests coalesce. A request
 received during Codex is handled after its turn and any rate-limit cooldown.
 The service uses a heartbeat and independent SQLite read connections while
 the execution thread is blocked, so status, history and logs stay available.
+
+`GET /api/v1/status` retains its existing fields, including
+`last_reconciliation` (last successful full scan) and `next_reconciliation`.
+The additive `reconciliation` object exposes the following fields.
+
+- `state` (one of `idle`, `running`, `completed`, `completed_with_errors`,
+  `failed`, `rate_limited`, `interrupted`) and `requested` (boolean).
+- `run_id`, `started_at`, `finished_at`, `last_progress_at`,
+  `current_repository`, `current_operation` and `operation_started_at`
+  when available. Timestamps are Unix seconds, while `elapsed`,
+  `operation_elapsed` and `seconds_since_progress` are durations in seconds.
+- `repositories` with `total`, `processed`, `successful`, `skipped`
+  and `failed` counts. `details` maps each repository name to its
+  `status`, `duration`, `newly_queued_jobs` and optional `error` or
+  `reason`.
+- `newly_queued_jobs`, `github_discovery_requests` and
+  `conditional_responses`. The counters include the polling discovery
+  preceding a full scan, including paginated requests. They count observed
+  JSON requests through the GitHub client, rather than estimating API quota
+  usage.
+
+The management authorization used for status also protects reconciliation
+diagnostics and the full-reconciliation request. Browser mutations require
+the existing CSRF token. The request endpoint returns HTTP 202 for a queued
+or coalesced request.
+
+The worker updates transient diagnostics in memory. A run-start marker and
+the final summary use the existing polling-state table, with the successful
+timestamp committed together with the successful summary. No schema migration,
+extra GitHub request or per-repository SQLite progress write is needed.
+Status snapshots are copied under a lock, and neither the REST endpoint nor
+the reconciliation HTML fragment contacts GitHub.
 
 ### Live updates and WebSocket API
 
@@ -405,6 +486,7 @@ through REST.
 | --- | --- |
 | `sync` | Initial connection or reconnection. Read current state. |
 | `worker.changed` | Worker phase, scheduling, errors, pause or poll request changed. |
+| `reconciliation.changed` | Full reconciliation requested, started, progressed or finished. |
 | `heartbeat.changed` | Heartbeat changed. `heartbeat` contains the Unix timestamp. |
 | `jobs.changed` | Job history, state, context or association changed. Optional `job_ids` narrows the change. |
 | `job.log.changed` | Redacted Codex output was flushed. Optional `log_job_ids` narrows the change. |
@@ -495,7 +577,12 @@ Use a trusted test repository and the same management login on multiple pages.
    It should have no recurring HTTP refreshes when there are no state changes.
    Heartbeat notifications use the socket, and actual polling or job changes
    can trigger fragment requests.
-7. Repeat through an HTTPS proxy. Confirm `wss://`, authenticated live updates
+7. Request a full reconciliation in one dashboard, and expand repository
+   details in another. Observe real repository counts, operation timing and
+   diagnostics without reloading. Reconnect during a scan and verify that
+   the current run is restored. Request a full scan during a paused worker
+   or active job, and verify that repeated requests coalesce.
+8. Repeat through an HTTPS proxy. Confirm `wss://`, authenticated live updates
    and reconnect after a restart.
 
 ## Systemd user service

@@ -1,0 +1,65 @@
+<section class="panel" data-live="reconciliation" data-topics="reconciliation.changed worker.changed">
+  {% set run = status.reconciliation %}
+  {% set counts = run.repositories %}
+  {% set running = run.state == 'running' %}
+  {% set percentage = (100 * counts.processed / counts.total)|int if counts.total else (100 if run.state == 'completed' else 0) %}
+  <div class="page-heading">
+    <h2>Repository reconciliation</h2>
+    <strong class="state {{ run.state }}">{{ run.state|replace('_', ' ')|capitalize }}</strong>
+    <form method="post" action="/actions/reconcile">
+      <input type="hidden" name="token" value="{{ csrf }}">
+      <button{% if running or run.requested %} disabled{% endif %}>Reconcile now</button>
+    </form>
+  </div>
+  {% if run.requested %}<p class="notice">Full reconciliation requested. Waiting for worker availability{% if status.paused or status.pause_pending %} (paused){% endif %}.</p>{% endif %}
+  {% if run.state == 'idle' %}
+  <p>No reconciliation has been performed yet.</p>
+  {% else %}
+  <p>{{ counts.processed }} / {{ counts.total }} repositories processed · {{ percentage }}%</p>
+  <progress class="reconciliation-progress" value="{{ percentage }}" max="100" aria-label="Repositories processed">{{ percentage }}%</progress>
+  {% if not counts.total %}<p>No repositories in this run.</p>{% endif %}
+  <dl>
+    <dt>Last attempt started</dt><dd>{{ run.started_at|timestamp }}</dd>
+    <dt>Last attempt finished</dt><dd>{{ run.finished_at|default(none)|timestamp }}</dd>
+    <dt>Elapsed time</dt><dd{% if running %} data-elapsed="{{ run.started_at }}"{% endif %}>{% if run.elapsed is none %}Unknown (interrupted){% else %}{{ '%.1f'|format(run.elapsed) }}s{% endif %}</dd>
+    {% if running %}
+    <dt>Current repository</dt><dd>{% if run.current_repository %}<a href="https://github.com/{{ run.current_repository }}">{{ run.current_repository }}</a>{% else %}—{% endif %}</dd>
+    <dt>Current operation</dt><dd>{{ run.current_operation }}</dd>
+    <dt>Operation elapsed</dt><dd data-elapsed="{{ run.operation_started_at }}">{{ run.operation_elapsed|int }}s</dd>
+    <dt>Time since last progress</dt><dd data-elapsed="{{ run.last_progress_at }}">{{ run.seconds_since_progress|int }}s</dd>
+    {% endif %}
+    <dt>Successful repositories</dt><dd>{{ counts.successful }}</dd>
+    <dt>Skipped repositories</dt><dd>{{ counts.skipped }}</dd>
+    <dt>Repository errors</dt><dd{% if counts.failed %} class="error"{% endif %}>{{ counts.failed }}</dd>
+    <dt>New jobs discovered</dt><dd>{{ run.newly_queued_jobs }}</dd>
+    <dt>GitHub API requests</dt><dd>{{ run.github_discovery_requests|default(0) }}</dd>
+    <dt>Conditional responses</dt><dd>{{ run.conditional_responses|default(0) }}</dd>
+  </dl>
+  {% if run.error %}<p class="notice">{{ run.error }}</p>{% endif %}
+  {% if running %}<p class="notice" data-stalled="{{ run.last_progress_at }}"{% if run.seconds_since_progress < 45 %} hidden{% endif %}>No reconciliation progress has been recorded for <span data-elapsed="{{ run.last_progress_at }}">{{ run.seconds_since_progress|int }}s</span>. The current operation may be waiting for GitHub.</p>{% endif %}
+  <details>
+    <summary>Repository details ({{ counts.total }})</summary>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Repository</th><th>Status</th><th>Duration</th><th>New jobs</th><th>Diagnostics</th></tr></thead>
+        <tbody>
+          {% for repo, detail in run.details.items() %}
+          <tr>
+            <td><a href="https://github.com/{{ repo }}">{{ repo }}</a></td>
+            <td><span class="state {{ detail.status }}">{{ detail.status|capitalize }}</span></td>
+            <td>{% if detail.status != 'pending' or detail.duration %}<span{% if running and repo == run.current_repository %} data-elapsed="{{ run.operation_started_at }}" data-elapsed-offset="{{ detail.duration - run.operation_elapsed }}"{% endif %}>{{ '%.1f'|format(detail.duration) }}s</span>{% else %}—{% endif %}</td>
+            <td>{{ detail.newly_queued_jobs }}</td>
+            <td>{{ detail.error|default('') }} {{ detail.reason|default('') }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {% endif %}
+  <dl>
+    <dt>Last successful full reconciliation</dt><dd>{{ status.last_reconciliation|default(none)|timestamp }}</dd>
+    <dt>Next scheduled reconciliation</dt><dd>{{ status.next_reconciliation|default(none)|timestamp }}</dd>
+    <dt>Rate-limit cooldown until</dt><dd>{{ status.rate_limited_until|default(none)|timestamp }}</dd>
+  </dl>
+</section>

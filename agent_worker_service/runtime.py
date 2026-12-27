@@ -57,6 +57,7 @@ class Runtime:
         self.stopping = threading.Event()
         self.update_quiescent = threading.Event()
         self.poll_requested = False
+        self.reconciliation_requested = False
         self.worker: Worker | None = None
         self.thread: threading.Thread | None = None
         self.heartbeat: float | None = None
@@ -136,6 +137,20 @@ class Runtime:
                 self.poll_requested = True
                 self.wake.set()
                 self.notify("worker.changed")
+
+    def request_reconciliation(self) -> None:
+        with self.lock:
+            if self.reconciliation_requested or (self.worker and self.worker.reconciliation.running()):
+                return
+            self.reconciliation_requested = True
+            self.wake.set()
+            self.notify("reconciliation.changed")
+
+    def reconciliation_started(self) -> None:
+        with self.lock:
+            if self.reconciliation_requested and not self.store.paused():
+                self.reconciliation_requested = False
+                self.notify("reconciliation.changed")
 
     def pause(self, value: bool):
         with self.lock:
@@ -222,6 +237,12 @@ class Runtime:
                 result = dict(worker.snapshot)
         else:
             result = {"phase": "starting", "active_job": None, "errors": {}}
+        reconciliation = worker.reconciliation.snapshot() if worker else {
+            "state": "idle", "details": {}, "repositories": {
+                "total": 0, "processed": 0, "successful": 0, "skipped": 0, "failed": 0},
+        }
+        reconciliation["requested"] = self.reconciliation_requested and reconciliation["state"] != "running"
+        result["reconciliation"] = reconciliation
         paused = self.store.paused() or frozen(self.paths.root)
         result.update(
             heartbeat=self.heartbeat,
@@ -254,7 +275,8 @@ class Runtime:
             worker = Worker({**self.identity.model_dump(), **settings, "repositories": []}, github, queue,
                             state=self.paths.state, checkouts=self.paths.checkouts, executor=executor,
                             credential_path=self.paths.machine_token, redactor=self.redactor,
-                            allowed=self.allowed, mutation_guard=self.guard)
+                            allowed=self.allowed, mutation_guard=self.guard,
+                            reconciliation_started=self.reconciliation_started)
             self.worker = worker
             worker.publish_status()
             while not self.stopping.is_set():
@@ -275,6 +297,7 @@ class Runtime:
                     continue
                 settings = self.store.settings().model_dump()
                 manual = False
+                full = False
                 try:
                     if getattr(github, "retry_at", 0) <= time.time():
                         ready = self.prepare_repositories(github, settings)
@@ -286,12 +309,16 @@ class Runtime:
                             worker.next_responsibility = worker.next_reconciliation = 0
                             worker.errors = {key: value for key, value in worker.errors.items() if key in registered}
                         with self.lock:
+                            full = self.reconciliation_requested and not self.store.paused()
                             manual = self.poll_requested
                             self.poll_requested = False
                             if manual:
                                 self.notify("worker.changed")
                     if worker.config["repositories"]:
-                        worker.poll(manual=manual)
+                        worker.poll(manual=manual or full, full=full)
+                    elif full:
+                        worker.reconcile({}, set(), set())
+                        worker.phase = "idle"
                     else:
                         # An empty registry requires no GitHub traffic. A new
                         # approval wakes the worker and resets both schedules.
@@ -364,7 +391,7 @@ class Runtime:
                 # A deferred manual poll runs as soon as the API permits it.
                 # An empty effective registry during cooldown must not postpone
                 # newly approved repositories by another full poll interval.
-                if cooldown > 0 and self.poll_requested:
+                if cooldown > 0 and (self.poll_requested or self.reconciliation_requested):
                     delay = cooldown
                 else:
                     delay = max(delay, cooldown)
