@@ -165,15 +165,17 @@ class Queue:
                 if same_context and exists["state"] == state and previous.get("publication") == publication:
                     return False
                 if same_context:
-                    self.db.execute("UPDATE jobs SET state=?, error='', context=? WHERE id=?", (state, json.dumps(context), exists["id"]))
                     data = self.execution(exists["id"])
+                    error = data.get("configuration", {}).get("error", "Invalid job configuration") if state == "failed" else ""
+                    self.db.execute("UPDATE jobs SET state=?, error=?, context=? WHERE id=?", (state, error, json.dumps(context), exists["id"]))
                     if data.get("comment_id") and data["comment_id"] == publication.get("comment_id"):
                         data["publication_state"] = state
                         self.db.execute("UPDATE jobs SET execution=? WHERE id=?", (json.dumps(data), exists["id"]))
                 else:
                     self.db.execute(
-                        "INSERT INTO jobs(repo, issue, fingerprint, context, state, kind) VALUES(?,?,?,?,?,?)",
-                        (repo, issue, digest, json.dumps(context), state, kind),
+                        "INSERT INTO jobs(repo, issue, fingerprint, context, state, kind, error) VALUES(?,?,?,?,?,?,?)",
+                        (repo, issue, digest, json.dumps(context), state, kind,
+                         "Invalid job configuration" if state == "failed" else ""),
                     )
                 LOGGER.info("Recovered published issue=%s#%s marker_version=%s state=%s", repo, issue, publication["version"], state)
                 return False

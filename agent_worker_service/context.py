@@ -121,7 +121,7 @@ def parse_issue_marker(body: str) -> dict[str, Any] | None:
             or payload["version"] != 2
             or type(payload["job_id"]) is not int
             or payload["job_id"] < 1
-            or payload["state"] not in ("waiting", "review", "done")
+            or payload["state"] not in ("waiting", "review", "done", "failed")
             or not isinstance(payload["fingerprint"], str)
             or not re.fullmatch(r"[0-9a-f]{64}", payload["fingerprint"])
             or "--" in match[1]

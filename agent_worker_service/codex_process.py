@@ -17,7 +17,8 @@ from agent_worker_service.redaction import Redactor
 def run_process(args: list[str], *, cwd: Path, input: str, log_path: Path,
                 timeout: int, redactor: Redactor | None = None,
                 log_changed: Callable[[], None] | None = None,
-                stdout_line: Callable[[str], None] | None = None) -> int:
+                stdout_line: Callable[[str], None] | None = None,
+                stderr_line: Callable[[str], None] | None = None) -> int:
     redactor = redactor or Redactor()
     environment = os.environ.copy()
     for name in ("GH_TOKEN", "GITHUB_TOKEN", "AGENT_WORKER_GITHUB_TOKEN",
@@ -42,6 +43,8 @@ def run_process(args: list[str], *, cwd: Path, input: str, log_path: Path,
             text = line.decode("utf-8", errors="replace")
             if stream == process.stdout and stdout_line:
                 stdout_line(text)
+            if stream == process.stderr and stderr_line:
+                stderr_line(text)
             with LOG_WRITE_LOCK:
                 log.write(redactor.text(text) + ("\n" if newline else ""))
                 log.flush()

@@ -231,6 +231,56 @@ when scrolled to the bottom. Scroll up to inspect earlier lines, or use
 **Jump to latest** to resume following. Settings retain unsaved edits and offer
 to load the latest desired configuration if another session changes it.
 
+### Issue-specific Codex configuration
+
+Add `model:<model_id>` and/or `reasoning:<reasoning_effort>` labels to an
+assigned issue. For example, `model:gpt-6.2-sol` and `reasoning:high` request
+that model and high reasoning effort for the issue. Each prefix may occur at
+most once. Labels are case-sensitive, and model identifiers must be nonempty
+without whitespace. Reasoning values use Codex effort names such as `minimal`, `low`, `medium`,
+`high`, and `xhigh`. The installed CLI catalog determines supported values.
+
+Each label independently overrides the corresponding service setting. Without
+a label, the service setting applies, or the Codex default if it is unset.
+The worker reads current issue labels when starting each new job and stores the
+resolved configuration with the job. A label change alone does not queue work.
+To change the next turn, edit or remove the labels and write a manager comment
+(or submit PR feedback). Running jobs retain their selected options. Each turn
+uses a fresh Codex invocation with the complete conversation and existing
+checkout, including follow-up turns. The global Codex configuration is untouched.
+Standalone PR review requests continue to use service settings.
+
+Available models and effort combinations depend on the installed Codex CLI
+and authenticated account. The worker checks the local app-server model catalog
+and reported effort capabilities when available, without a model invocation.
+If discovery is unavailable, the worker handles configuration errors reported
+by Codex during execution. Ambiguous, malformed or unsupported configurations
+produce a failed job and an issue comment with correction instructions. No
+alternative model is requested and the job is not automatically executed again.
+Adjust or remove the labels and write a new manager comment to try again.
+
+```mermaid
+flowchart TD
+    Claim[Claim issue job] --> Refresh[Refresh issue and eligibility]
+    Refresh --> Resolve[Resolve current labels and defaults]
+    Resolve --> Validate{Configuration valid?}
+    Validate -->|No| Reject[Record failed job and publish error]
+    Validate -->|Yes| Execute[Invoke Codex with job options]
+    Execute -->|Configuration rejection| Reject
+    Execute -->|Result| Publish[Recheck eligibility and publish result]
+    Reject --> Feedback[Manager corrects labels and comments]
+    Feedback --> Claim
+```
+
+The job details page and optional `execution.configuration` API metadata show
+requested values, their sources, and configuration errors. Unspecified CLI
+options are displayed as Codex defaults. Actual server-selected values are
+unknown when the CLI does not report them. Existing records without configuration
+metadata remain readable. Configuration stays attached to its original job,
+including during publication recovery. A final configuration failure uses the
+existing version 2 publication marker with the additional `failed` state,
+which prevents the same feedback from triggering execution again.
+
 ### Issue execution comments and statistics
 
 An executing issue job posts a progress comment after repository and assignment

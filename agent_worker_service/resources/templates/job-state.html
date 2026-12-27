@@ -6,6 +6,16 @@
   <dt>Repository</dt><dd>{{ job.repo }}</dd><dt>Kind</dt><dd>{{ job.kind }}</dd>
   <dt>State</dt><dd><span class="state {{ job.state }}">{{ job.state }}</span></dd>
   <dt>GitHub</dt><dd><a href="{{ job.issue_url }}">Open {{ job.kind }}</a>{% if job.pull_url and job.pull_url != job.issue_url %} · <a href="{{ job.pull_url }}">Pull request</a>{% endif %}</dd>
+  {% if job.execution and job.execution.configuration %}
+  {% for field, label in [('model', 'Model'), ('reasoning_effort', 'Reasoning effort')] %}
+  {% set option = job.execution.configuration[field] %}
+  <dt>{{ label }}</dt><dd>{{ option.requested|map('default', '(empty)', true)|join(', ') if option.requested else option.value or 'Codex default' }}</dd>
+  <dt>{{ label }} source</dt><dd>{{ option.source }}</dd>
+  {% endfor %}
+  {% if job.execution.configuration.error and job.execution.configuration.error != job.error %}
+  <dt>Configuration error</dt><dd class="error">{{ job.execution.configuration.error }}</dd>
+  {% endif %}
+  {% endif %}
   {% if job.error %}<dt>Error</dt><dd class="error">{{ job.error }}</dd>{% endif %}
 </dl></section>
 </div>

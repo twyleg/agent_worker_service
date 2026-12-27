@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 import uuid
+from html import escape
 from pathlib import Path
 from typing import Any, Callable
 
@@ -24,6 +25,7 @@ from .protection import authenticate, check_repository
 from .queue import Queue
 from .redaction import Redactor
 from . import github_review
+from agent_worker_service.job_configuration import InvalidJobConfiguration, resolve, validate
 from agent_worker_service.execution_stats import merge_measurement, statistics, utc_now
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
@@ -242,7 +244,8 @@ class Worker(Discovery):
             self.finish_incomplete_lifecycle(job, "cancelled")
             raise
         except Exception:
-            self.finish_incomplete_lifecycle(job, "failed")
+            if not self.queue.execution(job["id"]).get("configuration", {}).get("error"):
+                self.finish_incomplete_lifecycle(job, "failed")
             raise
         state = self.queue.db.execute("SELECT state FROM jobs WHERE id=?", (job["id"],)).fetchone()[0]
         if state in ("cancelled", "superseded"):
@@ -276,6 +279,30 @@ class Worker(Discovery):
             self.queue.save_execution(job["id"], data)
             LOGGER.warning("Job=%s lifecycle update unavailable; local state retained", job["id"])
 
+    def reject_configuration(self, job: sqlite3.Row, configuration: dict[str, Any], error: str) -> None:
+        data = self.queue.execution(job["id"])
+        configuration["error"] = error
+        data["configuration"] = self.redactor.value(configuration)
+        self.queue.save_execution(job["id"], data)
+        directory = self.state / "runs" / str(job["id"])
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        log = directory / "codex.log"
+        with log.open("a", encoding="utf-8") as output:
+            log.chmod(0o600)
+            output.write(self.redactor.text(f"Invalid job configuration: {error}\n"))
+        self.queue.notify("job.log.changed", job["id"])
+        lines = ["**Agent Worker Service: Invalid job configuration**", ""]
+        for field, label in (("model", "Model"), ("reasoning_effort", "Reasoning effort")):
+            entry = configuration[field]
+            # JSON quotes and HTML escaping keep malformed label values inert.
+            value = entry["requested"] or [entry["value"] or "Codex default"]
+            lines.append(f"- {label}: {escape(json.dumps(self.redactor.value(value), ensure_ascii=True))}")
+        lines.extend([f"- Error: {error}", "", "Adjust or remove the `model:` and/or `reasoning:` labels and write a new comment to trigger another execution."])
+        authenticate(self.github, self.config)
+        check_repository(self.github, job["repo"])
+        if self.lifecycle(job, "\n".join(lines), "failed", issue_marker(job, self.config.get("agent_id"), "failed")):
+            self.queue.update(job, "failed", self.redactor.text(error))
+
     def execute_issue(self, job: sqlite3.Row) -> None:
         repo, number = job["repo"], job["issue"]
         started = time.monotonic()
@@ -287,6 +314,24 @@ class Worker(Discovery):
         metadata = check_repository(self.github, repo)
         context = self.refresh_issue(job)
         if context is None:
+            return
+        directory = self.state / "runs" / str(job["id"])
+        saved_result = directory / "result.json"
+        data = self.queue.execution(job["id"])
+        configuration = data.get("configuration")
+        if configuration is None and not saved_result.exists():
+            issue = self.github.api(f"repos/{repo}/issues/{number}")
+            if not eligible_issue(self.config, issue):
+                self.queue.update(job, "cancelled")
+                return
+            configuration = resolve(issue["labels"], self.config)
+            if self.redactor.value(configuration) != configuration:
+                configuration["error"] = "Configuration contains a sensitive value"
+            data["configuration"] = self.redactor.value(configuration)
+            self.queue.save_execution(job["id"], data)
+        # A retry of error publication must never launch Codex again.
+        if configuration and configuration.get("error"):
+            self.reject_configuration(job, configuration, configuration["error"])
             return
         branch, base = branch_name(number), metadata["default_branch"]
         path = self.checkouts / repo / f"issue-{number}"
@@ -308,8 +353,6 @@ class Worker(Discovery):
             self.git("git", "merge", "--ff-only", f"origin/{branch}", cwd=path)
         self.git("git", "config", "user.name", user["login"], cwd=path)
         self.git("git", "config", "user.email", f"{user['id']}+{user['login']}@users.noreply.github.com", cwd=path)
-        directory = self.state / "runs" / str(job["id"])
-        saved_result = directory / "result.json"
         telemetry = directory / "telemetry.json"
         data = self.queue.execution(job["id"])
         attempts = data.get("attempts", [])
@@ -322,6 +365,7 @@ class Worker(Discovery):
             LOGGER.info("Job=%s reusing completed Codex result from %s", job["id"], saved_result)
             result = self.redactor.value(json.loads(saved_result.read_text()))
         else:
+            assert configuration is not None
             if not self.confirm_issue_eligibility(job):
                 return
             # Cloning and fetching may take time. Collect current manager
@@ -331,8 +375,15 @@ class Worker(Discovery):
                 return
             authenticate(self.github, self.config)
             check_repository(self.github, repo)
+            try:
+                validate(configuration, path)
+            except InvalidJobConfiguration as error:
+                self.reject_configuration(job, configuration, str(error))
+                return
             LOGGER.info("Job=%s starting Codex; output=%s", job["id"], directory / "codex.log")
             config = dict(self.config)
+            for field in ("model", "reasoning_effort"):
+                config[field] = configuration[field]["value"]
             data = self.queue.execution(job["id"])
             attempt = {"model": config.get("model") or "Codex default",
                        "reasoning_effort": config.get("reasoning_effort") or "Codex default",
@@ -357,6 +408,10 @@ class Worker(Discovery):
                 atomic_json(saved_result, result)
                 attempt["state"] = "completed"
                 data["publication_state"] = "publication pending"
+            except InvalidJobConfiguration as error:
+                attempt["state"] = "failed"
+                configuration["error"] = str(error)
+                data["configuration"] = configuration
             except subprocess.TimeoutExpired:
                 attempt["state"] = "interrupted"
                 raise
@@ -367,6 +422,9 @@ class Worker(Discovery):
                 attempt.update(finished_at=utc_now(), duration_seconds=time.monotonic() - execution_started)
                 merge_measurement(attempt, telemetry)
                 self.queue.save_execution(job["id"], self.redactor.value(data))
+            if configuration.get("error"):
+                self.reject_configuration(job, configuration, configuration["error"])
+                return
             LOGGER.info("Job=%s Codex finished: result=%s elapsed=%.1fs", job["id"], result["status"], time.monotonic() - started)
         # Revalidate assignment, PR lifecycle and protections after a long run.
         LOGGER.info("Job=%s rechecking assignment, feedback and branch protection before publication", job["id"])

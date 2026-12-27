@@ -13,6 +13,7 @@ from agent_worker_service.codex_process import run_process
 from agent_worker_service.redaction import Redactor
 from agent_worker_service.execution_stats import TokenUsage, account_snapshot, account_changes, utc_now
 from agent_worker_service.git_operations import atomic_json
+from agent_worker_service.job_configuration import InvalidJobConfiguration, startup_error
 
 RESULT_SCHEMA = {
     "type": "object",
@@ -54,8 +55,21 @@ def run_codex(
     atomic_json(telemetry, telemetry_redactor.value(measurement))
     started = time.monotonic()
 
+    configuration_error = None
+
+    def diagnostic(line: str) -> None:
+        nonlocal configuration_error
+        if model or reasoning_effort:
+            configuration_error = startup_error(line) or configuration_error
+
     def event(line: str) -> None:
         tokens.event(line)
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict) and payload.get("type") in ("error", "turn.failed"):
+            diagnostic(json.dumps(payload))
         if tokens.usage is not None and measurement.get("usage") != tokens.usage:
             measurement.update(usage=tokens.usage, usage_state="partial")
             atomic_json(telemetry, telemetry_redactor.value(measurement))
@@ -67,7 +81,7 @@ def run_codex(
              "--json", *codex_options(model, reasoning_effort), "--output-schema", str(schema),
              "--output-last-message", str(answer), "-"],
             cwd=workdir, input=prompt, log_path=log_path, timeout=7200, redactor=redactor,
-            log_changed=log_changed, stdout_line=event,
+            log_changed=log_changed, stdout_line=event, stderr_line=diagnostic,
         )
     finally:
         measurement.update(finished_at=utc_now(), duration_seconds=time.monotonic() - started,
@@ -77,6 +91,8 @@ def run_codex(
         measurement.update(account_after=after, account_changes=account_changes(before, after))
         atomic_json(telemetry, telemetry_redactor.value(measurement))
     if code:
+        if configuration_error:
+            raise InvalidJobConfiguration(configuration_error)
         raise RuntimeError(f"Codex exited {code}; see {log_path}")
     result = json.loads(answer.read_text())
     if not isinstance(result, dict) or set(result) != {"status", "title", "message"} or result.get("status") not in ("ready", "waiting") or not all(isinstance(result.get(key), str) and result[key].strip() for key in ("title", "message")):
