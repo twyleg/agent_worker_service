@@ -351,9 +351,9 @@ document.addEventListener('submit', async event => {
         const path = new URL(form.action).pathname;
         if (path.includes('/software/') && form.elements.confirmed) form.elements.confirmed.checked = false;
         const topics = path.includes('/software/') ? ['software.changed'] :
-            path.includes('/settings') ? ['configuration.changed'] :
+            (path.includes('/settings') || path.includes('/invitation') || path.includes('/trusted-inviter')) ? ['configuration.changed'] :
             path.includes('/retry/') ? ['jobs.changed'] :
-            path.includes('/repository') || path.includes('/remove/') ? ['repositories.changed'] : ['worker.changed'];
+            path.includes('/repository') || path.includes('/monitoring') || path.includes('/remove/') ? ['repositories.changed'] : ['worker.changed'];
         refreshTopics(topics);
     } catch (error) {
         actionError.textContent = error.message;

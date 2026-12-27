@@ -37,7 +37,7 @@ UPSTREAM = "https://github.com/twyleg/agent_worker_service"
 SOURCE = "git+" + UPSTREAM + ".git@"
 # Increment the protocol for changes to startup/gating/verification, and the
 # state generation for changes that cannot be read and written by both slots.
-COMPATIBILITY = {"protocol": 1, "state": 1}
+COMPATIBILITY = {"protocol": 1, "state": 2}
 TERMINAL = {"succeeded", "failed", "rolled_back"}
 SHA = re.compile(r"[0-9a-f]{40}")
 SLOT_NAMES = {"a", "b"}

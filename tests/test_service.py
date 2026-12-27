@@ -48,7 +48,7 @@ print("Codex <script>untrusted</script> test-machine-secret test-management-secr
 gate = Path(os.environ["CODEX_GATE"])
 while not gate.exists():
     time.sleep(0.03)
-if "danger-full-access" in args:
+if "danger-full-access" in args or "workspace-write" in args:
     feature = Path("feature.txt")
     feature.write_text((feature.read_text() if feature.exists() else "") + "feature\\n")
     result = {"title": "Implement feature", "message": "Implemented and tested.", "status": "ready"}
@@ -222,7 +222,7 @@ def test_removal_during_codex_prevents_all_publication(service_paths, fake_codex
             start = time.monotonic()
             assert client.delete("/api/v1/repositories/owner/project", headers=AUTH).status_code == 204
             assert time.monotonic() - start < 2
-            assert client.get("/api/v1/repositories", headers=AUTH).json() == []
+            assert client.get("/api/v1/repositories", headers=AUTH).json()[0]["blacklisted"]
         finally:
             gate.touch()
         wait_for(lambda: not client.get("/api/v1/status", headers=AUTH).json().get("active_job"))
@@ -287,51 +287,25 @@ def test_authentication_validation_csrf_and_assets(service_paths, monkeypatch):
             assert all(secret not in response.text for secret in (MANAGEMENT, REGISTRATION, MACHINE))
 
 
-def test_direct_browser_registration(service_paths: Paths) -> None:
+def test_browser_monitoring_controls(service_paths: Paths) -> None:
     github = FakeGitHub()
-    github.protection["required_pull_request_reviews"]["require_code_owner_reviews"] = False
-    github.api = Mock(wraps=github.api)
+    github.issue["assignees"] = []
     browser_auth = ("admin", MANAGEMENT)
-    action = "/actions/add-repository"
+    action = "/actions/monitoring-id/1"
     with connect(service_paths, github) as client:
-        client.patch("/api/v1/worker", headers=AUTH, json={"paused": True})
+        wait_for(lambda: client.get("/api/v1/repositories", headers=AUTH).json())
         page = client.get("/repositories", auth=browser_auth)
         assert page.status_code == 200
         assert f'action="{action}"' in page.text
         csrf = re.search(r'name="token" value="([^"]+)"', page.text)[1]
-        form = {"repository": "Owner/Project", "token": csrf}
+        form = {"enabled": "false", "token": csrf}
         assert client.post(action, data=form).status_code == 401
         assert client.post(action, headers=REGISTER, data=form).status_code == 401
-        assert client.post(action, auth=browser_auth, data={"repository": REPO}).status_code == 422
         assert client.post(action, auth=browser_auth, data=dict(form, token="wrong")).status_code == 403
-        invalid = client.post(action, auth=browser_auth, data=dict(form, repository="../bad"))
-        assert invalid.status_code == 422
-        assert "Pass a GitHub repository as OWNER/REPO" in invalid.text
-        assert client.get("/api/v1/repositories", headers=AUTH).json() == []
-
-        response = client.post(action, auth=browser_auth, data=form, follow_redirects=False)
-        assert response.status_code == 303
-        assert response.headers["location"] == "/repositories"
-        wait_for(lambda: state(client, "queued"))
-        registered = client.get("/api/v1/repositories", headers=AUTH).json()
-        assert len(registered) == 1
-        assert registered[0]["name"] == REPO
-        assert registered[0]["state"] == "ready"
-        # Manager-side verification would reject this policy, while the machine
-        # account can still confirm the branch is protected.
-        assert all(not call.args[0].endswith(("/permission", "/protection"))
-                   and "/contents/" not in call.args[0] for call in github.api.call_args_list)
         assert client.post(action, auth=browser_auth, data=form, follow_redirects=False).status_code == 303
-        assert client.get("/api/v1/repositories", headers=AUTH).json() == registered
-        page = client.get("/repositories", auth=browser_auth)
-        assert REPO in page.text
-        assert all(secret not in page.text for secret in (MANAGEMENT, REGISTRATION, MACHINE))
-
-    with connect(service_paths, github) as client:
-        wait_for(lambda: client.get("/api/v1/repositories", headers=AUTH).json()[0]["state"] == "ready")
-        assert client.get("/api/v1/repositories", headers=AUTH).json() == registered
-        assert state(client, "queued")
-        assert not github.posts
+        assert client.get("/api/v1/repositories", headers=AUTH).json()[0]["blacklisted"]
+        assert client.post(action, auth=browser_auth, data=dict(form, enabled="true"), follow_redirects=False).status_code == 303
+        assert not client.get("/api/v1/repositories", headers=AUTH).json()[0]["blacklisted"]
 
 
 def test_direct_api_registration_still_requires_machine_checks(service_paths: Paths) -> None:
@@ -346,12 +320,10 @@ def test_direct_api_registration_still_requires_machine_checks(service_paths: Pa
         assert client.post(route, auth=browser_auth, json=body).status_code == 403
         assert client.post(route, headers=AUTH, json={"repository": "../bad"}).status_code == 422
         assert client.post(route, headers=AUTH, json=REGISTRATION_BODY).status_code == 422
-        assert client.get("/api/v1/repositories", headers=AUTH).json() == []
-
         response = client.post(route, headers=AUTH, json=body)
         assert response.status_code == 202
         assert response.json()["name"] == REPO
-        assert response.json()["state"] == "pending"
+        assert response.json()["state"] in ("pending", "blocked", "inaccessible")
         assert "generation" not in response.json()
         wait_for(lambda: client.get("/api/v1/repositories", headers=AUTH).json()[0]["state"] == "blocked")
         registered = client.get("/api/v1/repositories", headers=AUTH).json()
@@ -359,7 +331,7 @@ def test_direct_api_registration_still_requires_machine_checks(service_paths: Pa
         page = client.get("/repositories", auth=browser_auth)
         csrf = re.search(r'name="token" value="([^"]+)"', page.text)[1]
         assert client.post(route, auth=browser_auth, headers={"X-CSRF-Token": csrf}, json=body).status_code == 202
-        assert client.get("/api/v1/repositories", headers=AUTH).json() == registered
+        assert client.get("/api/v1/repositories", headers=AUTH).json()[0]["state"] == "blocked"
         assert client.get("/api/v1/jobs", headers=AUTH).json()["total"] == 0
         assert not github.posts
 
@@ -399,19 +371,11 @@ def test_manager_verification_never_sends_manager_token(tmp_path: Path, monkeypa
     assert not home.exists()
 
 
-def test_only_approved_invitation_is_accepted(service_paths, monkeypatch):
+def test_registration_does_not_authorize_invitation_acceptance(service_paths, monkeypatch):
     github = FakeGitHub()
     github.issue["assignees"] = []
-    accepted = []
-    api, items = github.api, github.items
-
-    def fake_api(path, method="GET", body=None, pages=False):
-        if path == f"repos/{REPO}" and not accepted:
-            raise RuntimeError("HTTP 404")
-        if path.startswith("user/repository_invitations/"):
-            accepted.append(path)
-            return None
-        return api(path, method, body, pages)
+    items = github.items
+    github.get_accessible_repositories = lambda: []
 
     def fake_items(path):
         if path == "user/repository_invitations":
@@ -419,12 +383,12 @@ def test_only_approved_invitation_is_accepted(service_paths, monkeypatch):
                     {"id": 14, "repository": {"full_name": REPO}}]
         return items(path)
 
-    monkeypatch.setattr(github, "api", fake_api)
     monkeypatch.setattr(github, "items", fake_items)
     with connect(service_paths, github) as client:
         admit(client)
-        wait_for(lambda: client.get("/api/v1/repositories", headers=AUTH).json()[0]["state"] == "ready")
-        assert accepted == ["user/repository_invitations/14"]
+        wait_for(lambda: len(client.get("/api/v1/invitations", headers=AUTH).json()["invitations"]) == 2)
+        assert not github.posts
+        assert client.get("/api/v1/repositories", headers=AUTH).json()[0]["state"] != "ready"
 
 
 class RecordingExecutor:
@@ -471,7 +435,7 @@ def test_blocked_admission_requires_confirmed_nonadmin_access(service_paths, mon
     monkeypatch.setattr(github, "api", missing_admin)
     with connect(service_paths, github) as client:
         admit(client)
-        wait_for(lambda: client.get("/api/v1/repositories", headers=AUTH).json()[0]["state"] == "blocked")
+        wait_for(lambda: client.get("/api/v1/repositories", headers=AUTH).json()[0]["state"] == "insufficient")
         assert client.get("/api/v1/jobs", headers=AUTH).json()["total"] == 0
         assert not github.posts
 

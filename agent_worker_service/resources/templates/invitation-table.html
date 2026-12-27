@@ -1,0 +1,21 @@
+<div data-live="invitation-table" data-topics="configuration.changed">
+<section class="panel">
+<h2>GitHub invitations</h2>
+<p>{{ 'Invitation manager enabled' if config.desired.invitation_manager_enabled else 'Invitation management disabled on this instance' }}. Enable the role on only one instance per account.</p>
+<h3>Trusted inviters</h3>
+{% for user in trusted %}<form method="post" action="/actions/trusted-inviters/{{ user.id }}/remove"><input type="hidden" name="token" value="{{ csrf }}">@{{ user.login }} <button class="secondary">Remove</button></form>{% else %}<p>No trusted inviters.</p>{% endfor %}
+<form method="post" action="/actions/trusted-inviters" class="filter"><input type="hidden" name="token" value="{{ csrf }}"><label>GitHub username <input name="login" required></label><button>Add trusted inviter</button></form>
+<h3>Pending invitations and history</h3>
+<form method="post" action="/actions/invitations/refresh"><input type="hidden" name="token" value="{{ csrf }}"><button>Refresh invitations</button></form>
+<div class="table-wrap"><table><thead><tr><th>Repository</th><th>Inviter</th><th>Permission</th><th>Created</th><th>Status</th><th>Actions</th></tr></thead><tbody>
+{% for invitation in invitations %}
+<tr><td><a href="https://github.com/{{ invitation.repository }}">{{ invitation.repository }}</a></td>
+<td>{{ invitation.inviter or 'Unknown' }} · {{ 'Trusted' if invitation.trusted else 'Untrusted' }}</td><td>{{ invitation.permission or 'Unknown' }}</td><td>{{ invitation.created_at or 'Unknown' }}</td>
+<td>{{ invitation.state }} {% if invitation.processed_at %}{{ invitation.processed_at | timestamp }}{% endif %}{% if invitation.automatic is not none %} · {{ 'Automatic' if invitation.automatic else 'Manual' }}{% endif %} {{ invitation.error }}</td><td>
+{% if invitation.state == 'pending' %}
+<form method="post" action="/actions/invitations/{{ invitation.id }}/decision"><input type="hidden" name="token" value="{{ csrf }}"><input type="hidden" name="accept" value="true"><button {% if not config.desired.invitation_manager_enabled %}disabled{% endif %}>Accept</button></form>
+<form method="post" action="/actions/invitations/{{ invitation.id }}/decision"><input type="hidden" name="token" value="{{ csrf }}"><input type="hidden" name="accept" value="false"><label><input type="checkbox" name="confirmed" value="true" required> Confirm decline</label><button {% if not config.desired.invitation_manager_enabled %}disabled{% endif %}>Decline</button></form>
+{% if invitation.inviter and invitation.inviter_id and not invitation.trusted %}<form method="post" action="/actions/trusted-inviters"><input type="hidden" name="token" value="{{ csrf }}"><input type="hidden" name="login" value="{{ invitation.inviter }}"><input type="hidden" name="expected_id" value="{{ invitation.inviter_id }}"><button class="secondary">Trust inviter</button></form>{% endif %}
+{% endif %}</td></tr>
+{% else %}<tr><td colspan="6">No invitations recorded.</td></tr>{% endfor %}
+</tbody></table></div></section></div>

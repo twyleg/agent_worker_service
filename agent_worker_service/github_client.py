@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -97,6 +98,7 @@ class GitHub:
         from github import Auth, Github
 
         self.client = Github(auth=Auth.Token(token or read_token()), per_page=100, timeout=30, retry=0)
+        self.request_lock = threading.RLock()
         self.retry_at = 0.0
         self.rate_limits: dict[str, int] | None = None
         self.backoff = 0
@@ -111,6 +113,10 @@ class GitHub:
         return self._request(path, method, lambda: self._api(path, method, body or {}, pages))
 
     def _request(self, path: str, method: str, operation: Callable[[], Any]) -> Any:
+        with self.request_lock:
+            return self._request_locked(path, method, operation)
+
+    def _request_locked(self, path: str, method: str, operation: Callable[[], Any]) -> Any:
         from github import GithubException, RateLimitExceededException
         from requests import RequestException
 
@@ -164,6 +170,12 @@ class GitHub:
             ) from None
         except RequestException:
             raise RuntimeError("GitHub API connection failed; check connectivity and retry") from None
+
+    def get_accessible_repositories(self) -> list[dict[str, Any]]:
+        return self._collection("/user/repos", {
+            "affiliation": "owner,collaborator,organization_member",
+            "visibility": "all", "per_page": 100,
+        })
 
     def get_assigned_issues(self) -> list[dict[str, Any]]:
         return self._collection("/issues", {"filter": "assigned", "state": "open", "per_page": 100})
@@ -259,12 +271,17 @@ class GitHub:
         query = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
         if path == "user" and method == "GET":
             return self.client.get_user().raw_data
+        if len(parts) == 2 and parts[0] == "users" and method == "GET":
+            return self.client.get_user(parts[1]).raw_data
         if parts[:2] == ["user", "repository_invitations"]:
             user = self.client.get_user()
             if method == "GET" and len(parts) == 2 and pages:
                 return [snapshot(invitation) for invitation in user.get_invitations()]
             if method == "PATCH" and len(parts) == 3:
                 user.accept_invitation(int(parts[2]))
+                return None
+            if method == "DELETE" and len(parts) == 3:
+                self.client.requester.requestJsonAndCheck("DELETE", f"/user/repository_invitations/{int(parts[2])}")
                 return None
         if len(parts) < 3 or parts[0] != "repos":
             raise ValueError("Unsupported GitHub workflow operation")

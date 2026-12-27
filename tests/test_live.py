@@ -76,7 +76,7 @@ def test_multiple_clients_receive_committed_changes_and_reconnect(service_paths)
                 for socket in (first, second):
                     receive(socket, "configuration.changed")
                     assert client.get("/api/v1/config", headers=AUTH).json()["desired"]["model"] == "new-model"
-                admit(client)
+                client.post("/api/v1/repositories/refresh", headers=AUTH)
                 receive(first, "repositories.changed")
                 receive(second, "repositories.changed")
                 receive(first, "jobs.changed")
@@ -89,10 +89,10 @@ def test_multiple_clients_receive_committed_changes_and_reconnect(service_paths)
             wait_for(lambda: len(hub.clients) == 1)
             client.delete(f"/api/v1/repositories/{REPO}", headers=AUTH)
             receive(first, "repositories.changed")
-            assert state(client, "cancelled")
+            assert state(client, "queued")
             with client.websocket_connect("/api/v1/ws", headers=ORIGIN | AUTH) as reconnected:
                 receive(reconnected, "sync")
-                assert client.get("/api/v1/repositories", headers=AUTH).json() == []
+                assert client.get("/api/v1/repositories", headers=AUTH).json()[0]["blacklisted"]
         wait_for(lambda: not hub.clients)
         old_csrf = client.get("/api/v1/session", headers=AUTH).json()["csrf"]
     with connect(service_paths, github) as client:
