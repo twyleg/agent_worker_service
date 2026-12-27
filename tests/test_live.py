@@ -317,7 +317,7 @@ def test_reconciliation_queues_during_codex_and_updates_live(
                 assert 'aria-controls="repository-details-id-1"' in fragment
                 assert 'data-repository-details="id-1"' in fragment
                 assert "Queued" in fragment and "Waiting for worker" in fragment
-                assert 'title="Disable monitoring"' in fragment
+                assert 'title="Enable monitoring"' in fragment
                 assert 'title="Allow unrestricted execution"' in fragment
                 assert 'data-column="unrestricted"' in fragment.split('data-repository-details="id-1"')[0]
                 assert "Reconciliation requested; waiting for worker" in fragment

@@ -133,7 +133,7 @@ interval is 60 seconds, separate from the issue and notification intervals.
 The repository page shows access, effective permissions, monitoring state,
 last discovery and the local execution opt-in. Type in the column filters to
 search the displayed inventory immediately. Use the two checkboxes at the
-right of each row to disable monitoring or allow unrestricted execution.
+right of each row to enable monitoring or allow unrestricted execution.
 Use **Refresh repositories**
 to request discovery immediately. Full paginated responses are collected and
 validated before updating the database. A failed refresh retains the last
@@ -147,8 +147,8 @@ name immediately, with job history migration deferred until the turn ends.
 Newly accessible repositories are eligible by default once their admission
 checks pass. Repositories with insufficient access, administrator privileges,
 unprotected branches or inaccessible status cannot start jobs. The local
-blacklist is independent of permission status. Check **Disable monitoring** to blacklist
-a repository and clear it to remove the repository from the blacklist.
+blacklist is independent of permission status. Clear **Enable monitoring** to blacklist
+a repository and check it to remove the repository from the blacklist.
 Blacklisting takes effect immediately, retains queued jobs, history and
 checkouts, and prevents new discovery and claims. Running Codex processes can
 finish locally. Subsequent publication is prevented; revocation is serialized
@@ -282,7 +282,7 @@ Requests queue behind active Codex jobs, coalesce per repository, and resume
 after API cooldowns or temporary failures. The dashboard shows progress, pending
 requests, results and errors. The last successful reconciliation is persisted
 per GitHub repository identity. Requests for blacklisted or inaccessible
-repositories cannot be started. Disable monitoring to cancel a pending request.
+repositories cannot be started. Clear **Enable monitoring** to cancel a pending request.
 
 There is no periodic full reconciliation. On upgrade, the obsolete
 `reconciliation_interval` setting is removed from persisted runtime settings.

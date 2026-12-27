@@ -8,12 +8,12 @@
 {% for heading in ['Repository', 'Visibility', 'Permissions', 'Monitoring status'] %}
 <th scope="col">{{ heading }}</th>
 {% endfor %}
-<th scope="col" class="repository-toggle" aria-label="Disable monitoring"><span title="Disable monitoring" aria-hidden="true">⏸</span></th>
+<th scope="col" class="repository-toggle" aria-label="Enable monitoring"><span title="Enable monitoring" aria-hidden="true">▶</span></th>
 <th scope="col" class="repository-toggle" aria-label="Allow unrestricted execution"><span title="Allow unrestricted execution" aria-hidden="true">🔓</span></th>
 </tr>
 <tr data-repository-filters hidden>
-{% for column, heading in [('name', 'Repository'), ('visibility', 'Visibility'), ('permissions', 'Permissions'), ('status', 'Monitoring status'), ('blacklisted', 'Disable monitoring'), ('unrestricted', 'Allow unrestricted execution')] %}
-<th data-label="{{ heading }}"><input type="search" name="filter-{{ column }}" title="Filter {{ heading }}" aria-label="Filter {{ heading }}" placeholder="{{ 'Yes / No' if column in ('blacklisted', 'unrestricted') else heading }}" data-repository-filter></th>
+{% for column, heading in [('name', 'Repository'), ('visibility', 'Visibility'), ('permissions', 'Permissions'), ('status', 'Monitoring status'), ('monitoring', 'Enable monitoring'), ('unrestricted', 'Allow unrestricted execution')] %}
+<th data-label="{{ heading }}"><input type="search" name="filter-{{ column }}" title="Filter {{ heading }}" aria-label="Filter {{ heading }}" placeholder="{{ 'Yes / No' if column in ('monitoring', 'unrestricted') else heading }}" data-repository-filter></th>
 {% endfor %}
 </tr>
 <tr data-repository-extra-filters hidden>
@@ -46,11 +46,11 @@
 <td data-column="visibility" data-label="Visibility">{{ repo.visibility or 'Unknown' }}</td>
 <td data-column="permissions" data-label="Permissions">{{ permissions }}</td>
 <td data-column="status" data-label="Monitoring status" data-filter-value="{{ monitoring }} {{ repo.error }}" title="{{ monitoring }}{% if repo.error %} · {{ repo.error }}{% endif %}"><span class="state {{ repo.state }}">{{ monitoring }}</span></td>
-<td class="repository-toggle" data-column="blacklisted" data-label="Disable monitoring" data-filter-value="{{ 'Yes' if repo.blacklisted else 'No' }}">
+<td class="repository-toggle" data-column="monitoring" data-label="Enable monitoring" data-filter-value="{{ 'No' if repo.blacklisted else 'Yes' }}">
 <form method="post" action="/actions/{% if repo.github_id %}monitoring-id/{{ repo.github_id }}{% else %}monitoring/{{ repo.name }}{% endif %}">
 <input type="hidden" name="token" value="{{ csrf }}">
 <input type="hidden" name="enabled" value="{{ 'true' if repo.blacklisted else 'false' }}">
-<input type="checkbox" data-repository-toggle data-enabled-when-checked="false" aria-label="Disable monitoring for {{ repo.name }}" {% if repo.blacklisted %}checked{% endif %} hidden>
+<input type="checkbox" data-repository-toggle data-enabled-when-checked="true" aria-label="Enable monitoring for {{ repo.name }}" {% if not repo.blacklisted %}checked{% endif %} hidden>
 <noscript><button class="secondary">{{ 'Enable monitoring' if repo.blacklisted else 'Disable monitoring' }}</button></noscript>
 </form>
 </td>

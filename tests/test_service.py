@@ -298,7 +298,10 @@ def test_browser_monitoring_controls(service_paths: Paths) -> None:
         assert page.status_code == 200
         assert f'action="{action}"' in page.text
         assert page.text.count("data-repository-filter>") == 9
-        assert 'aria-label="Disable monitoring for owner/project"' in page.text
+        assert re.search(r'data-enabled-when-checked="true" aria-label="Enable monitoring for owner/project"\s+checked', page.text)
+        assert 'name="filter-monitoring" title="Filter Enable monitoring"' in page.text
+        assert 'data-column="monitoring" data-label="Enable monitoring" data-filter-value="Yes"' in page.text
+        assert '<noscript><button class="secondary">Disable monitoring</button></noscript>' in page.text
         assert 'aria-label="Allow unrestricted execution for owner/project"' in page.text
         assert page.text.count("data-repository-toggle ") == 2
         assert 'action="/actions/repository-execution-id/1"' in page.text
@@ -310,7 +313,9 @@ def test_browser_monitoring_controls(service_paths: Paths) -> None:
         assert client.post(action, auth=browser_auth, data=form, follow_redirects=False).status_code == 303
         assert client.get("/api/v1/repositories", headers=AUTH).json()[0]["blacklisted"]
         fragment = client.get("/repositories", auth=browser_auth, headers={"X-Live-Fragment": "repository-table"})
-        assert re.search(r'aria-label="Disable monitoring for owner/project"\s+checked', fragment.text)
+        assert re.search(r'aria-label="Enable monitoring for owner/project"\s+hidden', fragment.text)
+        assert 'data-column="monitoring" data-label="Enable monitoring" data-filter-value="No"' in fragment.text
+        assert '<noscript><button class="secondary">Enable monitoring</button></noscript>' in fragment.text
         assert not re.search(r'aria-label="Allow unrestricted execution for owner/project"\s+checked', fragment.text)
         execution = "/actions/repository-execution-id/1"
         assert client.post(execution, auth=browser_auth, data=dict(form, enabled="true"),
@@ -319,6 +324,8 @@ def test_browser_monitoring_controls(service_paths: Paths) -> None:
         assert re.search(r'aria-label="Allow unrestricted execution for owner/project"\s+checked', page.text)
         assert client.post(action, auth=browser_auth, data=dict(form, enabled="true"), follow_redirects=False).status_code == 303
         assert not client.get("/api/v1/repositories", headers=AUTH).json()[0]["blacklisted"]
+        fragment = client.get("/repositories", auth=browser_auth, headers={"X-Live-Fragment": "repository-table"})
+        assert re.search(r'aria-label="Enable monitoring for owner/project"\s+checked', fragment.text)
 
 
 def test_direct_api_registration_still_requires_machine_checks(service_paths: Paths) -> None:
