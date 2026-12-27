@@ -12,7 +12,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 TOPICS = frozenset({"worker.changed", "jobs.changed", "repositories.changed",
                     "configuration.changed", "job.log.changed", "job.activity.changed", "job.changes.changed",
-                    "heartbeat.changed", "software.changed", "usage.refresh"})
+                    "heartbeat.changed", "usage.refresh"})
 MAX_JOB_IDS = 64
 
 

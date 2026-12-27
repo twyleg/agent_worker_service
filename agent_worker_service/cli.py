@@ -23,7 +23,8 @@ from agent_worker_service.github_client import GitHub, prompt_token
 from agent_worker_service.protection import authenticate, verify_repository
 from agent_worker_service.redaction import Redactor
 from agent_worker_service.store import Store
-from agent_worker_service.systemd import RUNNING_SOFTWARE, SystemdIntegration
+from agent_worker_service.systemd import SystemdIntegration
+from agent_worker_service.version_info import RUNNING_SOFTWARE
 from agent_worker_service.web import create_app
 
 
@@ -93,7 +94,7 @@ class Application(SubcommandApplication):
         verify.parser.add_argument("--service-url", help="After verification, request repository discovery through this authenticated API")
 
         systemd = self.root_command.add_subcommand("systemd", "Manage the systemd user service", "Manage the systemd user service")
-        install = systemd.add_subcommand("install", "Install the managed unit and launcher", handler=self.systemd_install)
+        install = systemd.add_subcommand("install", "Install the systemd user unit", handler=self.systemd_install)
         install.parser.add_argument("--host", help="Listener address (fresh default: 127.0.0.1)")
         install.parser.add_argument("--port", type=int, help="Listener port (fresh default: 8765)")
         install.parser.add_argument(
@@ -103,13 +104,10 @@ class Application(SubcommandApplication):
         install.parser.add_argument("--enable-linger", action="store_true", help="Enable the user manager at boot")
         install.parser.add_argument("--enable", action="store_true", help="Enable automatic service startup")
         install.parser.add_argument("--start", action="store_true", help="Start the service now")
-        systemd.add_subcommand("status", "Show service and software update status", handler=self.systemd_status)
-        systemd.add_subcommand("uninstall", "Stop and disable the owned unit and remove its integration", handler=self.systemd_uninstall)
-        systemd.add_subcommand("metadata", "Report installed version and compatibility metadata", handler=self.systemd_metadata)
-        rollback = systemd.add_subcommand("rollback", "Activate the retained compatible installation", handler=self.systemd_rollback)
-        rollback.parser.add_argument("--confirm", action="store_true", required=True, help="Confirm activation of the retained version")
-        recover = systemd.add_subcommand("recover", "Recover an interrupted update", handler=self.systemd_recover)
-        recover.parser.add_argument("--confirm", action="store_true", required=True, help="Confirm recovery of the interrupted transaction")
+        systemd.add_subcommand("status", "Show service status and version information", handler=self.systemd_status)
+        systemd.add_subcommand("uninstall", "Stop, disable and remove the owned unit", handler=self.systemd_uninstall)
+        systemd.add_subcommand("metadata", "Report installed version and build metadata", handler=self.systemd_metadata)
+        install.parser.add_argument("--migrate-from-managed", metavar="VERSION", help="Migrate a stopped legacy service to the installed VERSION")
 
     def systemd_install(self, args: argparse.Namespace) -> int:
         result = SystemdIntegration().install(
@@ -120,36 +118,23 @@ class Application(SubcommandApplication):
             enable=args.enable,
             start=args.start,
             enable_linger=args.enable_linger,
+            migrate_from_managed=args.migrate_from_managed,
         )
         print(json.dumps(result, indent=2))
         return 0
 
     def systemd_status(self, args: argparse.Namespace) -> int:
         integration = SystemdIntegration()
-        integration.check_home(args.home)
-        print(json.dumps(integration.status(), indent=2))
+        print(json.dumps(integration.status(home=args.home), indent=2))
         return 0
 
     def systemd_uninstall(self, args: argparse.Namespace) -> int:
         integration = SystemdIntegration()
-        integration.check_home(args.home)
-        print(json.dumps(integration.uninstall(), indent=2))
+        print(json.dumps(integration.uninstall(home=args.home), indent=2))
         return 0
 
     def systemd_metadata(self, args: argparse.Namespace) -> int:
         print(json.dumps(RUNNING_SOFTWARE))
-        return 0
-
-    def systemd_rollback(self, args: argparse.Namespace) -> int:
-        integration = SystemdIntegration()
-        integration.check_home(args.home)
-        print(json.dumps(integration.rollback(), indent=2))
-        return 0
-
-    def systemd_recover(self, args: argparse.Namespace) -> int:
-        integration = SystemdIntegration()
-        integration.check_home(args.home)
-        print(json.dumps(integration.recover(), indent=2))
         return 0
 
     def start(self, argv: list[str] | None = None) -> int:

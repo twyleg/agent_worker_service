@@ -60,9 +60,12 @@ const pages = {
 }
 function App() {
   const status = useConnection()
-  const version = useResource<{ version: string; build_time?: string | null }>('version')
+  const version = useResource<{ version: string; commit?: string | null; build_time?: string | null }>(
+    'version',
+  )
   const usage = useCodexUsage()
   const buildTime = version.data?.build_time
+  const commit = version.data?.commit
   const connected = status === 'Connected'
   const { pathname } = useLocation()
   useEffect(() => {
@@ -103,7 +106,15 @@ function App() {
             <Theme />
             <CodexUsageSummary resource={usage} />
             <small>
-              <span className="d-block">v{version.data?.version ?? '…'}</span>
+              <span className="d-block">
+                v{version.data?.version ?? '…'}
+                {commit && (
+                  <>
+                    {' '}
+                    · <span title={'Git commit ' + commit}>{commit.slice(0, 7)}</span>
+                  </>
+                )}
+              </span>
               {buildTime ? (
                 <time dateTime={buildTime} title={'Built ' + stamp(buildTime)}>
                   {stamp(buildTime)}
