@@ -15,6 +15,7 @@ import pytest
 from test_github_workflow import git, local_remote  # noqa: F401
 from test_service import fake_codex, service_paths, wait_for  # noqa: F401
 
+from agent_worker_service.activity import read_activity, read_job_changes
 from agent_worker_service.codex_app_server import (
     CodexAppServerClient,
     ConnectionLost,
@@ -259,6 +260,14 @@ def test_unsuccessful_turn_cannot_save_result(fake_codex, tmp_path, mode):
         run_codex(cwd, task(test_mode=mode), directory, "manager", client=client)
     assert not (directory / "result.json").exists()
     assert record(directory)["state"] == "failed"
+    activity = read_activity(directory, running=False)
+    assert activity["attempt"]["status"] == (
+        "interrupted" if mode == "interrupted" else "failed"
+    )
+    assert any(
+        row["type"] == "command" and "Codex" in row["details"].get("output", "")
+        for row in activity["entries"]
+    )
 
 
 def test_waiting_result_and_timeout_interrupt(fake_codex, tmp_path):
@@ -281,6 +290,10 @@ def test_waiting_result_and_timeout_interrupt(fake_codex, tmp_path):
             execution.execute("Test timeout", validate_result, timeout=0.15)
         assert not (runs / "1" / "result.json").exists()
         assert record(runs / "1")["state"] == "failed"
+        assert (
+            read_activity(runs / "1", running=False)["attempt"]["status"]
+            == "interrupted"
+        )
         assert client.ready.is_set()
         gate.touch()
         assert (
@@ -300,6 +313,7 @@ def test_unknown_execution_outcome_is_not_replayed(fake_codex, tmp_path, mode):
     with CodexAppServerClient(timeout=2) as client, pytest.raises(ConnectionLost):
         run_codex(cwd, task(test_mode=mode), directory, "manager", client=client)
     assert not (directory / "result.json").exists()
+    assert read_activity(directory, running=False)["attempt"]["status"] == "interrupted"
     with (
         CodexAppServerClient(timeout=2) as client,
         pytest.raises(RuntimeError, match="uncertain outcome"),
@@ -364,6 +378,17 @@ def test_two_fake_turns_can_overlap_and_cancel_independently(fake_codex, tmp_pat
     assert record(runs / "2", "telemetry.json")["usage"]["total_tokens"] == 120
     assert "Second concurrent turn" not in (runs / "1" / "codex.log").read_text()
     assert record(runs / "2")["turn_id"] not in (runs / "1" / "codex.log").read_text()
+    first_activity = read_activity(runs / "1", running=False)
+    second_activity = read_activity(runs / "2", running=False)
+    assert first_activity["attempt"]["status"] == "interrupted"
+    assert second_activity["attempt"]["status"] == "completed"
+    for job_id, activity in ((1, first_activity), (2, second_activity)):
+        session = record(runs / str(job_id))
+        assert activity["attempt"]["thread_id"] == session["thread_id"]
+        assert activity["attempt"]["turn_id"] == session["turn_id"]
+        assert {row["job_id"] for row in activity["entries"]} == {job_id}
+    assert read_job_changes(runs / "1")["files"] == []
+    assert read_job_changes(runs / "2")["files"][0]["path"] == "feature.txt"
 
 
 def test_unavailable_conversation_starts_recorded_fresh_thread(fake_codex, tmp_path):

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import queue
+import sqlite3
 import subprocess
 import time
 import uuid
@@ -13,6 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from agent_worker_service.activity import FLUSH_INTERVAL, ActivityRecorder
 from agent_worker_service.codex_app_server import (
     CodexAppServerClient,
     ConnectionLost,
@@ -36,6 +39,8 @@ from agent_worker_service.job_configuration import (
     startup_error,
 )
 from agent_worker_service.redaction import Redactor
+
+LOGGER = logging.getLogger("agent_worker_service.workflow")
 
 
 def digest(value: Any) -> str:
@@ -160,6 +165,7 @@ class ConversationExecution:
         schema: dict,
         redactor: Redactor,
         log_changed: Callable[[], None] | None = None,
+        execution_attempt: int | None = None,
     ) -> None:
         self.client = client
         self.cwd = cwd.resolve()
@@ -176,7 +182,12 @@ class ConversationExecution:
         self.journal = directory / "codex-session.json"
         self.telemetry = directory / "telemetry.json"
         self.log_path = directory / "codex.log"
-        self.log = CodexEventLog(self.log_path, redactor, log_changed)
+        self.activity: ActivityRecorder | None = None
+        self.execution_attempt = execution_attempt
+        self.activity_status = "failed"
+        self.log = CodexEventLog(
+            self.log_path, redactor, log_changed, self.record_activity
+        )
         issue = context.get("issue") or {}
         if not isinstance(issue, dict):
             issue = {}
@@ -201,6 +212,59 @@ class ConversationExecution:
         self.turn_in_flight = False
         self.turn_process: subprocess.Popen | None = None
         self.job_id = int(directory.name) if directory.name.isdecimal() else None
+
+    def activity_changed(self) -> None:
+        if self.job_id is not None:
+            self.client.notify("job.activity.changed", self.job_id)
+
+    def changes_changed(self) -> None:
+        self.activity_changed()
+        if self.job_id is not None:
+            self.client.notify("job.changes.changed", self.job_id)
+
+    def start_activity(self) -> None:
+        try:
+            self.activity = ActivityRecorder(
+                self.directory,
+                self.cwd,
+                self.redactor,
+                self.activity_changed,
+                self.execution_attempt,
+                self.changes_changed,
+            )
+        except (OSError, sqlite3.Error) as error:
+            self.activity_error(error)
+
+    def activity_error(self, error: Exception) -> None:
+        LOGGER.warning(
+            "Job=%s activity recording unavailable: %s",
+            self.job_id,
+            self.redactor.text(str(error)),
+        )
+
+    def update_activity(self, action: Callable[[ActivityRecorder], None]) -> None:
+        if self.activity is None:
+            return
+        try:
+            action(self.activity)
+        except (OSError, sqlite3.Error) as error:
+            self.activity_error(error)
+            recorder, self.activity = self.activity, None
+            try:
+                recorder.close()
+            except (OSError, sqlite3.Error) as close_error:
+                self.activity_error(close_error)
+
+    def record_activity(self, event: dict) -> None:
+        self.update_activity(lambda activity: activity.event(event))
+
+    def finish_activity(self, status: str, error: str) -> None:
+        recorder, self.activity = self.activity, None
+        if recorder is not None:
+            try:
+                recorder.finish(status, error)
+            except (OSError, sqlite3.Error) as failure:
+                self.activity_error(failure)
 
     def save_stage(self, **fields: Any) -> None:
         self.stage.update(fields)
@@ -499,7 +563,9 @@ class ConversationExecution:
         }
         self.save_measurement()
         completed = False
+        execution_error = ""
         try:
+            self.start_activity()
             self.recover_uncertain()
             model, effort = self.resolve_defaults()
             response, previous = self.get_thread(model, effort)
@@ -551,6 +617,8 @@ class ConversationExecution:
                     "threadId": thread_id,
                 }
             )
+            self.update_activity(lambda activity: activity.bind(thread_id))
+            self.update_activity(lambda activity: activity.start_capture())
             answer, turn_id = self.run_turn(
                 thread_id,
                 prompt,
@@ -565,7 +633,6 @@ class ConversationExecution:
             except (ValueError, RuntimeError, TypeError):
                 self.save_stage(state="failed")
                 raise
-            completed = True
             # Save the validated result before marking the turn complete so a service restart
             # can continue publication without starting another turn.
             save_record(
@@ -584,8 +651,12 @@ class ConversationExecution:
             )
             save_record(self.result, result)
             self.save_stage(state="completed")
+            completed = True
             return result
         except Exception as error:
+            execution_error = str(error)
+            if isinstance(error, (subprocess.TimeoutExpired, ConnectionLost)):
+                self.activity_status = "interrupted"
             if self.turn_in_flight and self.turn_process is not None:
                 self.client.disconnect(self.turn_process)
             diagnostic = (
@@ -595,24 +666,32 @@ class ConversationExecution:
                 raise InvalidJobConfiguration(diagnostic) from error
             raise
         finally:
-            finished_at = utc_now()
-            duration = time.monotonic() - started
-            after = (
-                account_snapshot(self.client) if self.client.ready.is_set() else None
-            )
-            self.measurement.update(
-                finished_at=finished_at,
-                duration_seconds=duration,
-                usage=self.usage.usage,
-                usage_state=(
-                    "complete"
-                    if completed and self.usage.complete and self.usage.usage
-                    else "partial" if self.usage.usage else "unknown"
-                ),
-                account_after=after,
-                account_changes=account_changes(before, after),
-            )
-            self.save_measurement()
+            try:
+                self.log.flush()
+                finished_at = utc_now()
+                duration = time.monotonic() - started
+                after = (
+                    account_snapshot(self.client)
+                    if self.client.ready.is_set()
+                    else None
+                )
+                self.measurement.update(
+                    finished_at=finished_at,
+                    duration_seconds=duration,
+                    usage=self.usage.usage,
+                    usage_state=(
+                        "complete"
+                        if completed and self.usage.complete and self.usage.usage
+                        else "partial" if self.usage.usage else "unknown"
+                    ),
+                    account_after=after,
+                    account_changes=account_changes(before, after),
+                )
+                self.save_measurement()
+            finally:
+                self.finish_activity(
+                    "completed" if completed else self.activity_status, execution_error
+                )
 
     def run_turn(
         self,
@@ -666,6 +745,7 @@ class ConversationExecution:
                 effective_model=model, effective_reasoning_effort=effort
             )
             self.save_stage(state="running", turn_id=turn_id)
+            self.update_activity(lambda activity: activity.bind(thread_id, turn_id))
             self.client.active_turn(thread_id, turn_id)
             answer = self.wait_for_turn(events, thread_id, turn_id, deadline, timeout)
             return answer, turn_id
@@ -684,6 +764,11 @@ class ConversationExecution:
             if method == "turn/completed":
                 self.log.flush()
             turn = params["turn"]
+            if method == "turn/completed" and turn.get("status") == "interrupted":
+                self.activity_status = "interrupted"
+            self.record_activity(
+                {"method": method, "params": {**params, "turnId": turn_id}}
+            )
             self.log(
                 {
                     "method": method,
@@ -718,8 +803,15 @@ class ConversationExecution:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise queue.Empty
-                event = events.get(timeout=remaining)
+                event = events.get(
+                    timeout=(
+                        min(remaining, FLUSH_INTERVAL) if self.activity else remaining
+                    )
+                )
             except queue.Empty as error:
+                if time.monotonic() < deadline:
+                    self.update_activity(lambda activity: activity.flush())
+                    continue
                 self.interrupt(events, thread_id, turn_id)
                 raise subprocess.TimeoutExpired("Codex turn", timeout) from error
             if isinstance(event, Exception):

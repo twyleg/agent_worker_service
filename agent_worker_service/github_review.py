@@ -104,6 +104,7 @@ def run_review(
     model: str | None = None, reasoning_effort: str | None = None,
     redactor: Redactor | None = None, log_changed: Callable[[], None] | None = None,
     client: CodexAppServerClient | None = None,
+    execution_attempt: int | None = None,
 ) -> dict[str, Any]:
     from agent_worker_service.executor import execute_conversation
 
@@ -120,7 +121,8 @@ def run_review(
     )
     return execute_conversation(workdir, dict(task, kind="review"), directory, prompt, SCHEMA, validate_result,
                                 sandbox="read-only", model=model, reasoning_effort=reasoning_effort,
-                                client=client, redactor=redactor, log_changed=log_changed)
+                                client=client, redactor=redactor, log_changed=log_changed,
+                                execution_attempt=execution_attempt)
 
 
 def validate_result(result: Any) -> None:

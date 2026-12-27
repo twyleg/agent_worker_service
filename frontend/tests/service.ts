@@ -1,5 +1,6 @@
 import { expect, type Page, type WebSocketRoute } from '@playwright/test'
 import { resolve } from 'node:path'
+import type { ActivitySnapshot, ChangeSet, ExecutionAttempt } from '../src/api/types'
 
 const bundle = resolve('../agent_worker_service/resources/frontend')
 export const sha = 'a'.repeat(40)
@@ -35,6 +36,8 @@ export async function service(page: Page) {
       active_turns: [] as { thread_id: string; turn_id: string; job_id: number }[],
     },
     running: true,
+    active_job: null as number | null,
+    active: null as string | null,
     queue: { queued: 1 },
     errors: {},
     recent_errors: [],
@@ -61,6 +64,7 @@ export async function service(page: Page) {
     context: { comments: [{ body: '<img src=x>' }] },
     transitions: [],
     retryable: false,
+    execution: null as null | { attempts?: ExecutionAttempt[]; totals?: unknown },
   }
   const software = {
     running: { version: '1.0' },
@@ -80,6 +84,19 @@ export async function service(page: Page) {
     log: 'first\n'.repeat(200),
     cursor: '1',
     more: false,
+    activity: {
+      recorded: false,
+      attempts: [],
+      attempt: null,
+      entries: [],
+      cursor: '',
+      reset: true,
+      more: false,
+      has_earlier: false,
+      current: null,
+      changes: null,
+    } as ActivitySnapshot,
+    changes: { recorded: false, files: [] } as ChangeSet,
   }
   await page.routeWebSocket('**/api/v1/ws', (socket) => {
     sockets.push(socket)
@@ -107,6 +124,26 @@ export async function service(page: Page) {
       return route.fulfill({ json: path === 'config' ? config : {} })
     }
     reads.push(path + url.search)
+    if (path === 'jobs/1/activity') {
+      const { activity } = state
+      const cursor = url.searchParams.get('cursor') || ''
+      const before = Number(url.searchParams.get('before'))
+      const limit = Number(url.searchParams.get('limit') ?? 30)
+      const [attempt, revision] = cursor.split(':').map(Number)
+      const reset = !before && (!cursor || attempt !== activity.attempt?.number)
+      let entries = activity.entries
+      if (before) entries = entries.filter((entry) => entry.sequence < before).slice(-limit)
+      else if (!reset && cursor) entries = entries.filter((entry) => entry.revision > revision)
+      else entries = limit ? entries.slice(-limit) : []
+      return route.fulfill({
+        json: {
+          ...activity,
+          entries,
+          reset,
+          has_earlier: entries.length > 0 && activity.entries[0].sequence < entries[0].sequence,
+        },
+      })
+    }
     const responses: Record<string, unknown> = {
       session: { csrf: 'current-token' },
       version: { version: '1.0' },
@@ -125,6 +162,7 @@ export async function service(page: Page) {
         total: state.total,
       },
       'jobs/1': job,
+      'jobs/1/changes': state.changes,
       'jobs/1/logs/stream': {
         log: state.log,
         more: state.more,

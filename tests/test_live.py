@@ -45,7 +45,8 @@ def receive(socket, topic: str, *, job_id: int | None = None) -> dict:
 
     event = socket.portal.call(next_event)
     if job_id is not None:
-        key = "log_job_ids" if topic == "job.log.changed" else "job_ids"
+        key = {"job.log.changed": "log_job_ids", "job.activity.changed": "activity_job_ids",
+               "job.changes.changed": "changes_job_ids"}.get(topic, "job_ids")
         assert event.get(key) is None or job_id in event[key]
     return event
 
@@ -144,6 +145,22 @@ def test_live_codex_log_is_redacted_and_completion_updates_job(
                 assert client.get(path, headers=REGISTER).status_code == 401
                 assert client.get("/api/v1/jobs/999/logs/stream", headers=AUTH).status_code == 404
                 assert client.get("/", headers=AUTH).status_code == 200
+                activity_path = f"/api/v1/jobs/{job_id}/activity"
+                changes_path = f"/api/v1/jobs/{job_id}/changes"
+                receive(socket, "job.activity.changed", job_id=job_id)
+                def live_activity():
+                    result = client.get(activity_path, headers=AUTH).json()
+                    if any(row["details"].get("output") for row in result["entries"]):
+                        return result
+                    return None
+                activity = wait_for(live_activity)
+                assert activity["current"]["summary"] == "Running test"
+                assert activity["attempt"]["plan"][-1]["status"] == "in_progress"
+                assert MACHINE not in json.dumps(activity) and MANAGEMENT not in json.dumps(activity)
+                for endpoint in (activity_path, changes_path):
+                    assert client.get(endpoint).status_code == 401
+                    assert client.get(endpoint, headers=REGISTER).status_code == 401
+                assert client.get("/api/v1/jobs/999/activity", headers=AUTH).status_code == 404
                 gate.touch()
                 receive(socket, "jobs.changed", job_id=job_id)
                 finished = wait_for(lambda: state(client, "review"))
@@ -152,8 +169,19 @@ def test_live_codex_log_is_redacted_and_completion_updates_job(
                 assert "Final [redacted]" in delta["log"]
                 assert '"method": "turn/completed"' in delta["log"]
                 assert '"status": "completed"' in delta["log"]
+                updated = client.get(activity_path, params={"cursor": activity["cursor"]}, headers=AUTH).json()
+                assert not updated["reset"] and updated["attempt"]["status"] == "completed"
+                assert updated["attempt"]["plan"][-1]["status"] == "completed"
+                assert any(row["type"] == "command" and row["status"] == "completed" for row in updated["entries"])
+                changes = client.get(changes_path, headers=AUTH).json()
+                assert changes["final"] and changes["files"][0]["path"] == "feature.txt"
+                assert "+feature" in changes["files"][0]["diff"]
         finally:
             gate.touch()
+    with connect(service_paths, github) as client:
+        archived = client.get(activity_path, headers=AUTH).json()
+        assert archived["attempt"]["status"] == "completed"
+        assert client.get(changes_path, headers=AUTH).json() == changes
 
 
 def test_log_cursor_append_redaction_replacement_and_truncation(tmp_path: Path):

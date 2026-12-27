@@ -25,6 +25,7 @@ def run_codex(
     sandbox: str = "danger-full-access",
     redactor: Redactor | None = None, log_changed: Callable[[], None] | None = None,
     client: CodexAppServerClient | None = None,
+    execution_attempt: int | None = None,
 ) -> dict[str, str]:
     prompt = (
         f"You are the developer; @{manager} is the project manager. Implement the assigned GitHub issue below. "
@@ -39,7 +40,8 @@ def run_codex(
     task = {key: value for key, value in context.items() if key != "publication"}
     return execute_conversation(workdir, task, directory, prompt, RESULT_SCHEMA, validate_result,
                                 sandbox=sandbox, model=model, reasoning_effort=reasoning_effort,
-                                client=client, redactor=redactor, log_changed=log_changed)
+                                client=client, redactor=redactor, log_changed=log_changed,
+                                execution_attempt=execution_attempt)
 
 
 def validate_result(result: Any) -> None:
@@ -52,15 +54,17 @@ def execute_conversation(
     validate: Callable[[Any], None], *, sandbox: str, model: str | None,
     reasoning_effort: str | None, client: CodexAppServerClient | None = None,
     redactor: Redactor | None = None, log_changed: Callable[[], None] | None = None,
+    execution_attempt: int | None = None,
 ) -> dict:
     redactor = redactor or Redactor()
     if client is None:
         with CodexAppServerClient(redactor) as connection:
             return execute_conversation(workdir, context, directory, instructions, schema, validate,
                                         sandbox=sandbox, model=model, reasoning_effort=reasoning_effort,
-                                        client=connection, redactor=redactor, log_changed=log_changed)
+                                        client=connection, redactor=redactor, log_changed=log_changed,
+                                        execution_attempt=execution_attempt)
     execution = ConversationExecution(client, workdir, directory, context, sandbox, model,
-                                      reasoning_effort, schema, redactor, log_changed)
+                                      reasoning_effort, schema, redactor, log_changed, execution_attempt)
     return execution.execute(instructions, validate)
 
 
@@ -79,6 +83,8 @@ class LocalExecutor:
 
     def options(self, config: dict, directory: Path | None = None) -> dict:
         options = {key: config[key] for key in ("model", "reasoning_effort") if config.get(key)}
+        if config.get("execution_attempt") is not None:
+            options["execution_attempt"] = config["execution_attempt"]
         if self.client is not None:
             options["client"] = self.client
         if self.explicit_redactor is not None:

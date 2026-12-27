@@ -44,6 +44,7 @@ sequenceDiagram
     participant R as Runtime
     participant W as Worker
     participant E as LocalExecutor / ConversationExecution
+    participant A as ActivityRecorder / ChangeCapture
     participant C as CodexAppServerClient
     participant S as codex app-server
     participant G as GitHub
@@ -67,15 +68,19 @@ sequenceDiagram
     S-->>C: turn ID
     C-->>E: turn ID
     E->>E: Persist turn ID
+    E->>A: bind(thread_id, turn_id)
     loop Execution
         S-->>C: item and token usage notifications
         C-->>E: thread-specific events
         E->>E: Flush redacted log and telemetry
+        E->>A: record_activity() / event()
+        A->>A: Upsert entries, plan and checkout changes
         Note over C,S: Other account or model queries can interleave
     end
     S-->>C: turn/completed
     C-->>E: terminal event
     E->>E: Validate and persist final result
+    E->>A: finish(status) and freeze checkout snapshot
     E-->>W: Structured result
     W->>G: Recheck eligibility and publish using existing markers
     R->>W: Stop claiming jobs and drain active work
@@ -179,6 +184,138 @@ Final answer items and terminal `turn/completed` status determine the
 structured result. A received JSON-schema-constrained answer still must
 pass the existing AWS validator. User messages and reasoning items are
 omitted from live logs.
+
+## Structured job activity
+
+`ConversationExecution` creates an `ActivityRecorder` for each execution
+attempt and binds it to the accepted thread and turn. The existing
+`wait_for_turn` dispatcher correlates events before recording, and the recorder
+checks both IDs again. An issue implementation and independent PR review use
+the same recorder with their original sandbox policies. The scheduler remains
+serial.
+
+```mermaid
+flowchart TD
+    S[Codex App Server] -->|JSON-RPC notifications| C[CodexAppServerClient.events]
+    C --> E[ConversationExecution.wait_for_turn]
+    E --> L[CodexEventLog.event]
+    E --> T[TurnUsage and telemetry.json]
+    E -->|Turn lifecycle| A[ActivityRecorder.event]
+    L -->|Redacted diagnostic output| R[codex.log]
+    L -->|Assembled deltas and item events| A
+    A -->|Upsert items and plan| DB[activity.sqlite3]
+    A -->|Change hints| F[ChangeCapture]
+    F -->|Throttled Git capture and final snapshot| J[activity-changes-N.json]
+    DB --> API[Authenticated REST API]
+    J --> API
+    T --> API
+    R --> API
+    A --> H[ChangeHub.notify]
+    F --> H
+    L --> H
+    H -->|Scoped invalidation| B[React job views and Dashboard]
+    B -->|Cursor and snapshot requests| API
+```
+
+The installed 0.180.0 JSON schemas describe `item/started`, `item/completed`,
+`item/agentMessage/delta`, `item/commandExecution/outputDelta`,
+`item/fileChange/outputDelta`, `item/fileChange/patchUpdated`,
+`item/mcpToolCall/progress`,
+`turn/started`, `turn/completed`, `turn/plan/updated`, `turn/diff/updated`,
+`error` and `thread/tokenUsage/updated`. The recorder normalizes meaningful
+activity into a small set of categories:
+
+| Category | Normalized data |
+| --- | --- |
+| Agent message | Public message text, phase and streamed preview |
+| Command | Command, working directory, combined stdout/stderr, exit code, duration |
+| File change | Checkout-relative paths, operation, available patch and counts |
+| Tool | MCP/dynamic tool and other supported tool names, sanitized arguments, text output and error |
+| Plan | Ordered steps with pending, in-progress or completed state, and latest explanation |
+| Warning/error | Retryable errors, failed operations and execution failures |
+| Lifecycle | Attempt and turn start, final execution outcome, context compaction |
+
+The stable item ID merges start, delta and completion into one timeline row;
+duplicate start/completion events cannot reopen finished items. The final
+item replaces streamed text when supplied by the protocol. Terminal turns can
+also supply a final agent message. Unknown item types and notifications are
+ignored by the structured recorder. Reasoning traces and user prompts are
+excluded. There is no instruction to create a plan solely for the UI, and
+the plan is not interpreted as an overall completion percentage.
+
+`CodexEventLog` continues to assemble complete lines before redaction. Its
+structured message preview holds back unfinished words and suffixes that may
+be part of a configured credential. A partial line is retained on an orderly
+failure or interruption when it can be redacted. Command output is combined
+because the App Server's command item and output delta do not identify separate
+stdout and stderr streams. A nonzero command exit is a command failure; the
+overall attempt outcome follows the existing structured result validator and
+turn completion handling. Current activity describes the latest open meaningful
+item, or waiting for Codex output when no operation is reported. The UI also
+shows time since the last update, without inferring a stalled execution.
+
+### Storage, limits and recovery
+
+Each `runs/<job_id>/activity.sqlite3` sidecar uses SQLite, with a row per
+execution attempt and one upserted row per activity item. Its schema is
+independent of the service database. Ordered sequence IDs remain stable as
+entries change, and per-attempt revision IDs support incremental REST reads.
+Transactions are batched at roughly 250 ms intervals with forced commits at
+attempt/turn identity boundaries and completion. SQLite WAL recovery retains
+committed rows after an unexpected restart; the last uncommitted batch can be
+lost. The worker's persisted attempt outcome supplies the execution status when
+activity recording ends before a terminal event. If the worker stopped without
+an outcome, the recording is shown as interrupted. Subsequent attempts have independent plans and item
+identities. Historical jobs without a sidecar return an empty recording.
+
+The `Changes` tab uses structured file-change events for the timeline and
+change hints from turn diffs and completed tools/commands. Turn diff events
+may omit shell edits or untracked files, so `ChangeCapture` obtains the
+aggregate snapshot using Git from the job-owned checkout. It captures the
+starting HEAD and pre-existing changes, reads tracked patches and Git's
+untracked file list, and coalesces live snapshots on a separate thread at five
+second intervals. The final snapshot is taken before the executor returns to
+publication, even on failure. Paths supplied by Codex are used only for display;
+untracked diffs are obtained using Git-reported regular files within the checkout.
+Git rename detection is used where Git reports a rename; unstaged moves can
+appear as a deletion and untracked creation. When Git cannot capture a snapshot,
+the Changes tab can show completed Codex file-operation patches with a partial
+data notice. Each attempt's
+snapshot is relative to its starting commit, including inherited uncommitted
+changes, which are flagged. An interrupted attempt's last captured snapshot
+remains available if the service dies before final capture.
+
+`activity-changes-<attempt>.json` and its compact summary file are atomically
+replaced, with a maximum of 100 displayed files, 8 Ki characters of diff per
+file, 256 Ki characters across the snapshot, and bounded Git subprocess output
+and time. Larger or binary diffs,
+untracked symlinks, and unavailable snapshots are labeled accordingly.
+Timeline detail text is limited to 16 Ki characters per field, file changes
+and plan steps are bounded, tool arguments mask sensitive keys and omit large
+nested or binary content, and REST pages have a 50-entry and approximately
+512 KiB payload ceiling. The React timeline keeps a bounded moving window and
+allows older pages to be loaded independently. Redaction precedes persistence;
+the existing raw logs retain their own limits and streaming cursors. No
+environment dump, private reasoning trace or additional model call is needed.
+
+The two authenticated REST endpoints `/api/v1/jobs/{id}/activity` and
+`/api/v1/jobs/{id}/changes` expose this normalized representation. The first
+supports `attempt`, `cursor`, `before` and `limit`; its `limit=0` summary is
+used by the Dashboard. Entries are merged by sequence, with the cursor's
+attempt and revision used to catch up after WebSocket reconnect. When an
+attempt is interrupted without a terminal notification, consumers can use its
+status to treat any remaining running items as interrupted. The second
+serves the selected attempt's captured files without accessing its checkout.
+`job.activity.changed` and `job.changes.changed` are coalesced, job-scoped
+invalidations, delivered through the existing authenticated WebSocket. See
+the README for the API contract and [frontend screenshots](frontend/README.md).
+
+No additional migration of the main database or state generation is required
+for structured activity. Existing generation 3 managed installations can
+use the existing compatibility checks. Older generation 1 and 2 installations
+still require the documented offline App Server upgrade. A generation 3 rollback
+to code without activity recording leaves existing sidecars readable after a
+later upgrade; intervening attempts may have no structured activity.
 
 `thread/tokenUsage/updated` provides cumulative `total` and latest
 response `last` counts. A fresh thread starts with a zero baseline.

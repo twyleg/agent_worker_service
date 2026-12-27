@@ -308,6 +308,28 @@ class Store:
             if db.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone() is None:
                 raise Missing("Job not found")
 
+    def job_activity_state(self, job_id: int) -> tuple[str, dict[int, str]]:
+        """Return authoritative attempt outcomes without loading GitHub context."""
+        with self.connection() as db:
+            row = db.execute("SELECT state, execution FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if row is None:
+                raise Missing("Job not found")
+            try:
+                execution = json.loads(row["execution"]) if row["execution"] else {}
+            except ValueError:
+                execution = {}
+            if not isinstance(execution, dict):
+                execution = {}
+            recorded_attempts = execution.get("attempts")
+            if not isinstance(recorded_attempts, list):
+                recorded_attempts = []
+            attempts = {
+                index: attempt["state"]
+                for index, attempt in enumerate(recorded_attempts, start=1)
+                if isinstance(attempt, dict) and isinstance(attempt.get("state"), str)
+            }
+            return row["state"], attempts
+
     def job(self, job_id: int) -> dict:
         with self.connection() as db:
             db.execute("BEGIN")

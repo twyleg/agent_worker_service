@@ -265,7 +265,7 @@ def test_issue_to_pr_and_review_followup_with_real_git(
     github, worker, queue = environment
     turns: list[dict[str, Any]] = []
 
-    def codex(path: Path, context: dict[str, Any], directory: Path, manager: str) -> dict[str, str]:
+    def codex(path: Path, context: dict[str, Any], directory: Path, manager: str, *, execution_attempt: int | None = None) -> dict[str, str]:
         turns.append(context)
         (path / "feature.txt").write_text(f"Version {len(turns)}\n")
         return {"status": "ready", "title": "Implement feature", "message": "Implemented and tested."}
@@ -306,7 +306,7 @@ def test_issue_to_pr_and_review_followup_with_real_git(
 
 def test_question_waits_for_manager_reply(environment: Any, local_remote: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     github, worker, queue = environment
-    monkeypatch.setattr(executor, "run_codex", lambda *args: {"status": "waiting", "title": "Question", "message": "Which format?"})
+    monkeypatch.setattr(executor, "run_codex", lambda *args, execution_attempt=None: {"status": "waiting", "title": "Question", "message": "Which format?"})
     reconcile_poll(worker)
     worker.execute(queue.next())
     assert queue.summary()[0]["state"] == "waiting"
@@ -325,7 +325,7 @@ def test_publication_retry_reuses_result_and_existing_pr(environment: Any, local
     github, worker, queue = environment
     calls = 0
 
-    def codex(path: Path, *args: Any) -> dict[str, str]:
+    def codex(path: Path, *args: Any, execution_attempt: int | None = None) -> dict[str, str]:
         nonlocal calls
         calls += 1
         (path / "feature.txt").write_text("Feature\n")
@@ -354,7 +354,7 @@ def test_publication_retry_reuses_result_and_existing_pr(environment: Any, local
 def test_assignment_removed_during_codex_prevents_push(environment: Any, local_remote: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     github, worker, queue = environment
 
-    def codex(path: Path, *args: Any) -> dict[str, str]:
+    def codex(path: Path, *args: Any, execution_attempt: int | None = None) -> dict[str, str]:
         (path / "feature.txt").write_text("Feature")
         github.issue["assignees"] = []
         return {"status": "ready", "title": "Feature", "message": "Done"}
@@ -386,7 +386,7 @@ def test_single_worker_lock(environment: Any) -> None:
 def test_new_manager_feedback_during_turn_defers_publication(environment: Any, local_remote: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     github, worker, queue = environment
 
-    def codex(path: Path, *args: Any) -> dict[str, str]:
+    def codex(path: Path, *args: Any, execution_attempt: int | None = None) -> dict[str, str]:
         (path / "feature.txt").write_text("Work in progress")
         github.comments[1].append({"id": 300, "body": "Use another format", "user": {"login": "manager"}})
         return {"status": "ready", "title": "Feature", "message": "Done"}
@@ -404,7 +404,7 @@ def test_new_manager_feedback_during_turn_defers_publication(environment: Any, l
 def test_protection_removed_during_turn_blocks_publication(environment: Any, local_remote: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     github, worker, queue = environment
 
-    def codex(path: Path, *args: Any) -> dict[str, str]:
+    def codex(path: Path, *args: Any, execution_attempt: int | None = None) -> dict[str, str]:
         (path / "feature.txt").write_text("Feature")
         github.protected = False
         return {"status": "ready", "title": "Feature", "message": "Done"}
@@ -539,7 +539,7 @@ def test_poll_and_job_failures_are_logged(environment: Any, caplog: pytest.LogCa
 def test_codex_publication_steps_are_logged(environment: Any, local_remote: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     github, worker, queue = environment
 
-    def codex(path: Path, *args: Any) -> dict[str, str]:
+    def codex(path: Path, *args: Any, execution_attempt: int | None = None) -> dict[str, str]:
         (path / "feature.txt").write_text("Feature")
         return {"status": "ready", "title": "Private title", "message": "Private result"}
 
@@ -677,19 +677,19 @@ def test_issue_configuration_changes_between_jobs(environment, local_remote, mon
     first = queue.next()
     github.issue["labels"] = [{"name": "model:new-model"}]
     worker.execute(first)
-    assert calls[-1] == {"model": "new-model", "reasoning_effort": "medium"}
+    assert calls[-1] == {"model": "new-model", "reasoning_effort": "medium", "execution_attempt": 1}
     original = queue.execution(first["id"])["configuration"]
     reconcile_poll(worker)
     assert queue.next() is None
     github.comments[1].append({"id": 200, "body": "Follow up", "user": {"login": "manager"}})
     reconcile_poll(worker)
     worker.execute(queue.next())
-    assert calls[-1] == {"model": "other-model", "reasoning_effort": "high"}
+    assert calls[-1] == {"model": "other-model", "reasoning_effort": "high", "execution_attempt": 1}
     github.issue["labels"] = []
     github.comments[1].append({"id": 201, "body": "Another turn", "user": {"login": "manager"}})
     reconcile_poll(worker)
     worker.execute(queue.next())
-    assert calls[-1] == {"model": "default-model", "reasoning_effort": "medium"}
+    assert calls[-1] == {"model": "default-model", "reasoning_effort": "medium", "execution_attempt": 1}
     assert queue.execution(first["id"])["configuration"] == original
     assert original["model"]["source"] == "GitHub label"
     assert worker.config["model"] == "default-model"

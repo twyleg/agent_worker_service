@@ -346,7 +346,8 @@ blocked for manual resolution to protect existing work.
 The five browser pages are Dashboard, Job history, Job details, Repositories
 and Settings. The dashboard highlights the current worker state in green among
 fixed state icons, with labels on hover. The Active jobs card links to the
-currently executing job when present. The dashboard also shows pending pause,
+currently executing job and shows its latest recorded activity and elapsed
+execution time. The dashboard also shows pending pause,
 job counts, repository status and errors. The last/next poll, heartbeat and
 rate-limit cooldown appear in the collapsed-by-default Current activity panel
 below Recent jobs. The Worker card shows the Codex App Server connection state.
@@ -370,10 +371,28 @@ The header's theme selector supports light, dark and system appearance and
 remembers the preference in the browser.
 All five pages update automatically while connected. The header indicates
 connection status and provides a manual refresh link when necessary. Job
-history retains filters and pagination, and job details show state transitions,
-GitHub links, context and live Codex output. The log follows the newest output
-when scrolled to the bottom. Scroll up to inspect earlier lines, or use
-**Jump to latest** to resume following. Settings retain unsaved edits and offer
+history retains filters and pagination, and job details preserve state transitions,
+GitHub links, context, execution controls and configuration. Four execution tabs
+organize the information:
+
+- **Activity** (default) shows the execution status, elapsed time, current
+  operation, file and token counts, Codex's implementation plan when supplied,
+  and a chronological, expandable timeline of messages, commands, file changes,
+  tools, warnings and lifecycle events. The view updates existing entries as
+  output arrives. Earlier activity is available by page.
+- **Changes** displays captured checkout modifications for the selected attempt,
+  with repository-relative paths, file status and bounded unified diffs.
+  The snapshot is captured during the turn and finalized before publication.
+  Changes already present at the start of an attempt are identified.
+- **Statistics** shows measurements across attempts, effective configuration,
+  thread and turn IDs, per-turn tokens and separate account-wide usage changes.
+- **Raw Logs** provides the existing incremental, redacted diagnostic output.
+
+Select an attempt to inspect its retained plan, timeline and file changes.
+The activity and log views follow the newest output when scrolled to the
+bottom. Scroll up to inspect earlier entries, or use **Jump to latest** to
+resume following. Historical jobs without structured recordings still show
+their existing context, statistics and logs. Settings retain unsaved edits and offer
 to load the latest desired configuration if another session changes it.
 
 ### Issue-specific Codex configuration
@@ -565,6 +584,8 @@ management bearer credential (or HTTP Basic with a CSRF header for mutation).
 | GET | /status | Phase, heartbeat, job, queue, poll schedule, settings, errors and App Server connection status |
 | GET | /jobs | Paginated history, optional state, repo, kind, offset and limit |
 | GET | /jobs/{id} | Context, GitHub links, state transitions, execution statistics and retry availability |
+| GET | /jobs/{id}/activity | Attempt summaries, current activity, plan and cursor-paged timeline |
+| GET | /jobs/{id}/changes | Captured checkout changes for the latest or selected attempt |
 | GET | /jobs/{id}/logs | Redacted Codex log tail, limit 1–65536 characters |
 | GET | /jobs/{id}/logs/stream | Incremental redacted log, optional opaque cursor |
 | GET | /session | Current CSRF token for authenticated browser actions |
@@ -663,6 +684,15 @@ flowchart LR
     Runtime --> Store[SQLite]
     Runtime --> Client[CodexAppServerClient]
     Client <-->|stdio JSON-RPC| Codex[Codex App Server]
+    Client --> Execution[ConversationExecution]
+    Execution --> Logs[CodexEventLog]
+    Logs --> LogFile[codex.log]
+    Execution --> Recorder[ActivityRecorder]
+    Recorder --> Activity[Per-job activity database and change snapshots]
+    API --> Activity
+    API --> LogFile
+    Logs --> Hub
+    Recorder --> Hub
     Client -->|Connection and rate-limit changes| Hub[Change hub]
     Runtime --> Hub
     Store -->|After commit| Hub
@@ -676,8 +706,10 @@ notifications after successful commits. The worker publishes changes to its
 status snapshot and the existing heartbeat, and Codex emits log notifications
 after flushing redacted output. A thread-safe in-process hub batches changes
 for about 150 ms, coalesces repeated changes and bounds each connection's
-pending notifications. Delivery cannot hold up the worker. There is no event
-store, additional GitHub traffic or periodic browser/database refresh polling.
+pending notifications. Delivery cannot hold up the worker. Job activity is
+recorded locally from the existing event stream, without additional GitHub
+traffic or model invocations. Live activity uses WebSocket invalidations and
+bounded REST reads.
 The existing worker polling schedule still produces events when its state
 changes.
 
@@ -695,6 +727,8 @@ through REST.
 | `heartbeat.changed` | Heartbeat changed. `heartbeat` contains the Unix timestamp. |
 | `jobs.changed` | Job history, state, context or association changed. Optional `job_ids` narrows the change. |
 | `job.log.changed` | Redacted Codex output was flushed. Optional `log_job_ids` narrows the change. |
+| `job.activity.changed` | Normalized activity, plan, or checkout summary was committed. Optional `activity_job_ids` narrows the change. |
+| `job.changes.changed` | A job's checkout change snapshot was replaced. Optional `changes_job_ids` narrows the change. |
 | `repositories.changed` | Repository inventory, blacklist or admission state changed. |
 | `configuration.changed` | Desired or effective settings, invitations or trusted inviters changed. |
 | `software.changed` | Software update status changed. |
@@ -721,6 +755,26 @@ bounded memory. Ordinary responses stay within 64 KiB, with up to 1 MiB for
 a single long line. The browser retains the most recent 256 Ki characters, while the
 complete captured log remains in the service's run directory. Log output and
 credentials are never included in WebSocket events.
+
+`GET /api/v1/jobs/{id}/activity` returns a recent chronological page of
+normalized entries, the latest implementation plan and current operation, plus
+a list of recorded attempts. The optional `attempt` selects a particular
+execution attempt; omission selects the latest. `limit` defaults to 30 and
+accepts 0 (summary only) through 50. Pass the returned `cursor` into the next
+request to receive only new or changed entries, merging them by `sequence`.
+The cursor includes the attempt identity and committed revision. If `reset`
+is true, replace the current timeline. If `more` is true, drain the next page
+before waiting for an invalidation. If `has_earlier` is true, request
+`before=<first sequence>` with the same `attempt` to inspect an earlier page.
+Responses are additionally bounded by payload size. A historical job returns
+`recorded: false` when structured data is absent.
+
+`GET /api/v1/jobs/{id}/changes` accepts the same optional `attempt`. It reads
+an immutable-after-execution snapshot of checkout differences against that
+attempt's starting Git commit. This endpoint never reads a later checkout or
+an arbitrary path supplied by a caller. Change counts and diffs may be partial
+if capture limits or Git errors occur. The developer notes describe the local
+storage, redaction, event normalization, limitations and update compatibility.
 
 ### WebSocket authentication and reverse proxies
 

@@ -4,6 +4,8 @@ interface Change {
   types: string[]
   job_ids?: number[]
   log_job_ids?: number[]
+  activity_job_ids?: number[]
+  changes_job_ids?: number[]
   heartbeat?: number
 }
 const listeners = new Set<(change: Change) => void>()
@@ -104,7 +106,11 @@ export function subscribe(
           ? change.job_ids
           : type === 'job.log.changed'
             ? change.log_job_ids
-            : undefined
+            : type === 'job.activity.changed'
+              ? change.activity_job_ids
+              : type === 'job.changes.changed'
+                ? change.changes_job_ids
+                : undefined
       if (jobId && ids && !ids.includes(jobId)) continue
       schedule()
       break

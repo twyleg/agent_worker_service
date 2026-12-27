@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { subscribe, invalidate } from '../api/live'
 import { read } from '../api/client'
 import type { Chunk } from '../api/types'
@@ -27,7 +27,7 @@ function append(view: HTMLElement, chunk: Chunk) {
   }
   view.scrollTop = Math.max(0, top - (height - view.scrollHeight))
 }
-export function Log({ id }: { id: number }) {
+export function Log({ id, visible = true }: { id: number; visible?: boolean }) {
   const view = useRef<HTMLPreElement>(null)
   const follow = useRef(true)
   const [away, setAway] = useState(false)
@@ -38,6 +38,9 @@ export function Log({ id }: { id: number }) {
     follow.current = true
     setAway(false)
   }
+  useLayoutEffect(() => {
+    if (visible && follow.current) jump()
+  }, [visible])
   useEffect(() => {
     let cursor = ''
     const el = view.current!
@@ -86,6 +89,7 @@ export function Log({ id }: { id: number }) {
         tabIndex={0}
         ref={view}
         onScroll={(event) => {
+          if (!visible) return
           const el = event.currentTarget
           follow.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 8
           setAway(!follow.current)

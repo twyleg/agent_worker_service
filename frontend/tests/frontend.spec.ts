@@ -65,6 +65,7 @@ test('history follows URL and coalesces changes without resetting filters', asyn
 test('direct job access, scoped cursor updates and scroll follow', async ({ page }) => {
   const { state, reads, sockets, send } = await service(page)
   await page.goto('/jobs/1')
+  await page.getByRole('tab', { name: 'Raw Logs' }).click()
   const log = page.locator('pre.log')
   await expect(log).toContainText('first')
   await expect(page.getByText('Job #1')).toBeVisible()
@@ -239,6 +240,7 @@ test('log catch-up drains chunks and handles rotation without mixing files', asy
     return route.fulfill({ json: { log: 'rotated\n', more: false, cursor: 'B:1', reset: true } })
   })
   await page.goto('/jobs/1')
+  await page.getByRole('tab', { name: 'Raw Logs' }).click()
   const log = page.locator('pre.log')
   await expect.poll(() => log.evaluate((el) => el.textContent?.length)).toBe(256 * 1024)
   expect(cursors).toEqual(['', 'A:1'])
@@ -267,6 +269,7 @@ test('job detail displays execution settings and submits a retry', async ({ page
     },
   })
   await page.goto('/jobs/1')
+  await page.getByRole('tab', { name: 'Statistics' }).click()
   for (const text of [
     'GitHub label',
     'model-a',

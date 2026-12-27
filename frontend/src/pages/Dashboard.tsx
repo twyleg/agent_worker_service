@@ -1,9 +1,10 @@
 import { Fragment, useEffect } from 'react'
 import { Link } from 'react-router-dom'
 import { useResource, invalidate, useHeartbeat } from '../api/live'
-import type { History, Status, Usage, Repository } from '../api/types'
+import type { ActivitySnapshot, Details, History, Job, Status, Usage, Repository } from '../api/types'
 import { Heading, Action, Feedback, stamp, Elapsed } from '../components/Common'
 import { JobTable } from './Jobs'
+import { RunningTime } from '../components/Activity'
 
 const phases = {
   starting: '▶︎',
@@ -18,7 +19,40 @@ const phases = {
   stopping: '▷',
   stopped: '■',
 }
-function Summary({ status: s, repos }: { status: Status; repos: Repository[] }) {
+function ActiveJob({ id, label, job }: { id: number; label: string | null; job?: Job }) {
+  const resource = useResource<ActivitySnapshot>(
+    `jobs/${id}/activity?limit=0`,
+    'job.activity.changed jobs.changed',
+    id,
+  )
+  const details = useResource<Details>(job ? '' : `jobs/${id}`)
+  const activity = resource.data
+  const title = job?.title || details.data?.title
+  return (
+    <div className="active-job-summary">
+      <Link to={'/jobs/' + id}>{label || `Job #${id}`}</Link>
+      {title && <div className="text-body text-break">{title}</div>}
+      {activity?.current && (
+        <small className="text-body-secondary text-break">{activity.current.summary}</small>
+      )}
+      {activity?.attempt?.status === 'running' && (
+        <small className="text-body-secondary">
+          Elapsed <RunningTime start={activity.attempt.started_at} />
+        </small>
+      )}
+      {resource.error && <small className="text-warning-emphasis">Activity unavailable</small>}
+    </div>
+  )
+}
+function Summary({
+  status: s,
+  repos,
+  activeJob,
+}: {
+  status: Status
+  repos: Repository[]
+  activeJob?: Job
+}) {
   const phase = s.paused ? 'paused' : s.phase
   return (
     <>
@@ -60,13 +94,16 @@ function Summary({ status: s, repos }: { status: Status; repos: Repository[] }) 
                 </span>
               ))}
             </div>
-            <small>
+            <small className="d-block">
               {s.running ? 'Running' : 'Unavailable'} · {phase}
             </small>
             {s.app_server && (
               <small
                 className={
-                  s.app_server.state === 'connected' ? 'text-success-emphasis' : 'text-warning-emphasis'
+                  'd-block ' +
+                  (s.app_server.state === 'connected'
+                    ? 'text-success-emphasis'
+                    : 'text-warning-emphasis')
                 }
               >
                 Codex · {s.app_server.state}
@@ -77,7 +114,11 @@ function Summary({ status: s, repos }: { status: Status; repos: Repository[] }) 
         <div>
           <article className="card h-100 mb-0">
             Active jobs<strong>{s.active_job ? 1 : 0}</strong>
-            <small>{s.active_job ? <Link to={'/jobs/' + s.active_job}>{s.active}</Link> : 'None'}</small>
+            {s.active_job ? (
+              <ActiveJob id={s.active_job} label={s.active} job={activeJob} />
+            ) : (
+              <small>None</small>
+            )}
           </article>
         </div>
         <div>
@@ -260,7 +301,13 @@ export function Dashboard() {
     <>
       <Feedback resource={worker} />
       <Feedback resource={repositories} />
-      {s && <Summary status={s} repos={repos} />}
+      {s && (
+        <Summary
+          status={s}
+          repos={repos}
+          activeJob={history.data?.items.find((job) => job.id === s.active_job)}
+        />
+      )}
       <CodexUsage />
       <section className="card">
         <h2>Recent errors</h2>

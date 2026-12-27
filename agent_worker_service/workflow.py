@@ -435,6 +435,7 @@ class Worker(Discovery):
             data = self.queue.execution(job["id"])
             telemetry.unlink(missing_ok=True)
             data.setdefault("attempts", []).append(attempt)
+            config["execution_attempt"] = len(data["attempts"])
             self.queue.save_execution(job["id"], self.redactor.value(data))
             execution_started = time.monotonic()
             try:
@@ -623,6 +624,7 @@ class Worker(Discovery):
             telemetry = directory / "telemetry.json"
             telemetry.unlink(missing_ok=True)
             data.setdefault("attempts", []).append(attempt)
+            config["execution_attempt"] = len(data["attempts"])
             self.queue.save_execution(job["id"], self.redactor.value(data))
             try:
                 result = self.redactor.value(self.executor.review(path, review_task, directory, config))

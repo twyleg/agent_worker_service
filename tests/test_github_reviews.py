@@ -130,7 +130,7 @@ def test_changed_head_supersedes_review_without_publication(review_environment: 
     github, worker, queue, human = review_environment
     old = github.request["head"]["sha"]
 
-    def codex(*args: Any) -> dict[str, Any]:
+    def codex(*args: Any, execution_attempt: int | None = None) -> dict[str, Any]:
         (human / "hello.py").write_text('print("Updated")\n')
         git("add", ".", cwd=human)
         git("commit", "-m", "Update feature", cwd=human)
@@ -151,7 +151,7 @@ def test_changed_head_supersedes_review_without_publication(review_environment: 
 def test_withdrawn_request_or_closed_pr_prevents_publication(review_environment: Any, monkeypatch: pytest.MonkeyPatch, withdraw: bool) -> None:
     github, worker, queue, human = review_environment
 
-    def codex(*args: Any) -> dict[str, Any]:
+    def codex(*args: Any, execution_attempt: int | None = None) -> dict[str, Any]:
         if withdraw:
             github.request["requested_reviewers"] = []
         else:

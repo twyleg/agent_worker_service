@@ -68,6 +68,10 @@ def run_turn(params, thread_id, turn_id):
     with trace.open("a") as out:
         out.write(json.dumps({"params": params, "prompt": prompt, "pid": os.getpid()}) + "\n")
     event("turn/started", {"threadId": thread_id, "turn": turn})
+    event("turn/plan/updated", dict(scope, plan=[{"step": "Inspect checkout", "status": "completed"}, {"step": "Implement", "status": "inProgress"}]))
+    event("item/started", dict(scope, item={"id": "progress", "type": "agentMessage", "phase": "commentary", "text": ""}))
+    event("item/agentMessage/delta", dict(scope, itemId="progress", delta="Checking the checkout "))
+    event("item/completed", dict(scope, item={"id": "progress", "type": "agentMessage", "phase": "commentary", "text": "Checking the checkout."}))
     item = {"id": "command", "type": "commandExecution", "command": "test"}
     event("item/started", dict(scope, item=item))
     event("item/commandExecution/outputDelta", dict(scope, itemId="command", delta="Codex <script>untrusted</script> test-machine-"))
@@ -86,15 +90,19 @@ def run_turn(params, thread_id, turn_id):
         save()
         event("turn/completed", {"threadId": thread_id, "turn": turn})
         return
+    event("item/completed", dict(scope, item={**item, "status": "completed", "exitCode": 0, "durationMs": 25}))
     if params["sandboxPolicy"]["type"] != "readOnly":
         feature = Path(params["cwd"]) / "feature.txt"
         feature.write_text((feature.read_text() if feature.exists() else "") + "feature\n")
+        event("item/completed", dict(scope, item={"id": "patch", "type": "fileChange", "status": "completed", "changes": [{"path": str(feature), "kind": {"type": "add"}, "diff": "@@ -0,0 +1 @@\n+feature\n"}]}))
+        event("turn/diff/updated", dict(scope, diff="diff --git a/feature.txt b/feature.txt\n@@ -0,0 +1 @@\n+feature\n"))
         result = {"title": "Implement feature", "message": "Implemented and tested.", "status": "ready"}
     else:
         result = {"summary": "Reviewed", "findings": []}
     last = {"inputTokens": 100, "cachedInputTokens": 80, "outputTokens": 20, "reasoningOutputTokens": 0, "totalTokens": 120}
     total = {k: v * len(thread["thread"]["turns"]) for k, v in last.items()}
     event("thread/tokenUsage/updated", dict(scope, tokenUsage={"total": total, "last": last}))
+    event("turn/plan/updated", dict(scope, plan=[{"step": "Inspect checkout", "status": "completed"}, {"step": "Implement", "status": "completed"}]))
     event("item/agentMessage/delta", dict(scope, itemId="message", delta="Final test-registration-secret"))
     if mode == "waiting":
         result = {"title": "Question", "message": "Please clarify", "status": "waiting"}
