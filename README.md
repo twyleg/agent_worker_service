@@ -4,7 +4,7 @@ An independently deployable GitHub issue and PR review worker for Linux. It uses
 a separate GitHub machine account, Git, an authenticated local Codex CLI, a
 single serial worker and a browser/REST management interface. Issues and PRs are
 the durable manager conversation. The service runs without Agent Worker, a VM,
-a separate message broker or a frontend build.
+a separate message broker or a production Node.js installation.
 
 ## Install and initialize
 
@@ -70,8 +70,8 @@ the service on a network, use an authenticated TLS reverse proxy and restrict
 network access. Basic and bearer tokens need encrypted transport outside the
 machine. A browser session can manage runtime state, local repository monitoring and
 GitHub invitations. Grant management access only to trusted operators. The separate registration credential is only
-valid for the trusted verification registration endpoint. Browser forms require
-a CSRF token. API bearer clients send the
+valid for the trusted verification registration endpoint. Browser writes require
+an X-CSRF-Token header. API bearer clients send the
 credential explicitly on each request. Job data and logs are escaped in HTML
 and known credentials are redacted before display.
 
@@ -342,7 +342,12 @@ below Recent jobs.
 It also retrieves the Codex service account's 5-hour and weekly usage limits
 on load and every minute, showing used percentages and reset times in the
 browser's local time zone. Unreported limits are marked unavailable.
-In Settings, the model selector retrieves available models from the local Codex
+Settings groups configuration into General, Codex, GitHub and Software Update.
+General shows read-only identity and editable worker settings. GitHub groups
+discovery, trusted inviters and invitations. Monitoring and manual reconciliation
+remain on Repositories. Save and Discard apply to edits across configuration
+tabs. Pending changes show the effective settings until the worker applies them.
+Under Codex, the model selector retrieves available models from the local Codex
 app-server. Choose a model or CLI default and select Save settings to apply the
 configuration between jobs. If model discovery is unavailable, the model can
 still be entered manually.
@@ -471,6 +476,7 @@ management bearer credential (or HTTP Basic with a CSRF header for mutation).
 | PATCH | /config | Validated partial runtime configuration |
 | POST | /polls | Request a poll, respecting cooldowns |
 | PATCH | /worker | Set paused state |
+| GET | /models | Available Codex models and any redacted discovery error |
 | GET | /usage | Codex rate limits or unavailable reason |
 | GET | /software | Running version, active and retained installations, update prerequisites and transaction |
 | GET | /software/refs?source=tags or branches | Public upstream refs and exact commit SHAs |
@@ -534,8 +540,24 @@ the execution thread is blocked, so status, history and logs stay available.
 
 ### Live updates and WebSocket API
 
-The server-rendered Jinja pages use a packaged vanilla JavaScript module and
-one native WebSocket per page at `/api/v1/ws`. SQLite writes emit change
+The packaged React and TypeScript application uses React Router and one shared
+WebSocket at `/api/v1/ws`. Browser routes require JavaScript. Bookmarks still
+work, including direct job links. The former HTML fragment and `/actions` form
+handlers have been retired. Use the authenticated REST API for automation.
+
+```mermaid
+flowchart LR
+    Browser[React Router and Bootstrap] -->|Read data or submit changes| API[FastAPI REST]
+    API --> Runtime
+    Runtime --> Store[SQLite]
+    Runtime --> Hub[Change hub]
+    Store -->|After commit| Hub
+    Hub -->|WebSocket topics| Resources[Mounted React resources]
+    Resources -->|Refresh affected data| API
+    API -->|JSON| Browser
+```
+
+SQLite writes emit change
 notifications after successful commits. The worker publishes changes to its
 status snapshot and the existing heartbeat, and Codex emits log notifications
 after flushing redacted output. A thread-safe in-process hub batches changes
@@ -546,7 +568,7 @@ The existing worker polling schedule still produces events when its state
 changes.
 
 Every event is a JSON object with a `types` array. Multiple types can appear in
-one message. The browser retrieves the affected HTML fragments using HTTP, and
+one message. React refreshes the affected resources through REST, and
 all state changes use the existing authenticated HTTP operations. API clients
 can use the same event types as invalidations and read the authoritative state
 through REST.
@@ -559,7 +581,8 @@ through REST.
 | `jobs.changed` | Job history, state, context or association changed. Optional `job_ids` narrows the change. |
 | `job.log.changed` | Redacted Codex output was flushed. Optional `log_job_ids` narrows the change. |
 | `repositories.changed` | Repository inventory, blacklist or admission state changed. |
-| `configuration.changed` | Desired or effective runtime settings changed. |
+| `configuration.changed` | Desired or effective settings, invitations or trusted inviters changed. |
+| `software.changed` | Software update status changed. |
 
 An event can omit job IDs when a change affects multiple jobs or a burst
 exceeds the bounded batch. In that case, refresh the relevant job state.
@@ -567,8 +590,8 @@ Notifications are transient. On reconnection the `sync` event triggers a
 fresh snapshot of the current page, including any renewed CSRF token. The
 browser reconnects with exponential backoff and jitter, up to 30 seconds.
 HTTP requests within each component are serialized to prevent delayed updates
-from overwriting newer ones. The browser also supports ordinary navigation and
-form submissions when JavaScript or the WebSocket connection is unavailable.
+from overwriting newer ones. If the socket is unavailable, the header shows a
+stale data warning and Refresh requests current resources through REST.
 
 The existing bounded log tail API is unchanged. The incremental endpoint
 `GET /api/v1/jobs/{id}/logs/stream` starts with up to 64 KiB of recent output at
@@ -593,8 +616,8 @@ request before opening the socket. Management tokens remain in the browser's
 HTTP authentication mechanism. The WebSocket URL contains no credentials.
 All connections must supply an `Origin` matching the externally visible
 HTTP(S) scheme, host and port. Cross-origin connections and missing origins
-are rejected before sending any application data. Browser forms still use
-CSRF tokens and Content Security Policy, with an explicit same-origin
+are rejected before sending any application data. Browser writes use the session CSRF token in
+`X-CSRF-Token` and Content Security Policy, with an explicit same-origin
 WebSocket source for browser compatibility.
 
 Direct loopback access and SSH forwarding work over `http://` and `ws://`.
@@ -642,9 +665,9 @@ Use a trusted test repository and the same management login on multiple pages.
 5. Stop and restart the service. Observe the disconnected and connected
    indicators, refreshed state and a successful management action after restart.
 6. Leave an idle dashboard open with developer tools recording network traffic.
-   It should have no recurring HTTP refreshes when there are no state changes.
+   Only the Codex usage snapshot should refresh each minute while idle.
    Heartbeat notifications use the socket, and actual polling or job changes
-   can trigger fragment requests.
+   can trigger REST requests.
 7. Repeat through an HTTPS proxy. Confirm `wss://`, authenticated live updates
    and reconnect after a restart.
 
@@ -1003,8 +1026,24 @@ so installed packages can report their version independently of Git.
 The build configuration remains in `pyproject.toml`, with a minimal `setup.py`
 for Versioneer's setuptools hooks.
 
+### Frontend development
+
+The [frontend guide](frontend/README.md) covers the directory structure,
+development proxy, theme selection, browser tests and asset regeneration.
+Use Node.js 22.22.1 for frontend work. With a local FastAPI instance running,
+run `cd frontend`, `npm ci` and `npm run dev` for hot reload. Before submitting,
+run `npm run build`, `npx playwright install chromium --only-shell` and
+`npm test`. Commit the generated production assets together with the source
+and lockfile. CI verifies the bundle against a clean build.
+
+Production installs use those bundled assets directly, including
+`pipx install agent-worker-service` and
+`pipx install "git+https://github.com/twyleg/agent_worker_service.git@<commit-sha>"`.
+A compatible branch or tag also works. No npm step or separate frontend
+server is needed during installation, A/B activation or rollback.
+
 Packaged resources live under `agent_worker_service/resources/`, with
-`templates/`, `static/` and `systemd/` subdirectories. Existing manually installed systemd units can continue to be used for manual upgrades.
+`frontend/` and `systemd/` subdirectories. Existing manually installed systemd units can continue to be used for manual upgrades.
 Move them aside before adopting the managed integration. Start with a clean
 generated `build/` directory when rebuilding a checkout with the old resource
 layout to avoid including stale files in the wheel.
@@ -1057,7 +1096,7 @@ The upstream GNU GPLv3 license applies to the adaptations.
 | agent_worker/guest/git_credential.py | git_credential.py (temporary HTTPS helper using the service token file) |
 | agent_worker/guest/codex_usage.py | codex_usage.py (Codex app-server rate limit reporting) |
 | agent_worker/github.py | protection.py (observable machine checks and trusted manager verification) |
-| agent_worker/guest/dashboard.py, README.md | Behavior references for the new Jinja2 web interface and this documentation |
+| agent_worker/guest/dashboard.py, README.md | Behavior references for the React web interface and this documentation |
 
 The seven upstream GitHub/Codex test modules listed in issue #1 are carried
 over with imports and fixtures adapted. VM/SSH upload, guest bootstrap and

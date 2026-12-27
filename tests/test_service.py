@@ -105,7 +105,9 @@ def fake_codex(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def service_paths(tmp_path):
+def service_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Paths:
+    # Discovery may start before a browser test sends its first request.
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     return setup_paths(tmp_path / "service")
 
 
@@ -134,19 +136,21 @@ def test_registration_run_restart_recover_followup_and_browser(service_paths, fa
             dashboard = client.get("/", auth=("admin", MANAGEMENT))
             detail = client.get(f"/jobs/{job['id']}", auth=("admin", MANAGEMENT))
             assert dashboard.status_code == detail.status_code == 200
-            assert f'<strong>1</strong>\n    <small><a href="/jobs/{job["id"]}">{REPO}#{job["issue"]}</a></small>' in dashboard.text
-            assert 'class="worker-phase active" title="Job execution"' in dashboard.text
+            status = client.get("/api/v1/status", headers=AUTH).json()
+            assert status["active_job"] == job["id"] and status["phase"] == "job execution"
             assert "unsafe</script>" not in detail.text
-            assert "&lt;script&gt;" in detail.text
-            assert "Model source" in detail.text and "Reasoning effort source" in detail.text
-            assert "Codex default" in detail.text
+            assert job["title"] == "<script>unsafe</script>"
+            configuration = job["execution"]["configuration"]
+            for field in ("model", "reasoning_effort"):
+                assert configuration[field]["source"] == "Default"
+                assert configuration[field]["value"] is None
             wait_for(lambda: "[redacted]" in client.get(f"/api/v1/jobs/{job['id']}/logs", headers=AUTH).json()["log"])
             assert time.monotonic() - started < 2
             assert MACHINE not in detail.text and MANAGEMENT not in detail.text
             raw_log = (service_paths.state / "runs" / str(job["id"]) / "codex.log").read_text()
             assert MACHINE not in raw_log and MANAGEMENT not in raw_log
             assert "[redacted]" in raw_log
-            for url in ("/jobs", "/repositories", "/settings", "/static/style.css"):
+            for url in ("/jobs", "/repositories", "/settings", "/static/theme.js"):
                 assert client.get(url, auth=("admin", MANAGEMENT)).status_code == 200
             # Runtime configuration is pending while the first Codex invocation is blocked.
             updated = client.patch("/api/v1/config", headers=AUTH, json={"model": "next-model", "reasoning_effort": "high"})
@@ -189,18 +193,19 @@ def test_registration_run_restart_recover_followup_and_browser(service_paths, fa
         wait_for(lambda: state(client, "review"))
         assert len(trace.read_text().splitlines()) == 1
         # A browser pause/resume uses the same service operations.
-        dashboard = client.get("/", auth=("admin", MANAGEMENT))
-        csrf = re.search(r'name="token" value="([^"]+)"', dashboard.text)[1]
-        assert client.post("/actions/pause", auth=("admin", MANAGEMENT), data={"token": csrf, "paused": "true"}, follow_redirects=False).status_code == 303
+        browser = ("admin", MANAGEMENT)
+        csrf = client.get("/api/v1/session", auth=browser).json()["csrf"]
+        headers = {"X-CSRF-Token": csrf}
+        assert client.patch("/api/v1/worker", auth=browser, headers=headers, json={"paused": True}).status_code == 200
         assert client.get("/api/v1/status", headers=AUTH).json()["paused"]
         github.comments[1].append({"id": 100, "body": "Please extend the feature", "user": {"login": "manager"}})
         github.issue.update(updated_at="2026-12-25T13:00:00Z", comments=2)
         client.post("/api/v1/polls", headers=AUTH)
         wait_for(lambda: state(client, "queued"))
         assert len(trace.read_text().splitlines()) == 1
-        client.post("/actions/pause", auth=("admin", MANAGEMENT), data={"token": csrf, "paused": "false"})
+        client.patch("/api/v1/worker", auth=browser, headers=headers, json={"paused": False})
         wait_for(lambda: state(client, "review"))
-        client.post("/actions/poll", auth=("admin", MANAGEMENT), data={"token": csrf})
+        client.post("/api/v1/polls", auth=browser, headers=headers)
         time.sleep(1.2)
         assert len(trace.read_text().splitlines()) == 2
         second = json.loads(trace.read_text().splitlines()[1])
@@ -270,7 +275,7 @@ def test_authentication_validation_csrf_and_assets(service_paths, monkeypatch):
         assert client.patch("/api/v1/config", headers=AUTH, json={"developer": "other"}).status_code == 422
         assert client.patch("/api/v1/config", headers=AUTH, json={"agent_id": ""}).status_code == 422
         assert client.patch("/api/v1/config", headers=AUTH, json={"model": " "}).status_code == 422
-        assert client.post("/actions/poll", auth=("admin", MANAGEMENT), data={"token": "wrong"}).status_code == 403
+        assert client.post("/api/v1/polls", auth=("admin", MANAGEMENT), headers={"X-CSRF-Token": "wrong"}).status_code == 403
         assert client.post("/api/v1/polls", auth=("admin", MANAGEMENT)).status_code == 403
         assert client.get("/api/v1/jobs/99", headers=AUTH).status_code == 404
         assert client.get("/api/v1/jobs?limit=999", headers=AUTH).status_code == 422
@@ -279,8 +284,8 @@ def test_authentication_validation_csrf_and_assets(service_paths, monkeypatch):
         assert client.get("/api/v1/usage", headers=AUTH).json() == {"available": False, "error": "[redacted]"}
         dashboard = client.get("/", auth=("admin", MANAGEMENT)).text
         assert "stylesheet" in dashboard
-        assert __version__ in dashboard
-        assert client.get("/static/style.css").status_code == 200
+        assert MANAGEMENT not in dashboard
+        assert client.get("/static/theme.js").status_code == 200
         assert "/api/v1/repositories" in client.get("/openapi.json").json()["paths"]
         for url in ("/api/v1/config", "/api/v1/status", "/api/v1/repositories", "/api/v1/jobs"):
             response = client.get(url, headers=AUTH)
@@ -291,41 +296,25 @@ def test_browser_monitoring_controls(service_paths: Paths) -> None:
     github = FakeGitHub()
     github.issue["assignees"] = []
     browser_auth = ("admin", MANAGEMENT)
-    action = "/actions/monitoring-id/1"
+    action = "/api/v1/repository-identities/1/monitoring"
     with connect(service_paths, github) as client:
         wait_for(lambda: client.get("/api/v1/repositories", headers=AUTH).json())
         page = client.get("/repositories", auth=browser_auth)
         assert page.status_code == 200
-        assert f'action="{action}"' in page.text
-        assert page.text.count("data-repository-filter>") == 9
-        assert re.search(r'data-enabled-when-checked="true" aria-label="Enable monitoring for owner/project"\s+checked', page.text)
-        assert 'name="filter-monitoring" title="Filter Enable monitoring"' in page.text
-        assert 'data-column="monitoring" data-label="Enable monitoring" data-filter-value="Yes"' in page.text
-        assert '<noscript><button class="secondary">Disable monitoring</button></noscript>' in page.text
-        assert 'aria-label="Allow unrestricted execution for owner/project"' in page.text
-        assert page.text.count("data-repository-toggle ") == 2
-        assert 'action="/actions/repository-execution-id/1"' in page.text
-        csrf = re.search(r'name="token" value="([^"]+)"', page.text)[1]
-        form = {"enabled": "false", "token": csrf}
-        assert client.post(action, data=form).status_code == 401
-        assert client.post(action, headers=REGISTER, data=form).status_code == 401
-        assert client.post(action, auth=browser_auth, data=dict(form, token="wrong")).status_code == 403
-        assert client.post(action, auth=browser_auth, data=form, follow_redirects=False).status_code == 303
-        assert client.get("/api/v1/repositories", headers=AUTH).json()[0]["blacklisted"]
-        fragment = client.get("/repositories", auth=browser_auth, headers={"X-Live-Fragment": "repository-table"})
-        assert re.search(r'aria-label="Enable monitoring for owner/project"\s+hidden', fragment.text)
-        assert 'data-column="monitoring" data-label="Enable monitoring" data-filter-value="No"' in fragment.text
-        assert '<noscript><button class="secondary">Enable monitoring</button></noscript>' in fragment.text
-        assert not re.search(r'aria-label="Allow unrestricted execution for owner/project"\s+checked', fragment.text)
-        execution = "/actions/repository-execution-id/1"
-        assert client.post(execution, auth=browser_auth, data=dict(form, enabled="true"),
-                           headers={"X-Live-Action": "1"}).status_code == 204
-        page = client.get("/repositories", auth=browser_auth)
-        assert re.search(r'aria-label="Allow unrestricted execution for owner/project"\s+checked', page.text)
-        assert client.post(action, auth=browser_auth, data=dict(form, enabled="true"), follow_redirects=False).status_code == 303
+        csrf = client.get("/api/v1/session", auth=browser_auth).json()["csrf"]
+        headers = {"X-CSRF-Token": csrf}
+        body = {"enabled": False}
+        assert client.patch(action, json=body).status_code == 401
+        assert client.patch(action, headers=REGISTER, json=body).status_code == 401
+        assert client.patch(action, auth=browser_auth, json=body).status_code == 403
+        assert client.patch(action, auth=browser_auth, headers=headers, json=body).status_code == 200
+        repo = client.get("/api/v1/repositories", headers=AUTH).json()[0]
+        assert repo["blacklisted"] and not repo["unrestricted"]
+        execution = "/api/v1/repository-identities/1/unrestricted"
+        assert client.patch(execution, auth=browser_auth, headers=headers, json={"enabled": True}).status_code == 200
+        assert client.get("/api/v1/repositories", headers=AUTH).json()[0]["unrestricted"]
+        assert client.patch(action, auth=browser_auth, headers=headers, json={"enabled": True}).status_code == 200
         assert not client.get("/api/v1/repositories", headers=AUTH).json()[0]["blacklisted"]
-        fragment = client.get("/repositories", auth=browser_auth, headers={"X-Live-Fragment": "repository-table"})
-        assert re.search(r'aria-label="Enable monitoring for owner/project"\s+checked', fragment.text)
 
 
 def test_direct_api_registration_still_requires_machine_checks(service_paths: Paths) -> None:
@@ -348,8 +337,7 @@ def test_direct_api_registration_still_requires_machine_checks(service_paths: Pa
         wait_for(lambda: client.get("/api/v1/repositories", headers=AUTH).json()[0]["state"] == "blocked")
         registered = client.get("/api/v1/repositories", headers=AUTH).json()
         assert "unprotected" in registered[0]["error"]
-        page = client.get("/repositories", auth=browser_auth)
-        csrf = re.search(r'name="token" value="([^"]+)"', page.text)[1]
+        csrf = client.get("/api/v1/session", auth=browser_auth).json()["csrf"]
         assert client.post(route, auth=browser_auth, headers={"X-CSRF-Token": csrf}, json=body).status_code == 202
         assert client.get("/api/v1/repositories", headers=AUTH).json()[0]["state"] == "blocked"
         assert client.get("/api/v1/jobs", headers=AUTH).json()["total"] == 0
@@ -586,38 +574,27 @@ def test_lost_review_response_recovers_consumed_request(service_paths, fake_code
         assert len(attempts) == 1
         assert "read-only" in json.loads(attempts[0])["args"]
 
-def test_dashboard_layout_and_worker_phase_fragments(service_paths: Paths, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_browser_routes_and_packaged_assets(service_paths: Paths) -> None:
     with connect(service_paths, FakeGitHub()) as client:
-        runtime = client.app.state.runtime
-        status = runtime.status()
-        monkeypatch.setattr(runtime, "status", lambda: status)
-        page = client.get("/", headers=AUTH).text
-        assert page.count("<article>") == 4
-        headings = ["Worker</span>", "Active jobs</span>", "Queued jobs</span>",
-                    "Registered repositories</span>", "Codex usage</h2>",
-                    "Recent errors</h2>", "Recent jobs</h2>", "Current activity</summary>"]
-        positions = [page.index(heading) for heading in headings]
-        assert positions == sorted(positions)
-        assert '<strong>0</strong>\n    <small>None</small>' in page
-        assert '<details class="panel activity-details">' in page
-
-        summary_headers = AUTH | {"X-Live-Fragment": "worker-summary"}
-        phases = ("starting", "idle", "lightweight polling", "targeted context", "reconciliation",
-                  "job execution", "rate-limit cooldown", "failed", "stopping", "stopped", "paused")
-        for phase in phases:
-            status.update(phase="idle" if phase == "paused" else phase, paused=phase == "paused")
-            response = client.get("/", headers=summary_headers)
+        for path in ("/", "/jobs?state=running", "/jobs/123", "/repositories", "/settings", "/unknown"):
+            assert client.get(path).status_code == 401
+            response = client.get(path, headers=AUTH)
             assert response.status_code == 200
-            assert response.text.count('class="worker-phase active"') == 1
-            assert f'class="worker-phase active" title="{phase.capitalize()}"' in response.text
-            assert f'aria-label="Worker state: {phase.capitalize()}"' in response.text
-            assert response.text.count('class="worker-phase') == len(phases) + 1  # Includes the container.
-        for name, content in (("activity", '<details class="panel activity-details">'),
-                              ("recent-errors", "Recent errors</h2>")):
-            response = client.get("/", headers=AUTH | {"X-Live-Fragment": name})
-            assert response.status_code == 200
-            assert f'data-live="{name}"' in response.text
-            assert content in response.text and "<html" not in response.text
+            assert '<div id="root">' in response.text
+            assets = re.findall(r'(?:src|href)="(/static/[^"]+)"', response.text)
+            assert len(assets) >= 3
+            for asset in assets:
+                result = client.get(asset)
+                assert result.status_code == 200 and result.content
+                if asset.endswith(".css"):
+                    for font in re.findall(r'(/static/assets/[^?")]+.woff2?)', result.text):
+                        assert client.get(font).status_code == 200
+        for path in ("/api/v1/unknown", "/api/v1/ws", "/static/missing.js", "/docs/missing"):
+            assert client.get(path, headers=AUTH).status_code == 404
+        assert client.get("/api/v1/missing").status_code == 404
+        assert client.get("/api/v1/polls").status_code == 405
+        assert client.get("/static/index.html").status_code == 404
+        assert "Swagger UI" in client.get("/docs").text
 
 
 def test_dashboard_usage_and_settings_model_update(service_paths: Paths, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -631,56 +608,33 @@ def test_dashboard_usage_and_settings_model_update(service_paths: Paths, monkeyp
     with connect(service_paths, FakeGitHub()) as client:
         dashboard = client.get("/", headers=AUTH)
         assert dashboard.status_code == 200
-        assert 'data-theme-select' in dashboard.text
-        assert 'Loading Codex usage' in dashboard.text
-        assert 'name="model"' not in dashboard.text
         usage.assert_not_called()
         models.assert_not_called()
-        usage_headers = AUTH | {"X-Live-Fragment": "codex-usage"}
-        model_headers = AUTH | {"X-Live-Fragment": "settings-desired"}
-        assert client.get("/", headers={"X-Live-Fragment": "codex-usage"}).status_code == 401
-        result = client.get("/", headers=usage_headers)
-        assert result.status_code == 200
-        assert 'value="25" max="100"' in result.text
-        assert 'value="61.5" max="100"' in result.text
-        assert result.text.count("data-local-time") == 2
-        assert "5-hour limit" in result.text and "Weekly limit" in result.text
+        for endpoint in ("/api/v1/usage", "/api/v1/models"):
+            assert client.get(endpoint).status_code == 401
+            assert client.get(endpoint, headers=REGISTER).status_code == 401
+        assert client.get("/api/v1/usage", headers=AUTH).json()["usage"] == usage.return_value
         models.assert_not_called()
-        assert client.get("/settings", headers={"X-Live-Fragment": "settings-desired"}).status_code == 401
-        settings = client.get("/settings", headers=AUTH)
-        assert settings.status_code == 200
-        assert '<select name="model">' in settings.text
-        assert settings.text.count('name="model"') == 1
-        assert 'value="model-a"' in settings.text and 'value="model-b"' in settings.text
-        result = client.get("/settings", headers=model_headers)
-        assert result.status_code == 200
-        assert 'value="model-a"' in result.text and 'value="model-b"' in result.text
-        csrf = client.get("/api/v1/session", headers=AUTH).json()["csrf"]
-        assert client.post("/actions/settings/model", headers=AUTH, data={"token": "wrong", "model": "model-b"}).status_code == 403
+        assert client.get("/api/v1/models", headers=AUTH).json()["models"] == ["model-a", "model-b"]
+        browser = ("admin", MANAGEMENT)
+        csrf = client.get("/api/v1/session", auth=browser).json()["csrf"]
+        headers = {"X-CSRF-Token": csrf}
         before = client.get("/api/v1/config", headers=AUTH).json()["desired"]
-        form = {key: value for key, value in before.items() if value is not None}
-        result = client.post("/actions/settings", headers=AUTH | {"X-Live-Action": "1"},
-                             data=form | {"token": csrf, "model": "model-b"})
-        assert result.status_code == 204
-        assert client.get("/api/v1/config", headers=AUTH).json()["desired"] == before | {"model": "model-b"}
-        assert 'value="model-b" selected' in client.get("/settings", headers=model_headers).text
+        assert client.patch("/api/v1/config", auth=browser, json={"model": "model-b"}).status_code == 403
+        result = client.patch("/api/v1/config", auth=browser, headers=headers, json={"model": "model-b"})
+        assert result.json()["desired"] == before | {"model": "model-b"}
         models.return_value = ["model-a"]
-        assert 'value="model-b" selected' in client.get("/settings", headers=model_headers).text
-        assert client.post("/actions/settings", headers=AUTH | {"X-Live-Action": "1"},
-                           data=form | {"token": csrf, "model": ""}).status_code == 204
-        assert client.get("/api/v1/config", headers=AUTH).json()["desired"]["model"] is None
-        usage.return_value = {"rateLimits": {"primary": {"usedPercent": 8, "windowDurationMins": 300}}}
-        result = client.get("/", headers=usage_headers)
-        assert "Usage unavailable" in result.text
-        assert result.text.count("<progress") == 1
+        assert client.get("/api/v1/models", headers=AUTH).json()["models"] == ["model-a"]
+        assert client.get("/api/v1/config", headers=AUTH).json()["desired"]["model"] == "model-b"
+        result = client.patch("/api/v1/config", auth=browser, headers=headers, json={"model": None})
+        assert result.json()["desired"]["model"] is None
         usage.side_effect = RuntimeError(MACHINE)
         models.side_effect = RuntimeError(MACHINE)
-        for path, headers in (("/", usage_headers), ("/settings", model_headers)):
-            result = client.get(path, headers=headers)
+        for path in ("/api/v1/usage", "/api/v1/models"):
+            result = client.get(path, headers=AUTH)
             assert result.status_code == 200
             assert "[redacted]" in result.text
             assert MACHINE not in result.text
-        assert '<input name="model"' in client.get("/settings", headers=model_headers).text
 
 
 def test_issue_label_configuration_dashboard_and_recovery(service_paths, fake_codex, local_remote, tmp_path, monkeypatch):
@@ -705,8 +659,8 @@ def test_issue_label_configuration_dashboard_and_recovery(service_paths, fake_co
         detail = client.get(f"/api/v1/jobs/{failed['id']}", headers=AUTH).json()
         assert detail["retryable"] is False
         assert detail["execution"]["configuration"]["reasoning_effort"]["requested"] == ["unsupported"]
-        page = client.get(f"/jobs/{failed['id']}", auth=("admin", MANAGEMENT)).text
-        assert "new-model" in page and "GitHub label" in page and "unsupported" in page
+        assert detail["execution"]["configuration"]["model"]["source"] == "GitHub label"
+        assert detail["execution"]["configuration"]["model"]["value"] == "new-model"
         assert not trace.exists()
         github.issue["labels"] = [{"name": "model:new-model"}, {"name": "reasoning:high"}]
         github.comments[1].append({"id": 200, "body": "Try again", "user": {"login": "manager"}})
@@ -716,8 +670,10 @@ def test_issue_label_configuration_dashboard_and_recovery(service_paths, fake_co
         args = json.loads(trace.read_text().splitlines()[0])["args"]
         assert args[args.index("--model") + 1] == "new-model"
         assert args[args.index("-c") + 1] == 'model_reasoning_effort="high"'
-        page = client.get(f"/jobs/{done['id']}", auth=("admin", MANAGEMENT)).text
-        assert "new-model" in page and "GitHub label" in page and ">high<" in page
+        configuration = done["execution"]["configuration"]
+        assert configuration["model"]["value"] == "new-model"
+        assert configuration["reasoning_effort"]["value"] == "high"
+        assert configuration["reasoning_effort"]["source"] == "GitHub label"
         old = client.get(f"/api/v1/jobs/{failed['id']}", headers=AUTH).json()
         assert old["execution"]["configuration"] == detail["execution"]["configuration"]
         assert config_file.read_text() == 'model = "default-model"\n'

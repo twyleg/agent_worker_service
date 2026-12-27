@@ -705,21 +705,9 @@ def test_software_api_authorization_pin_confirmation_and_reconnect(
         page = client.get(
             f"/settings?source=branches&selected={NEW}:dev", auth=("admin", MANAGEMENT)
         )
-        assert (
-            page.status_code == 200
-            and NEW in page.text
-            and "Development branches can execute code" in page.text
-        )
+        assert page.status_code == 200 and NEW not in page.text
         refs.reset_mock()
-        fragment = client.get(
-            f"/settings?source=branches&selected={NEW}:dev",
-            auth=("admin", MANAGEMENT),
-            headers={"X-Live-Fragment": "software-update"},
-        )
-        assert (
-            fragment.status_code == 200
-            and 'data-install-available="true"' in fragment.text
-        )
+        assert client.get("/api/v1/software", headers=AUTH).json()["install_available"]
         refs.assert_not_called()
         assert (
             client.post("/api/v1/software/install", headers=AUTH, json=body).status_code
@@ -733,12 +721,7 @@ def test_software_api_authorization_pin_confirmation_and_reconnect(
             client.get("/api/v1/software", headers=AUTH).json()["transaction"]["stage"]
             == "requested"
         )
-        fragment = client.get(
-            "/settings",
-            auth=("admin", MANAGEMENT),
-            headers={"X-Live-Fragment": "software-update"},
-        )
-        assert 'data-install-available="false"' in fragment.text
+        assert not client.get("/api/v1/software", headers=AUTH).json().get("install_available")
     # A new API process can read the durable transaction after reconnect.
     with connect(paths, FakeGitHub()) as client:
         status = client.get("/api/v1/software", headers=AUTH).json()

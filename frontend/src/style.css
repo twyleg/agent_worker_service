@@ -1,0 +1,339 @@
+:root,
+[data-bs-theme='light'] {
+  font-size: 15px;
+  --bs-body-color: #202b36;
+  --bs-body-bg: #fff;
+  --bs-secondary-color: #627180;
+  --canvas: #f4f6f7;
+  --accent: #176b61;
+  --brand: #173c38;
+  --bs-border-color: #dce1e6;
+}
+[data-bs-theme='dark'] {
+  --bs-body-color: #e3e9ee;
+  --bs-body-bg: #202b35;
+  --bs-secondary-color: #a8b7c5;
+  --bs-border-color: #36434e;
+  --canvas: #141c23;
+  --accent: #77d6c6;
+  --brand: #b0eee4;
+}
+body {
+  background: var(--canvas);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+header {
+  background: var(--bs-body-bg);
+}
+.container {
+  max-width: 1120px;
+  padding-inline: 1.25rem;
+}
+header .container {
+  padding: 0.85rem 0;
+  gap: 2rem;
+}
+main,
+footer {
+  margin: 2.5rem auto;
+}
+main {
+  min-height: 75vh;
+}
+footer,
+small {
+  font-size: 0.85rem;
+}
+a,
+.accent,
+.btn-link {
+  color: var(--accent);
+  text-decoration: none;
+}
+a:hover,
+.btn-link:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.btn-link {
+  font: inherit;
+}
+.brand {
+  font-size: 1.1rem;
+  color: var(--brand);
+  font-weight: 750;
+}
+.brand span {
+  font-weight: 450;
+}
+header nav a {
+  color: inherit;
+  font-weight: 500;
+}
+h1,
+h2,
+h3,
+summary {
+  font-weight: 650;
+}
+h1 {
+  font-size: 2rem;
+  line-height: 1.15;
+  letter-spacing: -0.04em;
+  margin: 0;
+}
+h2,
+summary {
+  font-size: 1.1rem;
+}
+h2,
+h3,
+details[open] summary {
+  margin-bottom: 1rem;
+}
+h3 {
+  font-size: 1rem;
+}
+.between,
+.filters {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+.filters {
+  justify-content: flex-start;
+  align-items: end;
+}
+.between h2,
+.card p:last-child,
+.table {
+  margin-bottom: 0;
+}
+.card {
+  display: block;
+  padding: 1.3rem;
+  margin-bottom: 1rem;
+  border-color: var(--bs-border-color);
+}
+small,
+footer,
+dt,
+.table th,
+.between p {
+  color: var(--bs-secondary-color);
+}
+.stats strong {
+  display: block;
+  font-size: 1.65rem;
+  line-height: 1.3;
+  margin: 0.35rem 0;
+}
+.phases {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 0.25rem;
+  max-width: 12rem;
+  margin: 0.35rem 0;
+}
+.phases span {
+  display: grid;
+  place-items: center;
+  min-height: 1.75rem;
+  border-radius: 4px;
+  background: var(--bs-secondary-bg);
+  font-size: 1.15rem;
+  line-height: 1;
+}
+.phases .active,
+.badge:is(.ready, .done, .reviewed, .succeeded) {
+  background: var(--bs-success-bg-subtle);
+  color: var(--bs-success-text-emphasis);
+}
+.phases .active {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+.badge {
+  font-size: 0.81rem;
+  font-weight: 600;
+  background: var(--bs-secondary-bg);
+  color: var(--bs-body-color);
+  padding: 0.38rem 0.5rem;
+}
+.badge:is(.running, .review, .pending) {
+  background: var(--bs-primary-bg-subtle);
+  color: var(--bs-primary-text-emphasis);
+}
+.badge:is(.failed, .blocked) {
+  background: var(--bs-danger-bg-subtle);
+  color: var(--bs-danger-text-emphasis);
+}
+.table > :not(caption) > * > * {
+  padding: 0.8rem 0.7rem;
+}
+.table th {
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+.table tr:last-child td {
+  border: 0;
+}
+.table small {
+  display: block;
+}
+.inventory {
+  min-width: 880px;
+  table-layout: fixed;
+}
+.inventory :is(td, th) {
+  padding: 0.5rem;
+}
+.inventory th:first-child {
+  width: 32%;
+}
+.inventory th:nth-child(2) {
+  width: 12%;
+}
+.inventory th:nth-child(n + 5) {
+  width: 9%;
+  text-align: center;
+}
+.inventory .badge {
+  white-space: normal;
+}
+dl {
+  display: grid;
+  grid-template-columns: minmax(8rem, 14rem) minmax(0, 1fr);
+  gap: 0.55rem 1rem;
+  margin: 0;
+}
+dd {
+  margin: 0;
+}
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 1rem;
+  border-radius: 5px;
+  background: var(--canvas);
+  margin-bottom: 0;
+}
+.log {
+  background: #182730;
+  color: #dce6e8;
+  max-height: 34rem;
+  overflow: auto;
+  min-height: 8rem;
+  overflow-anchor: none;
+}
+progress {
+  display: block;
+  width: 100%;
+  margin: 0.5rem 0;
+  accent-color: var(--accent);
+}
+label {
+  font-size: 0.9rem;
+  font-weight: 600;
+  max-width: 100%;
+}
+main label :is(.form-control, .form-select, .input-group) {
+  margin-top: 0.35rem;
+  font-size: inherit;
+}
+label .input-group input {
+  margin-top: 0;
+}
+.form-select {
+  appearance: auto;
+  background-image: none;
+  padding-right: 0.6rem;
+}
+input[type='checkbox'] {
+  accent-color: var(--accent);
+  width: 1.1rem;
+  height: 1.1rem;
+  vertical-align: middle;
+}
+.btn-primary,
+.btn-outline-secondary {
+  font-weight: 600;
+  padding: 0.6rem 0.9rem;
+  --bs-btn-hover-bg: #12564f;
+  --bs-btn-hover-border-color: #12564f;
+}
+.btn-primary {
+  --bs-btn-bg: var(--accent);
+  --bs-btn-border-color: var(--accent);
+  --bs-btn-color: var(--bs-body-bg);
+  --bs-btn-disabled-bg: var(--accent);
+  --bs-btn-disabled-color: var(--bs-body-bg);
+}
+.btn-outline-secondary {
+  --bs-btn-color: var(--accent);
+  --bs-btn-border-color: var(--bs-border-color);
+  background: var(--bs-body-bg);
+}
+.nav-tabs {
+  --bs-nav-link-color: var(--accent);
+  --bs-nav-link-hover-color: var(--brand);
+}
+:focus-visible,
+.btn:focus-visible {
+  outline: 2px solid #009b8a;
+  outline-offset: 2px;
+}
+@media (max-width: 1150px) {
+  header .container {
+    padding: 1rem 1.25rem;
+    gap: 1rem;
+  }
+}
+@media (max-width: 680px) {
+  dl {
+    grid-template-columns: 1fr;
+    gap: 0.2rem;
+  }
+  dd {
+    margin-bottom: 0.55rem;
+  }
+  main {
+    margin: 1.5rem auto;
+  }
+  .table {
+    min-width: 540px;
+  }
+  .inventory {
+    min-width: 880px;
+  }
+}
+.log:empty::before {
+  content: 'No output captured yet.';
+}
+
+.stats article {
+  color: var(--bs-secondary-color);
+}
+.stats strong {
+  color: var(--bs-body-color);
+}
+main .filters > label > :is(.form-control, .form-select) {
+  padding: 0.55rem 0.7rem;
+}
+main .filters > label > .form-select {
+  padding-right: 1rem;
+}
+.form-control.is-invalid {
+  background-image: none;
+}
+header select.form-select {
+  margin: 0;
+}
+.inventory .bi {
+  font-size: 1.05rem;
+}
+.nav-tabs button {
+  font-weight: 550;
+}

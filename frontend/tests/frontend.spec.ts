@@ -1,0 +1,300 @@
+import { test, expect } from '@playwright/test'
+import { service, sha } from './service'
+
+test('dashboard, worker controls, themes and navigation', async ({ page }) => {
+  const { writes, sockets, state, send } = await service(page)
+  await page.goto('/')
+  await expect(page.getByText('42% used')).toBeVisible()
+  await expect(page.getByText('Usage unavailable')).toBeVisible()
+  await expect(page.locator('.stats article')).toHaveCount(4)
+  await expect(page.getByText('<script>unsafe</script>')).toBeVisible()
+  await page.getByText('Current activity').click()
+  await expect(page.getByText(/40 of 50/)).toBeVisible()
+  await page.getByText('Pause', { exact: true }).click()
+  await page.getByText('Resume', { exact: true }).click()
+  await page.getByText('Poll now').click()
+  await expect.poll(() => writes.length).toBe(3)
+  expect(writes.map((item) => item.path)).toEqual(['worker', 'worker', 'polls'])
+  state.status.phase = 'job execution'
+  send('worker.changed')
+  await expect(page.locator('.phases .active')).toHaveAttribute('title', 'Job execution')
+  await expect(page.getByText(/40 of 50/)).toBeVisible()
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'dark')
+  await page.getByLabel('Theme').selectOption('light')
+  await page.getByRole('link', { name: 'Job history' }).click()
+  await page.getByRole('link', { name: 'Repositories' }).click()
+  await page.getByRole('link', { name: 'Settings' }).click()
+  expect(sockets).toHaveLength(1)
+  await page.reload()
+  await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'light')
+  await page.getByLabel('Theme').selectOption('dark')
+  await expect(page.locator('html')).toHaveAttribute('data-bs-theme', 'dark')
+})
+test('history follows URL and coalesces changes without resetting filters', async ({ page }) => {
+  const { state, reads, send } = await service(page)
+  await page.goto('/jobs')
+  await page.getByPlaceholder('owner/repo').fill('example/project')
+  await page.getByLabel('State').selectOption('queued')
+  await page.getByText('Filter', { exact: true }).click()
+  await expect(page).toHaveURL(/state=queued/)
+  await page.getByText('Next').click()
+  await expect(page.getByText('Previous')).toBeVisible()
+  const url = page.url()
+  const count = reads.length
+  state.job.state = 'running'
+  for (let i = 0; i < 10; i++) send('jobs.changed')
+  await expect(page.locator('.badge')).toHaveText('running')
+  expect(reads.slice(count)).toEqual(['jobs?limit=30&repo=example%2Fproject&state=queued&offset=30'])
+  expect(page.url()).toBe(url)
+  await page.goBack()
+  await expect(page.getByText('Next')).toBeVisible()
+  await page.goForward()
+  await expect(page.getByText('Previous')).toBeVisible()
+  state.total = 0
+  send('jobs.changed')
+  await expect(page.getByText('No jobs yet.')).toBeVisible()
+})
+test('direct job access, scoped cursor updates and scroll follow', async ({ page }) => {
+  const { state, reads, sockets, send } = await service(page)
+  await page.goto('/jobs/1')
+  const log = page.locator('pre.log')
+  await expect(log).toContainText('first')
+  await expect(page.getByText('Job #1')).toBeVisible()
+  await page.getByText('Comments (1)').click()
+  await expect(page.getByText('<img src=x>', { exact: true })).toBeVisible()
+  await log.evaluate((el) => (el.scrollTop = 0))
+  await expect(page.getByText('Jump to latest')).toBeVisible()
+  state.log = 'second\n'
+  state.cursor = '2'
+  sockets[0].send(JSON.stringify({ types: ['job.log.changed'], log_job_ids: [2] }))
+  await page.waitForTimeout(100)
+  expect(reads.filter((r) => r.includes('/logs/'))).toHaveLength(1)
+  send('job.log.changed')
+  await expect(log).toContainText('second')
+  expect(reads.at(-1)).toMatch(/cursor=1/)
+  expect(await log.evaluate((el) => el.scrollTop)).toBe(0)
+  await page.getByText('Jump to latest').click()
+  state.log = 'third\n'
+  send('job.log.changed')
+  await expect(log).toContainText('third')
+  expect(await log.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(2)
+  await page.goto('/jobs/999')
+  await expect(page.getByRole('alert')).toContainText('Job not found')
+  await page.goto('/unknown')
+  await expect(page.getByText('Page not found')).toBeVisible()
+})
+test('inventory filters, reconciliation and monitoring survive refresh', async ({ page }) => {
+  const { state, send, writes } = await service(page)
+  await page.goto('/repositories')
+  await expect(page.getByRole('searchbox', { includeHidden: true })).toHaveCount(9)
+  await page.getByLabel('Filter Repository', { exact: true }).fill('missing')
+  await expect(page.getByText('No matching repositories.')).toBeVisible()
+  await page.getByLabel('Filter Repository', { exact: true }).fill('example')
+  await page.getByLabel('Details for example/project').click()
+  await page.getByText('Reconcile', { exact: true }).click()
+  await expect.poll(() => writes.length).toBe(1)
+  state.repo.reconciliation_status = 'running'
+  state.repo.reconciliation_log = 'Repository verified'
+  send('repositories.changed')
+  await expect(page.getByText('Reconcile', { exact: true })).toBeDisabled()
+  await expect(page.getByRole('progressbar')).toBeVisible()
+  await expect(page.getByText('Repository verified')).toBeVisible()
+  await expect(page.getByLabel('Allow unrestricted execution for example/project')).toBeDisabled()
+  await page.getByLabel('Enable monitoring for example/project').click()
+  await expect(page.getByText('ready · Blacklisted')).toBeVisible()
+  expect(writes.at(-1)).toEqual({ path: 'repository-identities/7/monitoring', body: { enabled: false } })
+})
+test('settings preserve drafts through conflicts, errors and reconnect', async ({ page }) => {
+  const { state, send, sockets, writes } = await service(page)
+  await page.goto('/settings')
+  const interval = page.getByLabel(/Responsibility polling/)
+  await interval.fill('0')
+  await expect(page.getByText(/whole number/)).toBeVisible()
+  await interval.fill('24')
+  await page.getByRole('button', { name: 'Codex' }).click()
+  await page.getByRole('combobox', { name: 'Codex model' }).selectOption('model-a')
+  await page.getByRole('button', { name: 'General' }).click()
+  await expect(interval).toHaveValue('24')
+  state.config.desired.interval = 15
+  send('configuration.changed')
+  await expect(page.getByText(/Newer settings/)).toBeVisible()
+  await expect(interval).toHaveValue('24')
+  await page.getByText('Load latest settings').click()
+  await expect(interval).toHaveValue('15')
+  await interval.fill('25')
+  await sockets[0].close()
+  await expect(page.getByText(/Disconnected/)).toBeVisible()
+  await expect.poll(() => sockets.length).toBe(2)
+  await expect(interval).toHaveValue('25')
+  await page.route(
+    '**/api/v1/config',
+    (route) =>
+      route.request().method() === 'PATCH'
+        ? route.fulfill({ status: 422, json: { detail: 'Invalid runtime configuration' } })
+        : route.fallback(),
+    { times: 2 },
+  )
+  await page.getByText('Save settings').click()
+  await expect(page.getByRole('alert')).toContainText('Invalid runtime configuration')
+  await page.unroute('**/api/v1/config')
+  await page.getByText('Save settings').click()
+  await expect(page.getByText('Settings saved.')).toBeVisible()
+  await expect(page.getByText(/Saved changes are pending/)).toBeVisible()
+  expect(writes.at(-1)?.body).toEqual({ interval: 25 })
+  await page.getByRole('button', { name: 'GitHub' }).click()
+  await expect(page.getByText('No invitations recorded.')).toBeVisible()
+})
+test('software confirmations bind to the exact commit and retained installation', async ({ page }) => {
+  const { writes, send, state } = await service(page)
+  await page.goto('/settings?tab=software')
+  await page.getByLabel('Version source').selectOption('branches')
+  await page.getByText('Load / refresh refs').click()
+  await page.getByLabel('Available branches').selectOption({ index: 1 })
+  await expect(page.getByRole('link', { name: sha })).toHaveAttribute(
+    'href',
+    new RegExp('/commit/' + sha),
+  )
+  await expect(page.getByText(/Development branches can execute/)).toBeVisible()
+  const install = page.getByText('Install selected version')
+  await expect(install).toBeDisabled()
+  await page.getByLabel(/confirm installation/).check()
+  await page.getByLabel('Available branches').selectOption({ index: 2 })
+  await expect(install).toBeDisabled()
+  await page.getByLabel('Available branches').selectOption({ index: 1 })
+  await page.getByLabel(/confirm installation/).check()
+  await install.click()
+  await expect.poll(() => writes.length).toBe(1)
+  expect(writes[0].body).toEqual({ confirmed: true, source: 'branches', sha, ref: 'dev' })
+  const rollback = page.getByText('Restore previous version')
+  await expect(rollback).toBeDisabled()
+  await page.getByLabel(/confirm restoring/).check()
+  await rollback.click()
+  await expect.poll(() => writes.length).toBe(2)
+  expect(writes[1].body).toEqual({ confirmed: true, selection: 'previous' })
+  state.software.transaction.stage = 'draining'
+  send('software.changed')
+  await expect(page.getByText(/Waiting for active work/)).toBeVisible()
+})
+test('late response cannot replace a newer route', async ({ page }) => {
+  const { state } = await service(page)
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => (release = resolve))
+  await page.route('**/api/v1/jobs?*', async (route) => {
+    if (!route.request().url().includes('repo=')) {
+      await gate
+      return route.fulfill({ json: { total: 0, items: [] } })
+    }
+    return route.fallback()
+  })
+  await page.goto('/jobs')
+  await expect(page.getByText('Loading…')).toBeVisible()
+  await page.getByPlaceholder('owner/repo').fill(state.repo.name)
+  await page.getByText('Filter', { exact: true }).click()
+  await expect(page.locator('.badge')).toHaveText('queued')
+  release()
+  await page.waitForTimeout(150)
+  await expect(page.locator('.badge')).toHaveText('queued')
+})
+test('mobile layout keeps wide content inside scroll containers', async ({ page }) => {
+  await service(page)
+  await page.setViewportSize({ width: 360, height: 740 })
+  for (const route of [
+    '/',
+    '/jobs',
+    '/jobs/1',
+    '/repositories',
+    '/settings',
+    '/settings?tab=github',
+    '/settings?tab=software',
+  ]) {
+    await page.goto(route)
+    await expect(page.locator('h1')).toBeVisible()
+    await expect(page.getByText('Loading…')).toHaveCount(0)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), route).toBeLessThanOrEqual(
+      360,
+    )
+  }
+})
+
+test('log catch-up drains chunks and handles rotation without mixing files', async ({ page }) => {
+  const { send } = await service(page)
+  const cursors: string[] = []
+  await page.route('**/api/v1/jobs/1/logs/stream?*', (route) => {
+    const cursor = new URL(route.request().url()).searchParams.get('cursor')!
+    cursors.push(cursor)
+    if (!cursor)
+      return route.fulfill({ json: { log: 'initial\n', more: true, cursor: 'A:1', reset: true } })
+    if (cursor === 'A:1')
+      return route.fulfill({
+        json: { log: 'x'.repeat(270000) + 'end', more: false, cursor: 'A:2', reset: false },
+      })
+    return route.fulfill({ json: { log: 'rotated\n', more: false, cursor: 'B:1', reset: true } })
+  })
+  await page.goto('/jobs/1')
+  const log = page.locator('pre.log')
+  await expect.poll(() => log.evaluate((el) => el.textContent?.length)).toBe(256 * 1024)
+  expect(cursors).toEqual(['', 'A:1'])
+  send('job.log.changed')
+  await expect(log).toHaveText('rotated')
+  expect(cursors.at(-1)).toBe('A:2')
+})
+
+test('job detail displays execution settings and submits a retry', async ({ page }) => {
+  const { state, writes } = await service(page)
+  Object.assign(state.job, {
+    state: 'failed',
+    error: 'Failure details',
+    retryable: true,
+    transitions: [{ recorded_at: 1800000000, state: 'failed', error: 'Interrupted' }],
+    execution: {
+      configuration: {
+        model: { requested: ['model-a'], source: 'GitHub label' },
+        reasoning_effort: { value: 'high', source: 'Default' },
+      },
+      totals: {
+        duration_seconds: 4,
+        duration_state: 'complete',
+        tokens: { input_tokens: { value: 23, state: 'complete' } },
+      },
+    },
+  })
+  await page.goto('/jobs/1')
+  for (const text of [
+    'GitHub label',
+    'model-a',
+    'high',
+    '23 (complete)',
+    'Failure details',
+    'Interrupted',
+  ])
+    await expect(page.getByText(text, { exact: true })).toBeVisible()
+  await page.getByText('Retry job').click()
+  await expect.poll(() => writes[0]?.path).toBe('jobs/1/retries')
+})
+
+test('an invalidated in-flight read is followed by one fresh read', async ({ page }) => {
+  const { send, state } = await service(page)
+  await page.goto('/jobs')
+  await expect(page.locator('.badge')).toHaveText('queued')
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => (release = resolve))
+  let calls = 0
+  await page.route('**/api/v1/jobs?*', async (route) => {
+    calls++
+    if (calls === 1) {
+      await gate
+      return route.fulfill({ json: { total: 0, items: [] } })
+    }
+    return route.fallback()
+  })
+  send('jobs.changed')
+  await expect.poll(() => calls).toBe(1)
+  for (let i = 0; i < 8; i++) send('jobs.changed')
+  await page.waitForTimeout(100)
+  expect(calls).toBe(1)
+  state.job.state = 'done'
+  release()
+  await expect(page.locator('.badge')).toHaveText('done')
+  expect(calls).toBe(2)
+})

@@ -63,8 +63,10 @@ def test_websocket_rejects_untrusted_access(service_paths, headers):
         assert error.value.code == 1008
 
 
-def test_multiple_clients_receive_committed_changes_and_reconnect(service_paths):
+def test_multiple_clients_receive_committed_changes_and_reconnect(service_paths: Paths) -> None:
     github = FakeGitHub()
+    # Admit work only once both clients have observed the paused worker.
+    github.issue["assignees"] = []
     with connect(service_paths, github) as client:
         hub = client.app.state.change_hub
         with client.websocket_connect("/api/v1/ws", headers=ORIGIN | BASIC) as first:
@@ -75,6 +77,7 @@ def test_multiple_clients_receive_committed_changes_and_reconnect(service_paths)
                 for socket in (first, second):
                     receive(socket, "worker.changed")
                     assert client.get("/api/v1/status", headers=AUTH).json()["paused"]
+                github.issue["assignees"] = [{"login": "developer"}]
                 client.patch("/api/v1/config", headers=AUTH, json={"model": "new-model"})
                 for socket in (first, second):
                     receive(socket, "configuration.changed")
@@ -86,9 +89,8 @@ def test_multiple_clients_receive_committed_changes_and_reconnect(service_paths)
                 receive(second, "jobs.changed")
                 assert state(client, "queued")
                 assert client.get("/api/v1/repositories", headers=AUTH).json()[0]["state"] == "ready"
-                fragment = client.get("/jobs?state=queued", headers=AUTH | {"X-Live-Fragment": "history-table"})
-                assert 'data-live="history-table"' in fragment.text and "1 jobs" in fragment.text
-                assert "<html" not in fragment.text
+                history = client.get("/api/v1/jobs?state=queued", headers=AUTH).json()
+                assert history["total"] == 1 and history["items"][0]["state"] == "queued"
             wait_for(lambda: len(hub.clients) == 1)
             client.delete(f"/api/v1/repositories/{REPO}", headers=AUTH)
             receive(first, "repositories.changed")
@@ -104,20 +106,26 @@ def test_multiple_clients_receive_committed_changes_and_reconnect(service_paths)
             assert client.get("/api/v1/status", headers=AUTH).json()["paused"]
             csrf = client.get("/api/v1/session", headers=BASIC).json()["csrf"]
             assert csrf != old_csrf
-            assert client.post("/actions/pause", headers=BASIC | {"X-Live-Action": "1"},
-                               data={"token": csrf, "paused": "false"}).status_code == 204
+            assert client.patch("/api/v1/worker", headers=BASIC | {"X-CSRF-Token": csrf},
+                                json={"paused": False}).status_code == 200
             receive(socket, "worker.changed")
             assert not client.get("/api/v1/status", headers=AUTH).json()["paused"]
 
 
-def test_live_codex_log_is_redacted_and_completion_updates_job(service_paths, fake_codex, local_remote):
+def test_live_codex_log_is_redacted_and_completion_updates_job(
+    service_paths: Paths, fake_codex: tuple[Path, Path], local_remote: Path,
+) -> None:
     trace, gate = fake_codex
-    with connect(service_paths, FakeGitHub()) as client:
+    github = FakeGitHub()
+    github.issue["assignees"] = []
+    with connect(service_paths, github) as client:
         try:
             with client.websocket_connect("/api/v1/ws", headers=ORIGIN | AUTH) as socket:
                 receive(socket, "sync")
                 client.patch("/api/v1/worker", headers=AUTH, json={"paused": True})
+                github.issue["assignees"] = [{"login": "developer"}]
                 admit(client)
+                client.post("/api/v1/polls", headers=AUTH)
                 receive(socket, "jobs.changed")
                 job = wait_for(lambda: state(client, "queued"))
                 job_id = job["id"]
@@ -305,23 +313,16 @@ def test_reconciliation_queues_during_codex_and_updates_live(
             with client.websocket_connect("/api/v1/ws", headers=ORIGIN | AUTH) as socket:
                 receive(socket, "sync")
                 csrf = client.get("/api/v1/session", headers=BASIC).json()["csrf"]
-                action = "/actions/reconcile/1"
-                assert client.post(action, headers=BASIC, data={"token": "invalid"}).status_code == 403
+                action = "/api/v1/repository-identities/1/reconciliation"
+                assert client.post(action, headers=BASIC | {"X-CSRF-Token": "invalid"}).status_code == 403
                 for _ in range(2):
-                    assert client.post(action, headers=BASIC | {"X-Live-Action": "1"}, data={"token": csrf}).status_code == 204
+                    assert client.post(action, headers=BASIC | {"X-CSRF-Token": csrf}).status_code == 202
                 receive(socket, "repositories.changed")
                 status = client.get("/api/v1/status", headers=AUTH).json()
                 assert status["active_job"] and status["reconciliation"]["pending"] == [REPO]
-                fragment = client.get("/repositories", headers=AUTH | {"X-Live-Fragment": "repository-table"}).text
-                assert 'data-repository-expand="id-1"' in fragment
-                assert 'aria-controls="repository-details-id-1"' in fragment
-                assert 'data-repository-details="id-1"' in fragment
-                assert "Queued" in fragment and "Waiting for worker" in fragment
-                assert 'title="Enable monitoring"' in fragment
-                assert 'title="Allow unrestricted execution"' in fragment
-                assert 'data-column="unrestricted"' in fragment.split('data-repository-details="id-1"')[0]
-                assert "Reconciliation requested; waiting for worker" in fragment
-                assert "data-repository-reconcile disabled" in fragment
+                row = client.get("/api/v1/repositories", headers=AUTH).json()[0]
+                assert row["reconciliation_status"] == "queued"
+                assert "Reconciliation requested; waiting for worker" in row["reconciliation_log"]
                 assert not scan_started.is_set()
                 assert len(trace.read_text().splitlines()) == 1
                 gate.touch()
@@ -331,14 +332,10 @@ def test_reconciliation_queues_during_codex_and_updates_live(
                 assert status["reconciliation"]["current"] == REPO
                 assert status["reconciliation_operation"] == "Scan open pull requests"
                 assert status["reconciliation"]["elapsed"] >= 0
-                fragment = client.get("/repositories", headers=AUTH | {"X-Live-Fragment": "repository-table"}).text
-                assert "worker.changed" in fragment
-                assert "Scan open pull requests" in fragment
-                assert 'data-reconciliation-log="id-1"' in fragment
-                assert "Repository verified" in fragment
-                assert "data-repository-reconcile disabled" in fragment
-                assert '<progress aria-label="Reconciliation in progress' in fragment
-                assert client.post(action, headers=BASIC | {"X-Live-Action": "1"}, data={"token": csrf}).status_code == 204
+                row = client.get("/api/v1/repositories", headers=AUTH).json()[0]
+                assert row["reconciliation_status"] == "running"
+                assert "Repository verified" in row["reconciliation_log"]
+                assert client.post(action, headers=BASIC | {"X-CSRF-Token": csrf}).status_code == 202
                 scan_gate.set()
 
                 def result() -> dict[str, Any] | None:
@@ -346,15 +343,11 @@ def test_reconciliation_queues_during_codex_and_updates_live(
                     return row if row["reconciliation_status"] == "succeeded" else None
                 assert wait_for(result)["last_reconciliation"]
                 receive(socket, "repositories.changed")
-                fragment = client.get("/repositories", headers=AUTH | {"X-Live-Fragment": "repository-table"}).text
-                assert "Completed (succeeded)" in fragment and "Reconcile" in fragment
-                assert "Reconciliation completed successfully" in fragment
-                assert "All pending investigations resolved" in fragment
-                assert "Latest reconciliation result" in fragment and "Last successful reconciliation" in fragment
-                assert "data-repository-reconcile disabled" not in fragment
-                assert "<progress" not in fragment
-                activity = client.get("/", headers=AUTH | {"X-Live-Fragment": "activity"}).text
-                assert "Latest reconciliation result" in activity and "succeeded" in activity
+                row = client.get("/api/v1/repositories", headers=AUTH).json()[0]
+                assert "Reconciliation completed successfully" in row["reconciliation_log"]
+                assert "All pending investigations resolved" in row["reconciliation_log"]
+                status = client.get("/api/v1/status", headers=AUTH).json()
+                assert status["reconciliation"]["latest"]["reconciliation_result"] == "succeeded"
         finally:
             gate.touch()
             scan_gate.set()

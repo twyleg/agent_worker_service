@@ -44,3 +44,28 @@ jobs:
           python-version: '3.14'
       - run: python -m pip install 'tox>=4,<5'
       - run: tox -e cli
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.1'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - name: Check committed frontend including new hashed files
+        run: |
+          changes=$(git status --porcelain --untracked-files=all -- ../agent_worker_service/resources/frontend)
+          if [ -n "$changes" ]; then
+            echo "$changes"
+            echo "Run npm run build in frontend and commit the generated assets."
+            exit 1
+          fi
+      - run: npx playwright install --with-deps chromium --only-shell
+      - run: npm test

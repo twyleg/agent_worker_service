@@ -161,11 +161,8 @@ def test_manual_reconciliation_rate_limit_failure_success_and_polling(service_pa
         assert "Failed: HTTP 403 [redacted]" in repository()["reconciliation_log"]
         assert "ghp_secret_example" not in repository()["reconciliation_log"]
         assert "API cooldown" not in repository()["reconciliation_log"]
-        fragment = client.get("/repositories", headers=AUTH | {"X-Live-Fragment": "repository-table"}).text
-        assert "Reconciliation error" in fragment and "HTTP 403" in fragment
-        assert "Failed" in fragment and "Latest reconciliation result" in fragment
-        assert "data-repository-reconcile disabled" not in fragment
-        assert "<progress" not in fragment
+        assert repository()["reconciliation_result"] == "failed"
+        assert "HTTP 403" in repository()["reconciliation_result_error"]
         failure[0] = "temporary"
         assert client.post(ACTION, headers=AUTH).status_code == 202
         wait_for(lambda: "connection failed" in repository().get("reconciliation_error", ""))
@@ -173,4 +170,4 @@ def test_manual_reconciliation_rate_limit_failure_success_and_polling(service_pa
         assert repository()["last_reconciliation"] > timestamp
         assert {kind for kind, _ in github.discovery_calls} == {"issues", "notifications"}
         assert client.patch("/api/v1/config", headers=AUTH, json={"reconciliation_interval": 1}).status_code == 422
-        assert "Reconciliation interval" not in client.get("/settings", headers=AUTH).text
+        assert "reconciliation_interval" not in client.get("/api/v1/config", headers=AUTH).json()["desired"]
