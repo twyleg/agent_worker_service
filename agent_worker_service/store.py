@@ -69,6 +69,9 @@ class Store:
                 for name, definition in (
                     ("github_id", "INTEGER"), ("blacklisted", "INTEGER NOT NULL DEFAULT 0"),
                     ("visibility", "TEXT"), ("permissions", "TEXT"), ("discovered_at", "REAL"),
+                    ("owner_id", "INTEGER"), ("owner_type", "TEXT"), ("owner_login", "TEXT"),
+                    ("ownership", "TEXT NOT NULL DEFAULT 'unknown'"),
+                    ("branch_protection", "TEXT NOT NULL DEFAULT 'unknown'"),
                     ("original_name", "TEXT"), ("original_url_name", "TEXT"),
                     ("last_name", "TEXT"), ("checkout_namespace", "TEXT"),
                     ("unrestricted", "INTEGER NOT NULL DEFAULT 0"),
@@ -274,7 +277,7 @@ class Store:
                 raise Missing("Repository is unknown")
         self.notify("repositories.changed")
 
-    def admission(self, repo: str, generation: str | None, state: str, error: str = "") -> None:
+    def admission(self, repo: str, generation: str | None, state: str, error: str = "") -> bool:
         with self.connection() as db:
             changed = db.execute(
                 "UPDATE repositories SET state=?, error=?, generation=CASE WHEN state='ready' AND ?!='ready' "
@@ -283,6 +286,7 @@ class Store:
             ).rowcount
         if changed:
             self.notify("repositories.changed")
+        return bool(changed)
 
     def allowed(self, repo: str, generation: str | None, *, ready: bool = True) -> bool:
         with self.connection() as db:

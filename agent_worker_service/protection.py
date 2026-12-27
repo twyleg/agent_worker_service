@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import base64
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 from urllib.parse import quote
 
-from .github_client import GitHub, RateLimitError
+from agent_worker_service.github_client import GitHub, RateLimitError
+
 
 def authenticate(github: GitHub, config: dict[str, Any]) -> dict[str, Any]:
     user: dict[str, Any] = github.api("user")
@@ -14,37 +16,134 @@ def authenticate(github: GitHub, config: dict[str, Any]) -> dict[str, Any]:
     return user
 
 
+Ownership = Literal["agent", "external", "unknown"]
+ProtectionStatus = Literal["enabled", "missing", "unknown"]
+
+
 class RepositoryAdmissionError(RuntimeError):
     """The machine account cannot safely process this repository."""
 
-    def __init__(self, message: str, state: str = "blocked") -> None:
+    def __init__(self, message: str, state: str = "blocked", *,
+                 protection: ProtectionStatus = "unknown") -> None:
         super().__init__(message)
         self.state = state
+        self.protection = protection
 
 
-def check_repository(github: GitHub, repo: str) -> dict[str, Any]:
-    """Check developer access and observable protection, without admin API access.
+@dataclass(frozen=True)
+class RepositoryOwner:
+    id: int | None = None
+    login: str | None = None
+    type: str | None = None
 
-    Detailed review settings and CODEOWNERS are verified on a trusted machine.
-    The machine account can only observe whether protection is enabled.
-    """
-    metadata: dict[str, Any] = github.api(f"repos/{repo}")
-    if (metadata.get("permissions") or {}).get("push") is not True:
+    def ownership(self, agent: dict[str, Any]) -> Ownership:
+        if self.id is None or self.type not in ("User", "Organization"):
+            return "unknown"
+        if self.type == "Organization":
+            return "external"
+        agent_id = positive_id(agent.get("id"))
+        if agent_id is None:
+            return "unknown"
+        return "agent" if self.id == agent_id else "external"
+
+
+def positive_id(value: Any) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+def repository_owner(metadata: dict[str, Any]) -> RepositoryOwner:
+    owner = metadata.get("owner")
+    if not isinstance(owner, dict):
+        return RepositoryOwner()
+    login = owner.get("login")
+    owner_type = owner.get("type")
+    return RepositoryOwner(
+        positive_id(owner.get("id")),
+        login if isinstance(login, str) and login else None,
+        owner_type if isinstance(owner_type, str) else None,
+    )
+
+
+def repository_metadata(github: GitHub, repo: str) -> dict[str, Any]:
+    try:
+        metadata: dict[str, Any] = github.api(f"repos/{repo}")
+    except RateLimitError:
+        raise
+    except RuntimeError as error:
+        if "HTTP 403" in str(error) or "HTTP 404" in str(error):
+            raise RepositoryAdmissionError(str(error), "inaccessible") from error
+        raise
+    current_name = metadata.get("full_name")
+    if current_name is not None and (not isinstance(current_name, str) or current_name.lower() != repo.lower()):
+        raise RepositoryAdmissionError(f"{repo}: repository has moved; refreshing discovery", "inaccessible")
+    return metadata
+
+
+def require_repository_access(repo: str, metadata: dict[str, Any], agent_owned: bool) -> None:
+    permissions = metadata.get("permissions")
+    if not isinstance(permissions, dict) or permissions.get("push") is not True:
         raise RepositoryAdmissionError(f"{repo}: developer needs write permission", "insufficient")
-    if (metadata.get("permissions") or {}).get("admin") is not False:
-        raise RepositoryAdmissionError(f"{repo}: developer must be a write collaborator, not a repository administrator", "insufficient")
+    if not agent_owned and permissions.get("admin") is not False:
+        raise RepositoryAdmissionError(
+            f"{repo}: externally owned repositories require write access without administrator privileges",
+            "insufficient",
+        )
     if metadata.get("archived") or metadata.get("disabled"):
         raise RepositoryAdmissionError(f"{repo}: repository is archived or disabled")
-    branch_info = {item["name"]: item for item in github.items(f"repos/{repo}/branches")}
-    branches = {metadata["default_branch"]}
-    branches.update(name for name in branch_info if name in ("main", "master"))
+
+
+def observed_branch_protection(
+    github: GitHub, repo: str, metadata: dict[str, Any]
+) -> tuple[ProtectionStatus, str | None]:
+    """Summarize protection for the default and any existing main/master branches."""
+    default_branch = metadata.get("default_branch")
+    if not isinstance(default_branch, str) or not default_branch:
+        return "unknown", None
+    branch_info: dict[str, bool | None] = {}
+    for item in github.items(f"repos/{repo}/branches"):
+        name = item.get("name") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not name or name in branch_info:
+            return "unknown", None
+        protected = item.get("protected")
+        branch_info[name] = protected if type(protected) is bool else None
+    branches = {default_branch}
+    branches.update(name for name in ("main", "master") if name in branch_info)
     for branch in sorted(branches):
-        if branch_info.get(branch, {}).get("protected") is not True:
-            raise RepositoryAdmissionError(
-                f"{repo}:{branch}: branch is unprotected or its protection status is unavailable. "
-                "Restore protection, then run 'agent-worker-service verify' on a trusted machine to verify the full policy."
-            )
-    return metadata
+        if branch_info.get(branch) is False:
+            return "missing", branch
+    for branch in sorted(branches):
+        if branch_info.get(branch) is not True:
+            return "unknown", branch
+    return "enabled", None
+
+
+def check_branch_protection(
+    github: GitHub, repo: str, metadata: dict[str, Any], *, agent_owned: bool, observe_optional: bool = False
+) -> ProtectionStatus:
+    if agent_owned and not observe_optional:
+        return "unknown"
+    try:
+        status, branch = observed_branch_protection(github, repo, metadata)
+    except RateLimitError:
+        if agent_owned:
+            return "unknown"
+        raise
+    except RuntimeError as error:
+        if agent_owned:
+            return "unknown"
+        raise RepositoryAdmissionError(
+            f"{repo}: branch protection status is unavailable. "
+            "Branch protection is required for externally owned repositories. " + str(error)
+        ) from error
+    if agent_owned or status == "enabled":
+        return status
+    target = f"{repo}:{branch}" if branch else repo
+    problem = "branch is unprotected" if status == "missing" else "branch protection status is unavailable"
+    raise RepositoryAdmissionError(
+        f"{target}: {problem}. Branch protection is required for externally owned repositories. "
+        "Restore protection, then run 'agent-worker-service verify' on a trusted machine to verify the full policy.",
+        protection=status,
+    )
 
 
 def protection_problems(protection: dict[str, Any], owners: str, manager: str) -> list[str]:

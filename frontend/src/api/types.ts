@@ -29,6 +29,9 @@ export interface Repository extends ResultInfo {
   error: string
   visibility: string | null
   permissions: Record<string, boolean> | null
+  ownership: 'agent' | 'external' | 'unknown'
+  owner_login: string | null
+  branch_protection: 'enabled' | 'missing' | 'unknown'
   blacklisted: number
   unrestricted: number
   discovered_at: number | null

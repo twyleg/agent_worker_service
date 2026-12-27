@@ -10,25 +10,45 @@ import subprocess
 import threading
 import time
 import uuid
+from collections.abc import Callable, Iterator
 from html import escape
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from agent_worker_service.context import (
-    branch_name, by_manager, collect_context, eligible_issue, fingerprint,
-    is_workflow_pull, issue_marker, latest_publication, parse_issue_marker, validate_poll_config,
-)
-from agent_worker_service.executor import Executor, LocalExecutor, validate_result
-from agent_worker_service.discovery import Discovery
-from agent_worker_service.git_operations import atomic_json, command
-from agent_worker_service.github_client import GitHub, RateLimitError
-from agent_worker_service.protection import RepositoryAdmissionError, authenticate, check_repository
-from agent_worker_service.queue import Queue
-from agent_worker_service.redaction import Redactor
 from agent_worker_service import github_review
 from agent_worker_service.codex_app_server import ConnectionLost, ExecutionLimitActive
-from agent_worker_service.job_configuration import InvalidJobConfiguration, resolve, validate
+from agent_worker_service.context import (
+    branch_name,
+    by_manager,
+    collect_context,
+    eligible_issue,
+    fingerprint,
+    is_workflow_pull,
+    issue_marker,
+    latest_publication,
+    parse_issue_marker,
+    validate_poll_config,
+)
+from agent_worker_service.discovery import Discovery
 from agent_worker_service.execution_stats import merge_measurement, statistics, utc_now
+from agent_worker_service.executor import Executor, LocalExecutor, validate_result
+from agent_worker_service.git_operations import atomic_json, command
+from agent_worker_service.github_client import GitHub, RateLimitError
+from agent_worker_service.job_configuration import (
+    InvalidJobConfiguration,
+    resolve,
+    validate,
+)
+from agent_worker_service.protection import (
+    RepositoryAdmissionError,
+    authenticate,
+    check_branch_protection,
+    repository_metadata,
+    repository_owner,
+    require_repository_access,
+)
+from agent_worker_service.queue import Queue
+from agent_worker_service.redaction import Redactor
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
 
@@ -67,35 +87,63 @@ class WorkflowOperations:
         self.eligibility_guard = eligibility_guard or contextlib.nullcontext
         self.progress = progress or (lambda **fields: None)
         self.errors: dict[str, str] = {}
+        self.agent: dict[str, Any] | None = None
 
     def repository_allowed(self, repo: str) -> bool:
         return repo in self.config["repositories"] and self.allowed(repo)
 
     def write(self, repo: str, path: str, method: str, body: dict | None = None, *,
               guard: Callable[[str], Any] | None = None) -> Any:
-        with (guard or self.mutation_guard)(repo):
-            if not self.repository_allowed(repo):
-                raise RepositoryRemoved(repo)
+        with self.authorized_repository_operation(repo, guard):
             return self.github.api(path, method, body)
+
+    @contextlib.contextmanager
+    def authorized_repository_operation(
+        self, repo: str, guard: Callable[[str], Any] | None = None
+    ) -> Iterator[dict[str, Any]]:
+        try:
+            with (guard or self.mutation_guard)(repo):
+                if not self.repository_allowed(repo):
+                    raise RepositoryRemoved(repo)
+                yield self.repository_admission(repo)
+        except RepositoryAdmissionError as error:
+            # Admission failure changes authorization and must run after releasing the publication gate.
+            self.record_admission_failure(repo, error)
+            raise
 
     def git(self, *args: str, **kwargs: Any) -> str:
         if self.credential_path is not None:
             kwargs.update(credential_path=self.credential_path, redactor=self.redactor)
         return command(*args, **kwargs)
 
-    def verify_repository(self, repo: str) -> dict[str, Any]:
-        try:
-            metadata = check_repository(self.github, repo)
-        except RepositoryAdmissionError as error:
-            if self.admission_failed is not None:
-                self.admission_failed(repo, error.state, str(error))
-            raise
+    def authenticated_agent(self, *, refresh: bool = False) -> dict[str, Any]:
+        if refresh or self.agent is None:
+            self.agent = authenticate(self.github, self.config)
+        return self.agent
+
+    def repository_admission(self, repo: str) -> dict[str, Any]:
+        agent = self.authenticated_agent()
+        metadata = repository_metadata(self.github, repo)
         expected = self.config.get("repository_ids", {}).get(repo)
         if expected is not None and metadata.get("id") != expected:
-            if self.admission_failed is not None:
-                self.admission_failed(repo, "inaccessible", "Repository identity has changed; refresh discovery")
-            raise RepositoryRemoved(repo)
+            raise RepositoryAdmissionError("Repository identity has changed; refresh discovery", "inaccessible")
+        agent_owned = repository_owner(metadata).ownership(agent) == "agent"
+        require_repository_access(repo, metadata, agent_owned)
+        check_branch_protection(self.github, repo, metadata, agent_owned=agent_owned)
         return metadata
+
+    def record_admission_failure(self, repo: str, error: RepositoryAdmissionError) -> None:
+        if self.admission_failed is not None:
+            self.admission_failed(repo, error.state, str(error))
+
+    def verify_repository(self, repo: str, *, refresh_agent: bool = False) -> dict[str, Any]:
+        if refresh_agent:
+            self.authenticated_agent(refresh=True)
+        try:
+            return self.repository_admission(repo)
+        except RepositoryAdmissionError as error:
+            self.record_admission_failure(repo, error)
+            raise
 
     def checkout_path(self, repo: str, resource: str) -> Path:
         namespace = self.config.get("checkout_namespaces", {}).get(repo) or repo
@@ -314,8 +362,7 @@ class JobExecution(WorkflowOperations):
         try:
             if not self.repository_allowed(job["repo"]) or not self.confirm_issue_eligibility(job):
                 raise RepositoryRemoved(job["repo"])
-            authenticate(self.github, self.config)
-            self.verify_repository(job["repo"])
+            self.verify_repository(job["repo"], refresh_agent=True)
             self.lifecycle(job, f"**{label}**\n\nJob {job['id']}\n\n" + statistics(data), state)
         except Exception:
             data = self.queue.execution(job["id"])
@@ -342,8 +389,7 @@ class JobExecution(WorkflowOperations):
             value = entry["requested"] or [entry["value"] or "Codex default"]
             lines.append(f"- {label}: {escape(json.dumps(self.redactor.value(value), ensure_ascii=True))}")
         lines.extend([f"- Error: {error}", "", "Adjust or remove the `model:` and/or `reasoning:` labels and write a new comment to trigger another execution."])
-        authenticate(self.github, self.config)
-        self.verify_repository(job["repo"])
+        self.verify_repository(job["repo"], refresh_agent=True)
         if self.lifecycle(job, "\n".join(lines), "failed", issue_marker(job, self.config.get("agent_id"), "failed")):
             self.queue.update(job, "failed", self.redactor.text(error))
 
@@ -354,8 +400,8 @@ class JobExecution(WorkflowOperations):
         if not self.repository_allowed(repo):
             self.queue.update(job, "cancelled")
             return
-        user = authenticate(self.github, self.config)
-        metadata = self.verify_repository(repo)
+        metadata = self.verify_repository(repo, refresh_agent=True)
+        user = self.authenticated_agent()
         context = self.refresh_issue(job)
         if context is None:
             return
@@ -378,6 +424,8 @@ class JobExecution(WorkflowOperations):
             self.reject_configuration(job, configuration, configuration["error"])
             return
         branch, base = branch_name(number), metadata["default_branch"]
+        if branch == base:
+            raise RuntimeError("The workflow branch is the repository's default branch")
         path = self.checkout_path(repo, f"issue-{number}")
         self.progress(checkout=str(path))
         if not path.exists():
@@ -418,8 +466,7 @@ class JobExecution(WorkflowOperations):
             context = self.refresh_issue(job)
             if context is None:
                 return
-            authenticate(self.github, self.config)
-            self.verify_repository(repo)
+            self.verify_repository(repo, refresh_agent=True)
             try:
                 client = self.executor.client if isinstance(self.executor, LocalExecutor) else None
                 validate(configuration, path, **({"client": client} if client else {}))
@@ -488,8 +535,7 @@ class JobExecution(WorkflowOperations):
         if not self.repository_allowed(repo):
             self.queue.update(job, "cancelled")
             return
-        authenticate(self.github, self.config)
-        self.verify_repository(repo)
+        self.verify_repository(repo, refresh_agent=True)
         latest = self.refresh_issue(job)
         if latest is None:
             return
@@ -516,9 +562,9 @@ class JobExecution(WorkflowOperations):
             if not self.confirm_issue_eligibility(job):
                 return
             LOGGER.info("Job=%s pushing branch=%s", job["id"], branch)
-            with self.mutation_guard(repo):
-                if not self.repository_allowed(repo):
-                    raise RepositoryRemoved(repo)
+            with self.authorized_repository_operation(repo) as current_repository:
+                if branch == current_repository["default_branch"]:
+                    raise RuntimeError("The workflow branch is the repository's default branch")
                 self.git("git", "push", "origin", f"HEAD:refs/heads/{branch}", cwd=path)
             if not self.confirm_issue_eligibility(job):
                 return
@@ -564,11 +610,10 @@ class JobExecution(WorkflowOperations):
     def execute_review(self, job: sqlite3.Row) -> None:
         repo, number = job["repo"], job["issue"]
         task = json.loads(job["context"])
-        authenticate(self.github, self.config)
         if not self.repository_allowed(repo):
             self.queue.update(job, "cancelled")
             return
-        self.verify_repository(repo)
+        self.verify_repository(repo, refresh_agent=True)
         reviews = self.github.items(f"repos/{repo}/pulls/{number}/reviews")
         if github_review.published(task, reviews, self.config["developer"]):
             LOGGER.info("Review job=%s already published; skipping duplicate", job["id"])
@@ -619,8 +664,7 @@ class JobExecution(WorkflowOperations):
                 self.queue.update(job, "superseded")
                 self.queue.enqueue(current)
                 return
-            authenticate(self.github, self.config)
-            self.verify_repository(repo)
+            self.verify_repository(repo, refresh_agent=True)
             review_task = dict(current, existing_reviews=reviews, inline_comments=self.github.items(f"repos/{repo}/pulls/{number}/comments"))
             LOGGER.info("Review job=%s starting Codex: PR=%s#%s head=%s output=%s", job["id"], repo, number, task["head_sha"], directory / "codex.log")
             config = dict(self.config)
@@ -685,8 +729,7 @@ class JobExecution(WorkflowOperations):
         if not self.repository_allowed(repo):
             self.queue.update(job, "cancelled")
             return
-        authenticate(self.github, self.config)
-        self.verify_repository(repo)
+        self.verify_repository(repo, refresh_agent=True)
         latest = github_review.context(self.github, self.config, repo, self.github.api(f"repos/{repo}/pulls/{number}"))
         if latest is None:
             self.queue.update(job, "cancelled")
@@ -711,7 +754,6 @@ class JobExecution(WorkflowOperations):
 class DiscoveryWorker(Discovery, WorkflowOperations):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.authenticated = False
         self.next_responsibility = 0.0
         self.reconciliation_repository: str | None = None
         self.reconciliation_operation: str | None = None

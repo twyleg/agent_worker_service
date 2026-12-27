@@ -101,11 +101,12 @@ Create separate GitHub accounts and credentials.
   PRs, reviews, invitations, notifications and Git HTTPS. For the personal
   repository collaborator workflow, a classic PAT with `repo` (or
   `public_repo` for public repositories) can be used. Add `workflow` if
-  assignments require pushes changing GitHub Actions files. Give the machine
-  account write collaborator access and keep it out of repository administration.
+  assignments require pushes changing GitHub Actions files. For repositories
+  owned by another user or an organization, give the machine account write
+  collaborator access and keep it out of repository administration.
 
-Configure the default branch and any existing `main` / `master` branches
-through GitHub before approval.
+For externally owned repositories, configure the default branch and any
+existing `main` / `master` branches through GitHub before approval.
 
 - Require pull requests, at least one approving review and code owner approval.
 - Dismiss stale approvals on new commits, disable force pushes and branch deletion,
@@ -125,9 +126,38 @@ agent-worker-service verify OWNER/REPO \
 
 This command uses the manager token locally. Continue to verify detailed branch
 policy on a trusted machine when protection changes. The worker independently
-authenticates its machine token, checks write access, absence of administrator
-privileges, repository state and visible protection on the default and existing
-main/master branches.
+authenticates its machine token and checks repository state and write access.
+For externally owned repositories it also checks for non-admin permissions
+and visible protection on the default and any existing `main` or `master` branches.
+Unknown protection status blocks admission when protection is required.
+
+### Prepare a repository in the machine account's namespace
+
+Create the repository under the machine account and add an initial commit.
+The worker verifies personal ownership by comparing the GitHub repository
+owner's numeric user ID with the authenticated machine account's user ID.
+Organization repositories and repositories with unverified ownership follow
+the external admission rules.
+
+The machine account may have administrator privileges on its own repositories.
+Branch protection and manager-side protection verification are optional for
+those repositories. Monitoring, write access, assignment and execution
+authorization are still required. The worker publishes implementation changes
+through a separate branch and pull request. Give the manager access to the
+repository so the worker can request their review. GitHub enforces any existing
+protection rules. Agent-owned repositories do not provide the same GitHub-enforced
+protection boundary as externally owned repositories with correctly configured
+permissions and branch protection.
+
+After the agent prepares the project, transfer it to the manager through
+GitHub. Set up branch protection and grant the machine account non-admin write
+access under the new owner. Discovery reevaluates admission automatically.
+If access is revoked or the new permissions or protection do not meet the
+policy, execution and further publication are blocked. Satisfying the external
+policy restores eligibility on a subsequent discovery without re-registering
+the repository or restarting the service.
+
+### Repository inventory
 
 The worker inventories repositories at startup using the authenticated
 `GET /user/repos` endpoint with ownership, collaboration and organization
@@ -135,7 +165,10 @@ membership affiliations, for both public and private repositories. Public
 repositories outside those affiliations are excluded. The default discovery
 interval is 60 seconds, separate from the issue and notification intervals.
 The repository page shows access, effective permissions, monitoring state,
-last discovery and the local execution opt-in. The column filters update the
+last discovery and the local execution opt-in. Expand a repository to see
+its owner, admission status and branch protection. The protection exemption
+and observed protection status appear separately for agent-owned repositories.
+The column filters update the
 inventory immediately. Open the visibility, permissions or monitoring dropdown
 to select multiple values. A repository must match at least one selection in
 each filtered column. A dropdown with no selections shows all values.
@@ -152,9 +185,9 @@ name immediately, with job history migration deferred until the turn ends.
 ### Blacklist and execution settings
 
 Newly accessible repositories are eligible by default once their admission
-checks pass. Repositories with insufficient access, administrator privileges,
-unprotected branches or inaccessible status cannot start jobs. The local
-blacklist is independent of permission status. Clear **Enable monitoring** to blacklist
+checks pass. Archived, disabled or inaccessible repositories and repositories
+without write access cannot start jobs. The local blacklist applies to all
+repositories. Clear **Enable monitoring** to blacklist
 a repository and check it to remove the repository from the blacklist.
 Blacklisting takes effect immediately, retains queued jobs, history and
 checkouts, and prevents new discovery and claims. Running Codex processes can
@@ -163,7 +196,11 @@ with each irreversible GitHub write or Git push. Existing assignment and
 deduplication rules continue to apply after re-enabling monitoring.
 
 Repository IDs identify inventory entries across transfers, renames and access
-loss. Repositories are never removed from GitHub by local monitoring changes.
+loss. Transfers preserve repository configuration, jobs and their history,
+checkouts and Codex conversation associations. The worker checks current
+admission before every remote publication operation. A transfer detected during
+a turn can leave a completed result and logs locally while blocking further
+publication. Repositories are never removed from GitHub by local monitoring changes.
 New repositories use the workspace-write Codex sandbox when issue execution
 is enabled for the instance. Operators can explicitly enable unrestricted
 execution in the repository page for repositories they trust, provided the
