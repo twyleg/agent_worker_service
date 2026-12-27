@@ -650,3 +650,91 @@ def test_pending_review_does_not_queue_work_but_submission_does(environment: Any
 
 
 
+
+
+def test_issue_configuration_changes_between_jobs(environment, local_remote, monkeypatch):
+    github, worker, queue = environment
+    worker.config.update(model="default-model", reasoning_effort="medium")
+    from agent_worker_service import job_configuration
+    monkeypatch.setattr(job_configuration, "read_model_defaults", lambda path: {})
+    monkeypatch.setattr(job_configuration, "read_model_catalog", lambda **kwargs: [
+        {"model": name, "supportedReasoningEfforts": [{"reasoningEffort": effort} for effort in ("medium", "high")]}
+        for name in ("new-model", "other-model", "default-model")
+    ])
+    calls = []
+
+    def codex(path, context, directory, manager, **options):
+        calls.append(options)
+        github.issue["labels"] = [{"name": "model:other-model"}, {"name": "reasoning:high"}]
+        return {"status": "ready", "title": "Result", "message": "Done"}
+
+    monkeypatch.setattr(executor, "run_codex", codex)
+    reconcile_poll(worker)
+    first = queue.next()
+    github.issue["labels"] = [{"name": "model:new-model"}]
+    worker.execute(first)
+    assert calls[-1] == {"model": "new-model", "reasoning_effort": "medium"}
+    original = queue.execution(first["id"])["configuration"]
+    reconcile_poll(worker)
+    assert queue.next() is None
+    github.comments[1].append({"id": 200, "body": "Follow up", "user": {"login": "manager"}})
+    reconcile_poll(worker)
+    worker.execute(queue.next())
+    assert calls[-1] == {"model": "other-model", "reasoning_effort": "high"}
+    github.issue["labels"] = []
+    github.comments[1].append({"id": 201, "body": "Another turn", "user": {"login": "manager"}})
+    reconcile_poll(worker)
+    worker.execute(queue.next())
+    assert calls[-1] == {"model": "default-model", "reasoning_effort": "medium"}
+    assert queue.execution(first["id"])["configuration"] == original
+    assert original["model"]["source"] == "GitHub label"
+    assert worker.config["model"] == "default-model"
+
+
+@pytest.mark.parametrize("labels", [["model:missing"], ["reasoning:invalid"], ["model:a", "model:b"], ["model:available", "reasoning:high"]])
+def test_configuration_rejection_and_recovery(environment, local_remote, monkeypatch, labels):
+    from agent_worker_service import job_configuration
+    github, worker, queue = environment
+    monkeypatch.setattr(job_configuration, "read_model_defaults", lambda path: {})
+    monkeypatch.setattr(job_configuration, "read_model_catalog", lambda **kwargs: [
+        {"model": "available", "supportedReasoningEfforts": [{"reasoningEffort": "low"}]}
+    ])
+    codex = Mock(return_value={"status": "ready", "title": "Result", "message": "Done"})
+    monkeypatch.setattr(executor, "run_codex", codex)
+    github.issue["labels"] = [{"name": label} for label in labels]
+    reconcile_poll(worker)
+    job = queue.next()
+    worker.execute(job)
+    assert queue.summary()[0]["state"] == "failed"
+    assert queue.execution(job["id"])["configuration"]["error"]
+    assert "Invalid job configuration" in github.comments[1][0]["body"]
+    assert "write a new comment" in github.comments[1][0]["body"]
+    assert not codex.called
+    github.issue["labels"] = []
+    reconcile_poll(worker)
+    assert queue.next() is None
+    assert len(github.comments[1]) == 1
+    github.comments[1].append({"id": 200, "body": "Try again", "user": {"login": "manager"}})
+    reconcile_poll(worker)
+    worker.execute(queue.next())
+    assert queue.summary()[0]["state"] == "done"
+    assert codex.call_count == 1
+
+
+def test_codex_configuration_error_published_once(environment, local_remote, monkeypatch):
+    from agent_worker_service import job_configuration
+    github, worker, queue = environment
+    github.issue["labels"] = [{"name": "model:new-model"}]
+    monkeypatch.setattr(job_configuration, "read_model_catalog", Mock(side_effect=RuntimeError("Catalog unavailable")))
+    codex = Mock(side_effect=job_configuration.InvalidJobConfiguration("Codex rejected account access"))
+    monkeypatch.setattr(executor, "run_codex", codex)
+    reconcile_poll(worker)
+    job = queue.next()
+    worker.execute(job)
+    assert queue.summary()[0]["state"] == "failed"
+    assert queue.execution(job["id"])["attempts"][0]["state"] == "failed"
+    assert "Codex rejected account access" in github.comments[1][0]["body"]
+    reconcile_poll(worker)
+    assert queue.next() is None
+    assert len(github.comments[1]) == 1
+    assert codex.call_count == 1

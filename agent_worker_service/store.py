@@ -207,6 +207,10 @@ class Store:
             )]
 
     retry_condition = """state='failed'
+        AND NOT (COALESCE(json_extract(context, '$.publication.state'), '') = 'failed'
+            AND COALESCE(json_extract(context, '$.publication.fingerprint'), '') = fingerprint)
+        AND NOT (COALESCE(json_extract(execution, '$.publication_state'), '') = 'failed'
+            AND json_extract(execution, '$.configuration.error') IS NOT NULL)
         AND repo IN (SELECT name FROM repositories WHERE state='ready')
         AND id IN (SELECT MAX(id) FROM jobs GROUP BY repo, issue, kind)
         AND NOT EXISTS (SELECT 1 FROM jobs other WHERE other.repo=jobs.repo

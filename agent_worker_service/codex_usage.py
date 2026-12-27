@@ -12,11 +12,12 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 
 @contextmanager
-def app_server(timeout: float, purpose: str) -> Iterator[Callable[..., dict[str, Any]]]:
+def app_server(timeout: float, purpose: str, *, cwd: Path | None = None) -> Iterator[Callable[..., dict[str, Any]]]:
     if not shutil.which("codex"):
         raise RuntimeError("Codex is not installed on the service machine.")
     process = subprocess.Popen(
@@ -24,6 +25,7 @@ def app_server(timeout: float, purpose: str) -> Iterator[Callable[..., dict[str,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        cwd=cwd,
     )
     assert process.stdin is not None and process.stdout is not None
     stdin = process.stdin
@@ -108,27 +110,37 @@ def read_usage(timeout: float = 30) -> dict[str, Any]:
         return query("account/rateLimits/read")
 
 
-def read_models(timeout: float = 10) -> list[str]:
-    """Return CLI model names from every visible page of the catalog."""
-    models: list[str] = []
+def read_model_catalog(timeout: float = 10, *, include_hidden: bool = False, cwd: Path | None = None) -> list[dict[str, Any]]:
+    """Return model capabilities from every requested catalog page."""
+    models: dict[str, dict[str, Any]] = {}
     cursors: set[str] = set()
-    params: dict[str, Any] = {"includeHidden": False}
-    with app_server(timeout, "models") as query:
+    params: dict[str, Any] = {"includeHidden": include_hidden}
+    with app_server(timeout, "models", cwd=cwd) as query:
         while True:
             result = query("model/list", params)
             for item in result["data"]:
                 name = item["model"]
-                if item.get("hidden") or not isinstance(name, str) or name in models:
+                if (item.get("hidden") and not include_hidden) or not isinstance(name, str) or name in models:
                     continue
                 if name.strip() and name.isprintable() and not name.startswith("-") and len(name) <= 200:
-                    models.append(name)
+                    models[name] = item
             cursor = result.get("nextCursor")
             if cursor is None:
-                return models
+                return list(models.values())
             if not isinstance(cursor, str) or cursor in cursors:
                 raise RuntimeError("Codex returned an invalid model catalog cursor.")
             cursors.add(cursor)
             params["cursor"] = cursor
+
+
+def read_model_defaults(cwd: Path, timeout: float = 10) -> dict[str, Any]:
+    with app_server(timeout, "configuration", cwd=cwd) as query:
+        config = query("config/read", {"cwd": str(cwd), "includeLayers": False})["config"]
+        return {key: config.get(key) for key in ("model", "model_reasoning_effort")}
+
+
+def read_models(timeout: float = 10) -> list[str]:
+    return [item["model"] for item in read_model_catalog(timeout)]
 
 
 def usage_buckets(result: dict[str, Any]) -> dict[str, Any]:

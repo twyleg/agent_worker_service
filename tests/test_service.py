@@ -138,6 +138,8 @@ def test_registration_run_restart_recover_followup_and_browser(service_paths, fa
             assert 'class="worker-phase active" title="Job execution"' in dashboard.text
             assert "unsafe</script>" not in detail.text
             assert "&lt;script&gt;" in detail.text
+            assert "Model source" in detail.text and "Reasoning effort source" in detail.text
+            assert "Codex default" in detail.text
             wait_for(lambda: "[redacted]" in client.get(f"/api/v1/jobs/{job['id']}/logs", headers=AUTH).json()["log"])
             assert time.monotonic() - started < 2
             assert MACHINE not in detail.text and MANAGEMENT not in detail.text
@@ -693,3 +695,43 @@ def test_dashboard_usage_and_settings_model_update(service_paths: Paths, monkeyp
             assert "[redacted]" in result.text
             assert MACHINE not in result.text
         assert '<input name="model"' in client.get("/settings", headers=model_headers).text
+
+
+def test_issue_label_configuration_dashboard_and_recovery(service_paths, fake_codex, local_remote, tmp_path, monkeypatch):
+    from agent_worker_service import job_configuration
+
+    trace, gate = fake_codex
+    gate.touch()
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    config_file = codex_home / "config.toml"
+    config_file.write_text('model = "default-model"\n')
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(job_configuration, "read_model_catalog", lambda **kwargs: [
+        {"model": "new-model", "supportedReasoningEfforts": [{"reasoningEffort": "high"}]}
+    ])
+    github = FakeGitHub()
+    github.issue["labels"] = [{"name": "model:new-model"}, {"name": "reasoning:unsupported"}]
+    with connect(service_paths, github) as client:
+        client.patch("/api/v1/config", headers=AUTH, json={"interval": 1, "reconciliation_interval": 1})
+        admit(client)
+        failed = wait_for(lambda: state(client, "failed"))
+        detail = client.get(f"/api/v1/jobs/{failed['id']}", headers=AUTH).json()
+        assert detail["retryable"] is False
+        assert detail["execution"]["configuration"]["reasoning_effort"]["requested"] == ["unsupported"]
+        page = client.get(f"/jobs/{failed['id']}", auth=("admin", MANAGEMENT)).text
+        assert "new-model" in page and "GitHub label" in page and "unsupported" in page
+        assert not trace.exists()
+        github.issue["labels"] = [{"name": "model:new-model"}, {"name": "reasoning:high"}]
+        github.comments[1].append({"id": 200, "body": "Try again", "user": {"login": "manager"}})
+        github.issue.update(updated_at="2026-12-25T13:00:00Z", comments=2)
+        client.post("/api/v1/polls", headers=AUTH)
+        done = wait_for(lambda: state(client, "review"))
+        args = json.loads(trace.read_text().splitlines()[0])["args"]
+        assert args[args.index("--model") + 1] == "new-model"
+        assert args[args.index("-c") + 1] == 'model_reasoning_effort="high"'
+        page = client.get(f"/jobs/{done['id']}", auth=("admin", MANAGEMENT)).text
+        assert "new-model" in page and "GitHub label" in page and ">high<" in page
+        old = client.get(f"/api/v1/jobs/{failed['id']}", headers=AUTH).json()
+        assert old["execution"]["configuration"] == detail["execution"]["configuration"]
+        assert config_file.read_text() == 'model = "default-model"\n'
