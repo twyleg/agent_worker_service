@@ -292,6 +292,9 @@ is retained across restarts and retries (up to 65,536 characters) and
 replaced when a new request is accepted.
 The worker re-investigates that repository's eligible issues and open pull
 requests, using existing job deduplication and assignment checks.
+Closure checks record HTTP 404 and 410 as an unavailable issue and clear the
+pending check while preserving job history. Temporary closure-check failures
+stay pending for polling to retry and are logged if encountered during reconciliation.
 Requests queue behind active Codex jobs, coalesce per repository, and resume
 after API cooldowns or temporary failures. The dashboard shows progress, pending
 requests, results and errors. The last successful reconciliation is persisted
@@ -361,7 +364,11 @@ resolved configuration and the checkout are specific to each execution.
 notification, inventory and invitation polling retain their schedules and
 share the GitHub client's conditional caches and rate-limit cooldown.
 `Queue.claim` chooses the oldest eligible job in a short SQLite transaction
-and skips repositories with an occupied slot or a reconciliation in progress.
+and skips repositories with an occupied slot, an active reconciliation or
+pending issue or pull request context. Pending closure checks do not hold
+queued jobs. Job History shows the current scheduling reason under the
+queued state, such as a paused worker, an occupied repository or all
+execution slots being occupied.
 Each slot owns one repository by immutable GitHub ID. Issue work, follow-ups
 and reviews from that repository run sequentially through checkout, execution,
 validation, publication and cleanup. An occupied slot also defers that
@@ -665,6 +672,8 @@ management bearer credential (or HTTP Basic with a CSRF header for mutation).
 | GET | /software/refs?source=tags or branches | Public upstream refs and exact commit SHAs |
 | POST | /software/install | Confirm and queue installation of a selected source, ref and SHA |
 | POST | /software/rollback | Confirm and queue activation of the retained installation |
+
+`GET /jobs` includes a `scheduling_reason` string for each queued job.
 
 `GET /status` includes `execution.max_concurrent_jobs`, `active_count`,
 `available_slots` and `active_jobs`. Available slots report unused configured

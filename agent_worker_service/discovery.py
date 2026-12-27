@@ -10,12 +10,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
+from agent_worker_service import github_review
 from agent_worker_service.changes import ignore_change
-
-from . import github_review
-from .context import collect_context, eligible_issue
-from .github_client import RateLimitError
-from .protection import authenticate
+from agent_worker_service.context import collect_context, eligible_issue
+from agent_worker_service.github_client import GitHubHTTPError, RateLimitError
+from agent_worker_service.protection import authenticate
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
 
@@ -217,13 +216,16 @@ class Discovery:
             self.notification_interval,
         )
 
-    def investigate_closure(self, repo: str, number: int) -> None:
+    def investigate_closure(self, repo: str, number: int, log: Callable[[str], None]) -> None:
         try:
             issue = self.github.api(f"repos/{repo}/issues/{number}")
-        except RuntimeError as error:
-            if "HTTP 404" not in str(error):
+        except GitHubHTTPError as error:
+            if error.status not in (404, 410):
                 raise
             # A deleted or inaccessible issue provides no evidence of completion.
+            message = f"Closure investigation #{number}: issue unavailable (HTTP {error.status})"
+            log(message)
+            LOGGER.info("Repository=%s %s", repo, message)
             return
         if issue["state"] != "closed" or issue.get("state_reason") not in (None, "completed"):
             return
@@ -321,16 +323,14 @@ class Discovery:
             if kind == "closure":
                 try:
                     if (repo, number) not in responsibilities:
-                        self.investigate_closure(repo, number)
+                        self.investigate_closure(repo, number, log)
                     with self.queue.db:
                         self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind=?", (repo, number, kind))
                     log(f"Closure investigation #{number} resolved")
                 except RateLimitError:
                     raise
                 except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
-                    log(f"Closure investigation #{number} failed: {error}")
-                    if reconcile:
-                        raise
+                    log(f"Closure investigation #{number} deferred for retry: {error}")
                     # A failed history check must not block work on other issues.
                     LOGGER.warning("Issue=%s#%s closure verification failed; will retry: %s", repo, number, error)
                 continue
@@ -352,7 +352,7 @@ class Discovery:
                         queued += self.investigate_pull(repo, pull, collected)
                     with self.queue.db:
                         self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind=?", (repo, number, kind))
-                if not self.queue.db.execute("SELECT 1 FROM investigations WHERE repo=?", (repo,)).fetchone():
+                if not self.queue.has_blocking_investigations(repo):
                     self.errors.pop(repo, None)
                 log(f"{kind.capitalize()} #{number} resolved: {queued - before_queued} newly queued jobs")
             except RateLimitError:
@@ -454,13 +454,15 @@ class Discovery:
                     for target in self.queue.db.execute("SELECT number FROM investigations WHERE repo=? AND kind='pull'", (repo,)).fetchall():
                         if target[0] not in open_numbers and (repo, "pull", target[0]) not in observed:
                             self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind='pull'", (repo, target[0]))
-            if not self.queue.db.execute("SELECT 1 FROM investigations WHERE repo=?", (repo,)).fetchone():
-                self.errors.pop(repo, None)
             if not self.repository_allowed(repo):
                 raise RuntimeError(f"{repo}: repository is no longer monitored or accessible")
-            if self.queue.db.execute("SELECT 1 FROM investigations WHERE repo=?", (repo,)).fetchone():
+            if self.queue.has_blocking_investigations(repo):
                 raise RuntimeError(self.errors.get(repo, "Pending investigations could not be resolved"))
-            log(f"All pending investigations resolved; {queued} newly queued jobs")
+            self.errors.pop(repo, None)
+            if self.queue.db.execute("SELECT 1 FROM investigations WHERE repo=?", (repo,)).fetchone():
+                log(f"Reconciliation scan complete with closure checks pending; {queued} newly queued jobs")
+            else:
+                log(f"All pending investigations resolved; {queued} newly queued jobs")
             LOGGER.info("Repository reconciliation %s: newly_queued=%s", repo, queued)
             return queued
         except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:

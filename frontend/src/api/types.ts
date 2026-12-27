@@ -125,6 +125,7 @@ export interface Job {
   title: string
   kind: string
   state: string
+  scheduling_reason?: string
   issue_url: string | null
   pull_url: string | null
 }

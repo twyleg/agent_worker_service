@@ -252,7 +252,10 @@ function Activity({ status: s }: { status: Status }) {
 export function Dashboard({ usage }: { usage: UsageResource }) {
   const worker = useResource<Status>('status', 'worker.changed jobs.changed repositories.changed')
   const repositories = useResource<Repository[]>('repositories', 'repositories.changed')
-  const history = useResource<History>('jobs?limit=8', 'jobs.changed')
+  const history = useResource<History>(
+    'jobs?limit=8',
+    'jobs.changed worker.changed repositories.changed configuration.changed',
+  )
   const s = worker.data
   const repos = repositories.data || []
   const errors = [
