@@ -5,18 +5,20 @@ import copy
 from pathlib import Path
 
 import pytest
-from test_github_workflow import FakeGitHub
-from test_service import (  # noqa: F401
+from test_github_workflow import FakeGitHub, git
+from test_service import (
     AUTH,
     REGISTER,
     connect,
-    fake_codex,
-    local_remote,
-    service_paths,
+    state,
     wait_for,
 )
+from test_service import fake_codex as fake_codex  # noqa: PLC0414
+from test_service import local_remote as local_remote  # noqa: PLC0414
+from test_service import service_paths as service_paths  # noqa: PLC0414
 
-from agent_worker_service.config import Identity
+from agent_worker_service import workflow
+from agent_worker_service.config import Identity, Paths
 from agent_worker_service.inventory import Inventory
 from agent_worker_service.redaction import Redactor
 from agent_worker_service.store import Conflict, Store
@@ -250,8 +252,6 @@ def test_periodic_discovery_and_automatic_acceptance(service_paths):
 
 
 def test_access_refresh_revokes_publication_during_codex(service_paths, fake_codex, local_remote):
-    from test_service import state
-
     trace, gate = fake_codex
     account = Account()
     with connect(service_paths, account) as client:
@@ -294,3 +294,235 @@ def test_blacklist_preserves_pending_and_completed_jobs(inventory):
     assert queue.enqueue(dict(context, issue={"number": 2}))
     assert inventory.store.job(job["id"])["state"] == "done"
     queue.db.close()
+
+
+def owner(identifier: object = 42, login: str = "developer", kind: str = "User") -> dict:
+    return {"id": identifier, "login": login, "type": kind}
+
+
+@pytest.mark.parametrize(("repository_owner", "push", "admin", "protected", "ownership", "state", "protection"), [
+    (owner(), True, True, True, "agent", "ready", "enabled"),
+    (owner(login="different-login"), True, True, False, "agent", "ready", "missing"),
+    (owner(), True, True, None, "agent", "ready", "unknown"),
+    (owner(), False, True, True, "agent", "insufficient", "unknown"),
+    (owner(7), True, True, True, "external", "insufficient", "unknown"),
+    (owner(7), True, False, True, "external", "ready", "enabled"),
+    (owner(7), True, False, False, "external", "blocked", "missing"),
+    (owner(7), True, False, None, "external", "blocked", "unknown"),
+    (owner(kind="Organization"), True, True, True, "external", "insufficient", "unknown"),
+    (owner("42"), True, True, True, "unknown", "insufficient", "unknown"),
+    (owner(True), True, False, False, "unknown", "blocked", "missing"),
+    (None, True, True, True, "unknown", "insufficient", "unknown"),
+])
+def test_admission_policy_uses_owner_id_and_account_type(
+    inventory: Inventory, repository_owner: dict | None, push: bool, admin: bool,
+    protected: bool | None, ownership: str, state: str, protection: str,
+) -> None:
+    account = Account()
+    repo = account.repository(1, "developer/project", push=push, admin=admin)
+    repo["owner"] = repository_owner
+    account.records = [repo]
+    account.protected = protected
+    inventory.discover(account)
+    row, = inventory.store.repositories()
+    assert (row["ownership"], row["state"], row["branch_protection"]) == (ownership, state, protection)
+    assert not account.posts
+
+
+def test_agent_owned_repository_still_requires_active_and_accessible_repository(inventory: Inventory) -> None:
+    account = Account()
+    repo = dict(account.repository(1, "developer/project", admin=True), owner=owner())
+    account.records = [repo]
+    for field in ("archived", "disabled"):
+        repo[field] = True
+        inventory.discover(account)
+        assert inventory.store.repositories()[0]["state"] == "blocked"
+        del repo[field]
+    inventory.discover(account)
+    inventory.store.set_monitoring(repo["full_name"], False)
+    row, = inventory.store.repositories()
+    assert not inventory.store.allowed(row["name"], row["generation"])
+    account.records = []
+    inventory.discover(account)
+    assert inventory.store.repositories()[0]["state"] == "inaccessible"
+
+
+def test_owner_change_forces_readmission_even_under_same_name(inventory: Inventory) -> None:
+    account = Account()
+    old = dict(account.repository(1, "owner/project", admin=True), owner=owner())
+    account.records = [old]
+    account.protected = False
+    inventory.discover(account)
+    initial, = inventory.store.repositories()
+    assert initial["state"] == "ready"
+
+    old["owner"] = owner(7, "owner")
+    inventory.discover(account)
+    blocked, = inventory.store.repositories()
+    assert blocked["state"] == "insufficient"
+    assert blocked["generation"] != initial["generation"]
+
+    old["permissions"]["admin"] = False
+    inventory.discover(account)
+    assert inventory.store.repositories()[0]["state"] == "blocked"
+
+    account.protected = True
+    inventory.discover(account)
+    restored, = inventory.store.repositories()
+    assert restored["state"] == "ready"
+    assert restored["github_id"] == initial["github_id"]
+    assert restored["checkout_namespace"] == initial["checkout_namespace"]
+
+
+def test_compliant_transfer_keeps_repository_configuration(inventory: Inventory) -> None:
+    account = Account()
+    account.records = [dict(account.repository(1, "developer/project", admin=True), owner=owner())]
+    inventory.discover(account)
+    before, = inventory.store.repositories()
+    inventory.store.set_unrestricted(1, True)
+
+    account.records = [dict(account.repository(1, "manager/project"), owner=owner(7, "manager"))]
+    inventory.discover(account)
+    after, = inventory.store.repositories()
+    assert after["state"] == "ready"
+    assert after["ownership"] == "external"
+    assert after["branch_protection"] == "enabled"
+    assert after["unrestricted"]
+    assert after["generation"] != before["generation"]
+    assert after["github_id"] == before["github_id"]
+    assert after["checkout_namespace"] == before["checkout_namespace"]
+
+
+@pytest.mark.parametrize("protected", [True, False])
+def test_agent_owned_repositories_publish_a_pull_request(
+    service_paths: Paths, fake_codex: tuple[Path, Path], local_remote: Path, protected: bool,
+) -> None:
+    _, gate = fake_codex
+    account = Account()
+    account.records[0].update(owner=owner(), permissions={"push": True, "admin": True})
+    account.protected = protected
+    rules = copy.deepcopy(account.protection)
+    gate.touch()
+    with connect(service_paths, account) as client:
+        wait_for(lambda: state(client, "review"))
+        assert account.pull["base"] == "main"
+        assert account.pull["head"]["ref"] == "agent-worker/issue-1"
+        assert any(path.endswith("/requested_reviewers") for path, _ in account.posts)
+        assert all("/protection" not in path for path, _ in account.posts)
+        assert account.protection == rules
+
+
+@pytest.mark.parametrize("transfer_at", ["during Codex", "after push"])
+def test_transfer_during_active_job_blocks_remaining_publication(
+    service_paths: Paths, fake_codex: tuple[Path, Path], local_remote: Path,
+    monkeypatch: pytest.MonkeyPatch, transfer_at: str,
+) -> None:
+    trace, gate = fake_codex
+    account = Account()
+    old = dict(account.repository(1, "owner/project", admin=True), owner=owner())
+    new = dict(account.repository(1, "manager/project"), owner=owner(7, "manager"))
+    account.records = [old]
+    account.protected = False
+
+    original_api = account.api
+
+    def redirect(path: str, method: str = "GET", body=None, pages: bool = False):
+        if path == "repos/owner/project" and account.records == [new]:
+            return copy.deepcopy(new)
+        return original_api(path, method, body, pages)
+
+    def transfer() -> None:
+        account.records = [new]
+
+    monkeypatch.setattr(account, "api", redirect)
+    if transfer_at == "after push":
+        original_command = workflow.command
+
+        def command(*args: str, **kwargs) -> str:
+            result = original_command(*args, **kwargs)
+            if args[:2] == ("git", "push"):
+                transfer()
+            return result
+
+        monkeypatch.setattr(workflow, "command", command)
+
+    with connect(service_paths, account) as client:
+        try:
+            wait_for(trace.exists)
+            job = wait_for(lambda: state(client, "running"))
+            before = client.get("/api/v1/repositories", headers=AUTH).json()[0]
+            assert before["ownership"] == "agent"
+            assert before["branch_protection"] == "missing"
+            if transfer_at == "during Codex":
+                transfer()
+        finally:
+            gate.touch()
+        wait_for(lambda: state(client, "failed") or state(client, "cancelled"))
+
+        def moved_repository() -> dict | None:
+            rows = client.get("/api/v1/repositories", headers=AUTH).json()
+            return next((row for row in rows if row["name"] == "manager/project"), None)
+
+        after = wait_for(moved_repository)
+        assert after["state"] == "blocked"
+        assert after["ownership"] == "external"
+        assert after["branch_protection"] == "missing"
+        assert after["github_id"] == before["github_id"]
+        assert after["checkout_namespace"] == before["checkout_namespace"]
+        saved = client.get("/api/v1/jobs", headers=AUTH).json()["items"][0]
+        assert saved["id"] == job["id"]
+        assert saved["repo"] == "manager/project"
+        assert (service_paths.state / "runs" / str(job["id"]) / "codex.log").is_file()
+        assert (service_paths.checkouts / after["checkout_namespace"] / "issue-1" / "feature.txt").is_file()
+        assert len(account.posts) == 1 and account.posts[0][0].endswith("/issues/1/comments")
+        branches = git("branch", "--list", cwd=local_remote)
+        assert ("agent-worker/issue-1" in branches) == (transfer_at == "after push")
+
+
+def test_stale_discovery_cannot_reinstate_revoked_admission(
+    inventory: Inventory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    account = Account()
+    repo = dict(account.repository(1, "developer/project", admin=True), owner=owner())
+    account.records = [repo]
+    inventory.discover(account)
+    initial, = inventory.store.repositories()
+    fetch = inventory.fetch_repositories
+
+    def stale_fetch(github: Account):
+        snapshot = fetch(github)
+        inventory.store.admission(repo["full_name"], initial["generation"], "blocked", "Admission revoked")
+        return snapshot
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inventory, "fetch_repositories", stale_fetch)
+        inventory.discover(account)
+    blocked, = inventory.store.repositories()
+    assert blocked["state"] == "blocked"
+    assert blocked["generation"] != initial["generation"]
+
+    inventory.discover(account)
+    assert inventory.store.allowed(blocked["name"], blocked["generation"])
+
+
+def test_branch_list_failure_does_not_block_agent_owned_repositories(
+    inventory: Inventory, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    account = Account()
+    account.records = [
+        dict(account.repository(1, "developer/project", admin=True), owner=owner()),
+        dict(account.repository(2, "manager/project"), owner=owner(7, "manager")),
+    ]
+
+    def unavailable(path: str) -> list:
+        assert path.endswith("/branches")
+        raise RuntimeError("Branch listing unavailable")
+
+    monkeypatch.setattr(account, "items", unavailable)
+    inventory.discover(account)
+    own, external = inventory.store.repositories()
+    assert own["state"] == "ready"
+    assert own["branch_protection"] == "unknown"
+    assert external["state"] == "blocked"
+    assert external["branch_protection"] == "unknown"
+    assert "Branch protection is required" in external["error"]

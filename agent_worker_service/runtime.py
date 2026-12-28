@@ -348,7 +348,9 @@ class Runtime:
 
     def admission_failed(self, repo: str, state: str, error: str) -> None:
         with self.change_authorization():
-            self.store.admission(repo, self.generations.get(repo), state, self.redactor.text(error))
+            changed = self.store.admission(repo, self.generations.get(repo), state, self.redactor.text(error))
+        if changed:
+            self.request_repository_refresh()
         self.wake.set()
 
     def unrestricted(self, repo: str) -> bool:
@@ -360,18 +362,12 @@ class Runtime:
             yield
 
     @contextlib.contextmanager
-    def guard(self, repo: str, *, allowed: Callable[[str], bool] | None = None,
-              repository_id: int | None = None) -> Iterator[None]:
+    def guard(self, repo: str, *, allowed: Callable[[str], bool] | None = None) -> Iterator[None]:
         # Concurrent publishers share the gate. Revocation waits for writes
         # already underway and rechecks apply to every subsequent mutation.
         with self.publication_gate.publish():
             if not (allowed or self.allowed)(repo):
                 raise RepositoryRemoved(repo)
-            expected = repository_id if repository_id is not None else self.store.repository_identity(repo)
-            if expected is not None:
-                metadata = self.github.api(f"repos/{repo}")
-                if metadata.get("id") != expected:
-                    raise RepositoryRemoved(repo)
             yield
 
     def publish_schedule(self, worker: DiscoveryWorker) -> None:
@@ -505,7 +501,9 @@ class Runtime:
 
         def admission_failed(name: str, state: str, error: str) -> None:
             with self.change_authorization():
-                self.store.admission(name, generation, state, self.redactor.text(error))
+                changed = self.store.admission(name, generation, state, self.redactor.text(error))
+            if changed:
+                self.request_repository_refresh()
             self.wake.set()
 
         @contextlib.contextmanager
@@ -516,9 +514,8 @@ class Runtime:
                 return (allowed(repo) and queue.state(job["id"]) in states
                         and (not slot.progress.get("unrestricted") or unrestricted(repo)))
 
-            with self.context_guard((name, job["kind"], job["issue"])), self.guard(
-                name, allowed=publishable, repository_id=job["github_id"],
-            ):
+            resource = (name, job["kind"], job["issue"])
+            with self.context_guard(resource), self.guard(name, allowed=publishable):
                 yield
 
         try:

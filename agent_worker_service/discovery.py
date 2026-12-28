@@ -14,7 +14,6 @@ from agent_worker_service import github_review
 from agent_worker_service.changes import ignore_change
 from agent_worker_service.context import collect_context, eligible_issue
 from agent_worker_service.github_client import GitHubHTTPError, RateLimitError
-from agent_worker_service.protection import authenticate
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
 
@@ -231,9 +230,7 @@ class Discovery:
             return
         # Only the current turn reflects the issue's disposition. Earlier
         # cancelled or superseded turns remain part of the execution history.
-        with self.context_guard((repo, "issue", number)), self.mutation_guard(repo):
-            if not self.repository_allowed(repo):
-                return
+        with self.context_guard((repo, "issue", number)), self.authorized_repository_operation(repo):
             job = self.queue.db.execute(
                 "SELECT * FROM jobs WHERE repo=? AND issue=? AND kind='issue' ORDER BY id DESC LIMIT 1",
                 (repo, number),
@@ -531,9 +528,7 @@ class Discovery:
             LOGGER.warning(
                 "No eligible repositories in the current inventory"
             )
-        if not self.authenticated:
-            authenticate(self.github, self.config)
-            self.authenticated = True
+        self.authenticated_agent()
         self.publish_status()
         requests = getattr(self.github, "discovery_requests", 0)
         conditional = getattr(self.github, "not_modified", 0)

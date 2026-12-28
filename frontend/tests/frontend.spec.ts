@@ -210,6 +210,52 @@ test('inventory filters, reconciliation and monitoring survive refresh', async (
   expect(writes.at(-1)).toEqual({ path: 'repository-identities/7/monitoring', body: { enabled: false } })
 })
 
+test('repository details update ownership and admission after a transfer', async ({ page }) => {
+  const { state, send } = await service(page)
+  Object.assign(state.repo, {
+    name: 'bot/project',
+    owner_login: 'bot',
+    permissions: { push: true, admin: true },
+    ownership: 'agent',
+    branch_protection: 'missing',
+  })
+  await page.goto('/repositories')
+  await expect(page.getByText('Agent-owned', { exact: true })).toBeVisible()
+  await page.getByLabel('Details for bot/project').click()
+  const details = page.locator('#details-7')
+  await expect(details.getByText('Administrator (administrator privileges allowed)')).toBeVisible()
+  await expect(details.getByText('Not required (agent-owned repository)')).toBeVisible()
+  await expect(details.getByText('Missing', { exact: true })).toBeVisible()
+  await expect(details.getByText('Ready', { exact: true })).toBeVisible()
+
+  Object.assign(state.repo, {
+    name: 'manager/project',
+    owner_login: 'manager',
+    permissions: { push: true, admin: false },
+    ownership: 'external',
+    state: 'blocked',
+    error: 'Branch protection is required for externally owned repositories.',
+  })
+  send('repositories.changed')
+  await expect(details.getByText('External', { exact: true })).toBeVisible()
+  await expect(details.getByText('manager', { exact: true })).toBeVisible()
+  await expect(details.getByText('Write', { exact: true })).toBeVisible()
+  await expect(details.getByText('Missing', { exact: true })).toBeVisible()
+  await expect(details.getByText('Blocked', { exact: true })).toBeVisible()
+  await expect(
+    details.getByText('Branch protection is required for externally owned repositories.'),
+  ).toBeVisible()
+  await expect(page.getByText('Agent-owned', { exact: true })).toHaveCount(0)
+
+  state.repo.branch_protection = 'unknown'
+  send('repositories.changed')
+  await expect(details.getByText('Unknown', { exact: true })).toBeVisible()
+  Object.assign(state.repo, { branch_protection: 'enabled', state: 'ready', error: '' })
+  send('repositories.changed')
+  await expect(details.getByText('Enabled', { exact: true })).toBeVisible()
+  await expect(details.getByText('Ready', { exact: true })).toBeVisible()
+})
+
 test('repository dropdown filters combine selections and preserve bookmarked filters', async ({
   page,
 }) => {

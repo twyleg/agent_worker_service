@@ -59,6 +59,14 @@ For visual comparisons see [the migration screenshots](../docs/frontend/README.m
   Settings track a draft and its original desired values separately from the
   latest configuration. Save sends only changed fields. A changed baseline
   blocks saving until the operator reloads or discards edits.
+- Repository rows use the immutable GitHub repository ID, so expanded details
+  survive a transfer. The service supplies ownership, observed protection and
+  admission status. The React view shows the administrator and protection
+  exceptions for a verified personal owner. The observed protection can be
+  enabled, missing or unknown independently of the exemption.
+  `repositories.changed` refreshes these details after admission or ownership
+  changes. Reconciliation and publication use the same machine-side policy as
+  inventory discovery. Trusted CLI verification checks the external policy.
 - `src/components/` holds shared controls and the bounded incremental log
   viewer. Log data is appended as text using the server cursor. The viewer
   preserves the scroll position while older output is being inspected.

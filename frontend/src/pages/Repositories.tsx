@@ -32,6 +32,53 @@ function permissionsFor(repo: Repository): string[] {
   return permissions.length ? permissions : ['None']
 }
 
+const protectionLabels = { enabled: 'Enabled', missing: 'Missing', unknown: 'Unknown' }
+
+function RepositoryAdmission({ repo }: { repo: Repository }) {
+  const agentOwned = repo.ownership === 'agent'
+  const ownership = agentOwned ? 'Agent-owned' : repo.ownership === 'external' ? 'External' : 'Unknown'
+  const protection = protectionLabels[repo.branch_protection] ?? 'Unknown'
+  const permissions = repo.permissions?.admin
+    ? 'Administrator'
+    : repo.permissions?.push
+      ? 'Write'
+      : permissionsFor(repo).join(', ')
+  const admission = repo.blacklisted
+    ? 'Monitoring disabled'
+    : repo.state === 'ready'
+      ? 'Ready'
+      : 'Blocked'
+  return (
+    <dl>
+      <dt>Ownership</dt>
+      <dd>{ownership}</dd>
+      <dt>Owner</dt>
+      <dd>{repo.owner_login || 'Unknown'}</dd>
+      <dt>Permissions</dt>
+      <dd>
+        {permissions}
+        {agentOwned && ' (administrator privileges allowed)'}
+      </dd>
+      <dt>Branch protection</dt>
+      <dd>{agentOwned ? 'Not required (agent-owned repository)' : protection}</dd>
+      {agentOwned && (
+        <>
+          <dt>Observed branch protection</dt>
+          <dd>{protection}</dd>
+        </>
+      )}
+      <dt>Admission</dt>
+      <dd>{admission}</dd>
+      {repo.error && (
+        <>
+          <dt>Reason</dt>
+          <dd>{repo.error}</dd>
+        </>
+      )}
+    </dl>
+  )
+}
+
 function monitoringStates(repo: Repository): string[] {
   if (repo.state === 'ready') return [repo.blacklisted ? 'blacklisted' : 'monitored']
   return repo.blacklisted ? [repo.state, 'blacklisted'] : [repo.state]
@@ -199,6 +246,9 @@ function Row({
           ) : (
             <a href={'https://github.com/' + repo.name}>{repo.name}</a>
           )}
+          {repo.ownership === 'agent' && (
+            <span className="badge text-bg-secondary ms-2">Agent-owned</span>
+          )}
         </td>
         <td>{values[1]}</td>
         <td>{values[2]}</td>
@@ -214,15 +264,10 @@ function Row({
             <>
               <div className="row small">
                 <div className="col-6">
+                  <RepositoryAdmission repo={repo} />
                   <dl>
                     <dt>Last seen</dt>
                     <dd>{values[6]}</dd>
-                    {repo.error && (
-                      <>
-                        <dt>Monitoring error</dt>
-                        <dd>{repo.error}</dd>
-                      </>
-                    )}
                     <dt>Last successful reconciliation</dt>
                     <dd>{values[7]}</dd>
                   </dl>

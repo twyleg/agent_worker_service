@@ -71,7 +71,10 @@ export async function service(page: Page) {
     github_id: 7,
     blacklisted: 0,
     state: 'ready',
-    permissions: { push: true },
+    permissions: { push: true, admin: false },
+    owner_login: 'example',
+    ownership: 'external',
+    branch_protection: 'enabled',
     reconciliation_status: 'never',
     reconciliation_log: '',
   }
