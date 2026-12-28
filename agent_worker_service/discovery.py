@@ -368,12 +368,12 @@ class Discovery:
                     new_jobs, _ = self.collect_pull(repo, number, collected)
                     queued += new_jobs
                 if not self.queue.has_blocking_investigations(repo):
-                    self.errors.pop(repo, None)
+                    self.clear_error(repo)
                 log(f"{kind.capitalize()} #{number} resolved: {queued - before_queued} newly queued jobs")
             except RateLimitError:
                 raise
             except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
-                self.errors[repo] = str(error)
+                self.record_error(repo, str(error))
                 log(f"{kind.capitalize()} #{number} investigation failed: {error}")
                 LOGGER.error("Repository=%s %s=%s investigation failed: %s", repo, kind, number, error)
                 if reconcile and isinstance(error, OSError):
@@ -467,7 +467,7 @@ class Discovery:
                 raise RuntimeError(f"{repo}: repository is no longer monitored or accessible")
             if self.queue.has_blocking_investigations(repo):
                 raise RuntimeError(self.errors.get(repo, "Pending investigations could not be resolved"))
-            self.errors.pop(repo, None)
+            self.clear_error(repo)
             if self.queue.db.execute("SELECT 1 FROM investigations WHERE repo=?", (repo,)).fetchone():
                 log(f"Reconciliation scan complete with closure checks pending; {queued} newly queued jobs")
             else:
@@ -476,7 +476,7 @@ class Discovery:
             return queued
         except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
             if not isinstance(error, RateLimitError):
-                self.errors[repo] = str(error)
+                self.record_error(repo, str(error))
                 if repo in self.verification_blockers:
                     LOGGER.error("Repository=%s reconciliation poll failed; work blocked: %s", repo, error)
                 else:
@@ -536,20 +536,20 @@ class Discovery:
             self.next_responsibility = started + self.config["interval"]
             try:
                 self.discover_responsibilities()
-                self.errors.pop("responsibility", None)
+                self.clear_error("responsibility")
             except RateLimitError:
                 raise
             except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
-                self.errors["responsibility"] = str(error)
+                self.record_error("responsibility", str(error))
                 LOGGER.error("Responsibility discovery failed: %s", error)
         if time.time() >= self.notification_polled_at + self.notification_interval:
             try:
                 self.discover_notifications()
-                self.errors.pop("notifications", None)
+                self.clear_error("notifications")
             except RateLimitError:
                 raise
             except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
-                self.errors["notifications"] = str(error)
+                self.record_error("notifications", str(error))
                 LOGGER.error("Notification discovery failed: %s", error)
         collected: dict[tuple[str, int], bool] = {}
         checked: set[str] = set()

@@ -74,6 +74,7 @@ class Store:
                     ("branch_protection", "TEXT NOT NULL DEFAULT 'unknown'"),
                     ("original_name", "TEXT"), ("original_url_name", "TEXT"),
                     ("last_name", "TEXT"), ("checkout_namespace", "TEXT"),
+                    ("error_recorded_at", "REAL"),
                     ("unrestricted", "INTEGER NOT NULL DEFAULT 0"),
                     ("last_reconciliation", "REAL"),
                     ("reconciliation_status", "TEXT NOT NULL DEFAULT 'never'"),
@@ -97,6 +98,21 @@ class Store:
                     del runtime["reconciliation_interval"]
                     validated = RuntimeSettings.model_validate(runtime)
                     queue.db.execute("UPDATE service_settings SET runtime=?", (self.runtime_json(validated),))
+            queue.db.executescript("""
+                CREATE TRIGGER IF NOT EXISTS repository_error_created AFTER INSERT ON repositories
+                    WHEN NEW.error != ''
+                    BEGIN
+                        UPDATE repositories SET error_recorded_at=(julianday('now') - 2440587.5) * 86400
+                        WHERE name=NEW.name;
+                    END;
+                CREATE TRIGGER IF NOT EXISTS repository_error_changed AFTER UPDATE OF error ON repositories
+                    WHEN NEW.error != OLD.error
+                    BEGIN
+                        UPDATE repositories SET error_recorded_at=
+                            CASE WHEN NEW.error != '' THEN (julianday('now') - 2440587.5) * 86400 END
+                        WHERE name=NEW.name;
+                    END;
+            """)
         finally:
             queue.db.close()
         path.chmod(0o600)
@@ -407,7 +423,11 @@ class Store:
     def recent_errors(self) -> list[dict]:
         with self.connection() as db:
             return [dict(row) for row in db.execute(
-                "SELECT id, repo, issue, error FROM jobs WHERE state='failed' ORDER BY id DESC LIMIT 10"
+                "SELECT jobs.id, jobs.repo, jobs.issue, jobs.error, event.id AS event_id, event.recorded_at "
+                "FROM jobs LEFT JOIN job_events AS event ON event.id = ("
+                "    SELECT id FROM job_events WHERE job_id=jobs.id ORDER BY id DESC LIMIT 1"
+                ") AND event.state='failed' "
+                "WHERE jobs.state='failed' ORDER BY jobs.id DESC LIMIT 10"
             )]
 
     retry_condition = """state='failed'

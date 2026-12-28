@@ -467,6 +467,52 @@ def test_authentication_validation_csrf_and_assets(service_paths, monkeypatch):
             assert all(secret not in response.text for secret in (MANAGEMENT, REGISTRATION, MACHINE))
 
 
+def test_recent_error_timestamps(service_paths: Paths) -> None:
+    github = FakeGitHub()
+    github.issue["assignees"] = []
+    with connect(service_paths, github) as client:
+        runtime = client.app.state.runtime
+        store = runtime.store
+        with store.connection() as db:
+            db.execute(
+                "INSERT INTO jobs(id, repo, issue, fingerprint, context, state, error) "
+                "VALUES (99, 'example/project', 1, 'test', '{}', 'failed', 'Codex failed')"
+            )
+            db.execute(
+                "INSERT INTO repositories(name, generation, state, error, approved_at) "
+                "VALUES ('example/project', 'test', 'inaccessible', 'Access denied', 1)"
+            )
+        runtime.record_access_error("test scope", RuntimeError(MACHINE))
+        status = client.get("/api/v1/status", headers=AUTH).json()
+        first = status["recent_errors"][0]
+        assert first["id"] == 99
+        assert first["error"] == "Codex failed"
+        assert 0 < first["recorded_at"] <= time.time()
+        assert status["errors"]["test scope"] == "[redacted]"
+        assert 0 < status["error_timestamps"]["test scope"] <= time.time()
+
+        def repository_error_time() -> float | None:
+            repos = client.get("/api/v1/repositories", headers=AUTH).json()
+            return next(repo["error_recorded_at"] for repo in repos if repo["name"] == "example/project")
+
+        repository_timestamp = repository_error_time()
+        assert repository_timestamp is not None
+        assert 0 < repository_timestamp <= time.time()
+        with store.connection() as db:
+            db.execute("UPDATE repositories SET error='Access denied' WHERE name='example/project'")
+            db.execute("UPDATE jobs SET state='queued', error='' WHERE id=99")
+            db.execute("UPDATE jobs SET state='failed', error='Codex failed' WHERE id=99")
+        runtime.record_access_error("test scope", RuntimeError(MACHINE))
+        refreshed = client.get("/api/v1/status", headers=AUTH).json()
+        assert refreshed["recent_errors"][0]["event_id"] > first["event_id"]
+        assert refreshed["error_timestamps"]["test scope"] == status["error_timestamps"]["test scope"]
+        assert repository_error_time() == repository_timestamp
+
+        with store.connection() as db:
+            db.execute("UPDATE repositories SET error='' WHERE name='example/project'")
+        assert repository_error_time() is None
+
+
 def test_browser_monitoring_controls(service_paths: Paths) -> None:
     github = FakeGitHub()
     github.issue["assignees"] = []

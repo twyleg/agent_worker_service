@@ -33,6 +33,7 @@ export interface Repository extends ResultInfo {
   name_reused: boolean
   state: string
   error: string
+  error_recorded_at: number | null
   visibility: string | null
   permissions: Record<string, boolean> | null
   ownership: 'agent' | 'external' | 'unknown'
@@ -76,7 +77,8 @@ export interface Status {
   }
   queue: Record<string, number>
   errors: Record<string, string>
-  recent_errors: { id: number; error: string }[]
+  error_timestamps: Record<string, number | null>
+  recent_errors: { id: number; error: string; event_id: number | null; recorded_at: number | null }[]
   heartbeat: number | null
   last_poll: number | null
   next_poll: number | null
