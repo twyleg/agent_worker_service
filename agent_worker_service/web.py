@@ -271,9 +271,19 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         return service.redactor.value(value)
 
     def repositories():
+        pending = service.store.investigations()
+        errors = {}
+        worker = service.worker
+        if worker:
+            with worker.snapshot_lock:
+                errors = worker.investigation_snapshot
         items = []
         for record in service.store.repositories():
             item = {key: value for key, value in record.items() if key != "generation"}
+            item["investigations"] = pending.get(record["name"], [])
+            for investigation in item["investigations"]:
+                key = (record["name"], investigation["kind"], investigation["number"])
+                investigation["error"] = errors.get(key)
             item["name_reused"] = item["name"].startswith("@")
             item["name"] = item["last_name"] or item["name"]
             item["permissions"] = json.loads(item["permissions"]) if item["permissions"] else None
@@ -452,8 +462,8 @@ def create_app(paths: Paths | None = None, *, runtime: Runtime | None = None) ->
         return configuration()
 
     @api.post("/repository-identities/{identifier}/reconciliation", status_code=202, dependencies=[Depends(mutation)])
-    def reconcile_repository(identifier: int) -> dict:
-        service.request_reconciliation(identifier)
+    def reconcile_repository(identifier: int, reset: bool = False) -> dict:
+        service.request_reconciliation(identifier, reset=reset)
         return {"status": "queued"}
 
     @api.post("/polls", status_code=202, dependencies=[Depends(mutation)])

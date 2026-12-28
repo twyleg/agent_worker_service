@@ -243,6 +243,66 @@ test('inventory filters, reconciliation and monitoring survive refresh', async (
   expect(writes.at(-1)).toEqual({ path: 'repository-identities/7/monitoring', body: { enabled: false } })
 })
 
+test('repository recovery confirms the reset and shows live progress and blockers', async ({ page }) => {
+  const { state, send, writes } = await service(page)
+  await page.setViewportSize({ width: 390, height: 844 })
+  state.repo.investigations = [
+    { kind: 'pull', number: 8, blocking: true, error: 'Could not verify review history' },
+    { kind: 'closure', number: 9, blocking: false, error: null },
+  ]
+  await page.goto('/repositories')
+  await page.getByLabel('Details for example/project').click()
+  await expect(page.getByText('Pending investigations (2)')).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Pull request #8' })).toHaveAttribute(
+    'href',
+    'https://github.com/example/project/pull/8',
+  )
+  await expect(page.getByRole('link', { name: 'Issue #9' })).toHaveAttribute(
+    'href',
+    'https://github.com/example/project/issues/9',
+  )
+  await expect(page.getByText('Blocks jobs for this resource')).toBeVisible()
+  await expect(page.getByText('Does not block execution')).toBeVisible()
+  await expect(page.getByText('Could not verify review history')).toBeVisible()
+  const reset = page.getByRole('button', { name: 'Reset and reconcile', exact: true })
+  await reset.click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('cached discovery information will be cleared')
+  await expect(dialog).toContainText(
+    'Job history, execution results, Codex sessions and local checkouts will be preserved',
+  )
+  await expect(dialog).toContainText('Active jobs will finish before the reset')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  expect(writes).toHaveLength(0)
+  await reset.click()
+  await dialog.getByRole('button', { name: 'Confirm reset' }).click()
+  await expect(dialog).toBeHidden()
+  expect(writes.at(-1)?.path).toBe('repository-identities/7/reconciliation?reset=true')
+  state.repo.recovery_status = 'waiting'
+  state.repo.reconciliation_status = 'queued'
+  send('repositories.changed')
+  await expect(page.getByText('Waiting for active jobs')).toBeVisible()
+  await expect(reset).toBeDisabled()
+  state.repo.recovery_status = 'reconciling'
+  state.repo.reconciliation_status = 'running'
+  state.repo.investigations = []
+  send('repositories.changed')
+  await expect(page.getByText('Pending investigations (0)')).toBeVisible()
+  await expect(page.getByRole('progressbar')).toBeVisible()
+  state.repo.recovery_status = 'failed'
+  state.repo.reconciliation_status = 'failed'
+  state.repo.reconciliation_error = 'Repository admission changed'
+  send('repositories.changed')
+  await expect(page.getByText('Recovery failed')).toBeVisible()
+  await expect(page.getByText('Repository admission changed')).toBeVisible()
+  await expect(reset).toBeEnabled()
+  await expect(page.getByRole('button', { name: 'Reconcile', exact: true })).toBeDisabled()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  state.job.scheduling_reason = 'Waiting for repository discovery recovery'
+  await page.goto('/jobs')
+  await expect(page.getByText('Waiting for repository discovery recovery')).toBeVisible()
+})
+
 test('repository details update ownership and admission after a transfer', async ({ page }) => {
   const { state, send } = await service(page)
   Object.assign(state.repo, {

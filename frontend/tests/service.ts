@@ -5,6 +5,8 @@ import type {
   ActiveExecution,
   ChangeSet,
   ExecutionAttempt,
+  Investigation,
+  RecoveryStatus,
   ResourceUsage,
   Status,
   StorageUsage,
@@ -81,6 +83,9 @@ export async function service(page: Page) {
     branch_protection: 'enabled',
     reconciliation_status: 'never',
     reconciliation_log: '',
+    reconciliation_error: '',
+    recovery_status: null as RecoveryStatus | null,
+    investigations: [] as Investigation[],
   }
   const job = {
     id: 1,
@@ -149,7 +154,7 @@ export async function service(page: Page) {
     if (req.method() !== 'GET') {
       expect(req.headers()['x-csrf-token']).toBe('current-token')
       const body = req.postDataJSON()
-      writes.push({ path, body })
+      writes.push({ path: path + url.search, body })
       if (path === 'worker') {
         status.paused = body.paused && status.execution.active_count === 0
         status.pause_pending = body.paused && status.execution.active_count > 0

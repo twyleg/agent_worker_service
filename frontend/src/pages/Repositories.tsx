@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { write } from '../api/client'
 import { useResource, invalidate } from '../api/live'
-import type { Repository, Status, Config } from '../api/types'
+import type { Repository, Status, Config, RecoveryStatus } from '../api/types'
 import { Action, Elapsed, Feedback, Heading, stamp, State, useAction } from '../components/Common'
 
 const headings = [
@@ -33,6 +33,14 @@ function permissionsFor(repo: Repository): string[] {
 }
 
 const protectionLabels = { enabled: 'Enabled', missing: 'Missing', unknown: 'Unknown' }
+const recoveryLabels: Record<RecoveryStatus, string> = {
+  requested: 'Reset requested',
+  waiting: 'Waiting for active jobs',
+  resetting: 'Resetting discovery state',
+  reconciling: 'Reconciling repository',
+  completed: 'Recovery completed',
+  failed: 'Recovery failed',
+}
 
 function RepositoryAdmission({ repo }: { repo: Repository }) {
   const agentOwned = repo.ownership === 'agent'
@@ -210,6 +218,108 @@ function ReconciliationLog({ text }: { text: string }) {
     </>
   )
 }
+function Investigations({ repo }: { repo: Repository }) {
+  const pending = repo.investigations ?? []
+  return (
+    <section className="small text-break">
+      <h3 className="h6">Pending investigations ({pending.length})</h3>
+      {pending.length > 0 && (
+        <ul className="mb-3">
+          {pending.map(({ kind, number, blocking, error }) => {
+            const resource = kind === 'pull' ? 'Pull request' : 'Issue'
+            const url = `https://github.com/${repo.name}/${kind === 'pull' ? 'pull' : 'issues'}/${number}`
+            return (
+              <li key={kind + '-' + number}>
+                {repo.name_reused ? (
+                  `${resource} #${number}`
+                ) : (
+                  <a href={url}>
+                    {resource} #{number}
+                  </a>
+                )}
+                {' · '}
+                {kind === 'closure'
+                  ? 'Closure check'
+                  : kind === 'pull'
+                    ? 'Pull request context'
+                    : 'Issue context'}
+                {' · '}
+                {blocking ? 'Blocks jobs for this resource' : 'Does not block execution'}
+                {error && <div className="text-danger-emphasis">{error}</div>}
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </section>
+  )
+}
+
+function ReconciliationActions({ repo, busy }: { repo: Repository; busy: boolean }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const recovery = repo.recovery_status
+  const recovering = !!recovery && recovery !== 'completed' && recovery !== 'failed'
+  const path = 'repository-identities/' + repo.github_id + '/reconciliation'
+  return (
+    <>
+      <div className="d-flex flex-wrap gap-2">
+        <Action
+          path={path}
+          topic="repositories.changed"
+          disabled={busy || recovering || recovery === 'failed'}
+        >
+          Reconcile
+        </Action>
+        <button
+          className="btn btn-outline-danger"
+          disabled={recovering}
+          onClick={() => dialog.current?.showModal()}
+        >
+          Reset and reconcile
+        </button>
+      </div>
+      <p className="text-body-secondary mt-2">
+        Reconcile synchronizes discovery state with GitHub. Reset and reconcile clears cached discovery
+        state first.
+      </p>
+      <dialog
+        ref={dialog}
+        className="bg-body text-body border rounded shadow p-3"
+        style={{ maxWidth: 'min(36rem, 95vw)' }}
+        aria-labelledby={`reset-${repo.github_id}`}
+      >
+        <h3 id={`reset-${repo.github_id}`} className="h5">
+          Reset discovery for {repo.name}?
+        </h3>
+        <p>
+          Pending investigations and cached discovery information will be cleared and discovery state
+          will be rebuilt from GitHub.
+        </p>
+        <p>Job history, execution results, Codex sessions and local checkouts will be preserved.</p>
+        <p>
+          Active jobs will finish before the reset. New jobs for this repository will be blocked until
+          recovery succeeds.
+        </p>
+        <div className="d-flex flex-wrap gap-2">
+          <form method="dialog">
+            <button type="submit" className="btn btn-secondary" autoFocus>
+              Cancel
+            </button>
+          </form>
+          <Action
+            path={path + '?reset=true'}
+            topic="repositories.changed"
+            disabled={recovering}
+            onSuccess={() => dialog.current?.close()}
+          >
+            Confirm reset
+          </Action>
+        </div>
+      </dialog>
+    </>
+  )
+}
+
 function Row({
   repo,
   worker,
@@ -227,6 +337,7 @@ function Row({
   const queued = repo.reconciliation_status === 'queued'
   const operation = worker?.reconciliation_repository === repo.name && worker.reconciliation_operation
   const error = repo.reconciliation_error || repo.reconciliation_result_error
+  const recovery = repo.recovery_status
   const detailsId = 'details-' + (repo.github_id || repo.name)
   return (
     <>
@@ -262,8 +373,8 @@ function Row({
         <td colSpan={6} className="p-3 bg-body-tertiary">
           {expanded && (
             <>
-              <div className="row small">
-                <div className="col-6">
+              <div className="row small text-break">
+                <div className="col-12 col-sm-6">
                   <RepositoryAdmission repo={repo} />
                   <dl>
                     <dt>Last seen</dt>
@@ -272,7 +383,7 @@ function Row({
                     <dd>{values[7]}</dd>
                   </dl>
                 </div>
-                <div className="col-6">
+                <div className="col-12 col-sm-6">
                   <dl>
                     <dt>Reconciliation status</dt>
                     <dd>
@@ -286,6 +397,12 @@ function Row({
                           ? 'Waiting for worker'
                           : '—'}
                     </dd>
+                    {recovery && (
+                      <>
+                        <dt>Discovery recovery</dt>
+                        <dd role="status">{recoveryLabels[recovery]}</dd>
+                      </>
+                    )}
                     <dt>Elapsed</dt>
                     <dd>
                       {running ? (
@@ -314,16 +431,11 @@ function Row({
                   </dl>
                   {running && <progress aria-label={'Reconciliation in progress for ' + repo.name} />}
                   {!!repo.github_id && repo.state === 'ready' && !repo.blacklisted && (
-                    <Action
-                      path={'repository-identities/' + repo.github_id + '/reconciliation'}
-                      topic="repositories.changed"
-                      disabled={running || queued}
-                    >
-                      Reconcile
-                    </Action>
+                    <ReconciliationActions repo={repo} busy={running || queued} />
                   )}
                 </div>
               </div>
+              <Investigations repo={repo} />
               {repo.reconciliation_log && <ReconciliationLog text={repo.reconciliation_log} />}
             </>
           )}

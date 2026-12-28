@@ -37,29 +37,48 @@ def publication(job: Any, state: str = "waiting", *, identifier: int = 100, crea
     }
 
 
-@pytest.mark.parametrize("state", ["waiting", "review", "done", "recovered", "legacy_review"])
-def test_fresh_instance_restores_published_state(environment: Any, tmp_path: Path, state: str, caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("state", ["waiting", "review", "done", "failed", "recovered", "legacy_review", "legacy_renamed_review"])
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_fresh_instance_restores_published_state(
+    environment: Any, tmp_path: Path, state: str, rebuild: bool, caplog: pytest.LogCaptureFixture,  # noqa: F811
+) -> None:
     github, old, old_queue = environment
-    if state in ("review", "legacy_review"):
+    legacy_review = state in ("legacy_review", "legacy_renamed_review")
+    if state == "review" or legacy_review:
         github.pull = dict(workflow_pull(), html_url="https://github.com/owner/project/pull/2", assignees=[{"login": "developer"}])
+    repository_identity = {}
+    if state == "legacy_renamed_review":
+        repository_identity = {"repository_ids": {REPO: 1}, "repository_aliases": {1: ["previous/project"]}}
+        old.config.update(repository_identity)
     old.poll()
     job = old_queue.next()
     comment = publication(job, state, job_id=337)
-    if state in ("recovered", "legacy_review"):
-        text = f"Ready for review: {github.pull['html_url']}\n\nImplementation" if state == "legacy_review" else "Ambiguous response"
+    if legacy_review or state == "recovered":
+        text = "Ambiguous response"
+        if legacy_review:
+            url = github.pull["html_url"]
+            if state == "legacy_renamed_review":
+                url = url.replace(REPO, "previous/project")
+            text = f"Ready for review: {url}\n\nImplementation"
         comment["body"] = f"{text}\n\n<!-- agent-worker:337:{job['fingerprint']} -->"
     github.comments[1].append(comment)
     db = tmp_path / "fresh.sqlite3"
-    expected = "review" if state == "legacy_review" else state
-    with caplog.at_level("INFO", logger=workflow.LOGGER.name):
-        with instance(github, db) as (worker, queue):
+    expected = "review" if legacy_review else state
+    version = 1 if legacy_review or state == "recovered" else 2
+    with caplog.at_level("INFO", logger=workflow.LOGGER.name), instance(github, db) as (worker, queue):
+        worker.config.update(repository_identity)
+        if rebuild:
+            worker.reconcile(REPO, rebuild=True)
+        else:
             worker.poll()
-            assert queue.next() is None
-            assert queue.summary() == [{"id": 1, "repo": REPO, "issue": 1, "state": expected, "error": "", "kind": "issue"}]
-            assert f"marker_version={1 if state in ('recovered', 'legacy_review') else 2} state={expected}" in caplog.text
-            reconcile_poll(worker)
-            assert queue.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
+        assert queue.next() is None
+        error = "Invalid job configuration" if state == "failed" else ""
+        assert queue.summary() == [{"id": 1, "repo": REPO, "issue": 1, "state": expected, "error": error, "kind": "issue"}]
+        assert f"marker_version={version} state={expected}" in caplog.text
+        reconcile_poll(worker)
+        assert queue.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
     with instance(github, db) as (worker, queue):
+        worker.config.update(repository_identity)
         reconcile_poll(worker)
         assert queue.summary()[0]["state"] == expected
         assert queue.next() is None

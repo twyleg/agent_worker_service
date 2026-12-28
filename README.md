@@ -322,6 +322,40 @@ pending requests, results and errors. The last successful reconciliation is pers
 per GitHub repository identity. Requests for blacklisted or inaccessible
 repositories cannot be started. Clear **Enable monitoring** to cancel a pending request.
 
+Use **Reset and reconcile** in the same expanded row when an obsolete
+investigation or stale discovery state needs to be discarded. The row lists
+pending investigations, their GitHub resources, which jobs they can block and
+any investigation errors observed by the current worker. Closure checks remain
+non-blocking. The confirmation explains that the worker stops claiming jobs
+for this repository and waits for all its active jobs to finish. Other
+repositories continue to schedule work.
+
+The reset clears the selected repository's responsibilities, observations,
+issue-to-PR associations, pending investigations and in-memory discovery
+errors and verification blockers. It preserves repository registration,
+admission and execution settings, fingerprint identities and aliases, job
+history, queued jobs, results, logs, usage, Codex sessions, publication
+recovery metadata and Git checkouts. Global GitHub notification cursors,
+notification history and API rate-limit state remain in place.
+Checkout garbage collection defers deleting data from repositories awaiting
+recovery.
+
+The worker verifies admission and rebuilds assignments, issue contexts and
+open PR state from GitHub using the existing reconciliation scan. Queued
+jobs are reevaluated for eligibility. Published fingerprints recover matching
+job states and prevent repeated execution. An incomplete publication can still
+resume using its saved job and execution result. The reset scan only reads
+GitHub, including for existing workflow PRs. Notifications arriving during
+the scan are picked up by subsequent polling.
+
+Recovery progress and errors update live. Temporary connection errors and API
+cooldowns are retried automatically. After a terminal failure, use **Reset
+and reconcile** again once the reported problem is resolved. The repository
+stays blocked for scheduling until recovery succeeds. Interrupted scans are
+queued again on restart. The worker adds a nullable recovery status column
+to the existing database at startup. Finish pending recovery before rolling
+back to a release that does not recognize this scheduling hold.
+
 There is no periodic full reconciliation. On upgrade, the obsolete
 `reconciliation_interval` setting is removed from persisted runtime settings.
 Existing startup recovery, targeted investigations and polling schedules remain
@@ -683,7 +717,7 @@ removed with the managed updater. Use `/api/v1/version` for the running version.
 | POST | /repositories/direct | Legacy direct registration and inventory refresh |
 | DELETE | /repositories/{owner}/{repo} | Blacklist locally |
 | POST | /repositories/refresh | Request immediate repository discovery |
-| POST | /repository-identities/{id}/reconciliation | Queue manual reconciliation by immutable repository ID |
+| POST | /repository-identities/{id}/reconciliation | Queue manual reconciliation by immutable repository ID. Pass `?reset=true` to reset discovery first. |
 | PATCH | /repository-identities/{id}/monitoring | Set `enabled` to change blacklist by immutable ID |
 | PATCH | /repository-identities/{id}/unrestricted | Explicit per-repository execution opt-in |
 | GET | /invitations | Pending invitations, processing history and trusted identities |
@@ -742,6 +776,7 @@ management "$base/repositories"
 management -X POST "$base/repositories/refresh"
 # Use the github_id returned by GET /repositories.
 management -X POST "$base/repository-identities/GITHUB_ID/reconciliation"
+management -X POST "$base/repository-identities/GITHUB_ID/reconciliation?reset=true"
 management -X DELETE "$base/repositories/OWNER/REPO"
 ```
 
@@ -760,7 +795,11 @@ The reconciliation endpoint returns HTTP 202 for a queued or already pending
 request, 404 for an unknown repository ID, and 409 for a blacklisted or
 inaccessible repository. The repository records expose `last_reconciliation`
 (Unix timestamp or null), `reconciliation_status` (never, queued, running,
-succeeded or failed) and `reconciliation_error`. The status response includes
+succeeded or failed) and `reconciliation_error`. A normal reconciliation request
+also returns 409 when discovery recovery is required. Repository records expose
+`recovery_status` (null, requested, waiting, resetting, reconciling, completed or
+failed) and `investigations` with the resource number, kind, blocking status and
+available error. The status response includes
 a `reconciliation` object with the current repository, elapsed time, pending
 repositories and latest result. The former global reconciliation timestamps
 are replaced by this information. Existing installations migrate the obsolete
@@ -842,7 +881,7 @@ through REST.
 | `job.log.changed` | Redacted Codex output was flushed. Optional `log_job_ids` narrows the change. |
 | `job.activity.changed` | Normalized activity, plan, or checkout summary was committed. Optional `activity_job_ids` narrows the change. |
 | `job.changes.changed` | A job's checkout change snapshot was replaced. Optional `changes_job_ids` narrows the change. |
-| `repositories.changed` | Repository inventory, blacklist or admission state changed. |
+| `repositories.changed` | Repository inventory, blacklist, admission, reconciliation, recovery or investigations changed. |
 | `configuration.changed` | Desired or effective settings, invitations or trusted inviters changed. |
 
 An event can omit job IDs when a change affects multiple jobs or a burst

@@ -850,6 +850,8 @@ class DiscoveryWorker(Discovery, WorkflowOperations):
         self.last_poll: float | None = self.queue.setting("last_poll")
         self.snapshot_lock = threading.Lock()
         self.snapshot: dict[str, Any] = {}
+        self.investigation_errors: dict[tuple[str, str, int], str] = {}
+        self.investigation_snapshot: dict[tuple[str, str, int], str] = {}
 
     def publish_status(self) -> None:
         now = time.time()
@@ -857,8 +859,16 @@ class DiscoveryWorker(Discovery, WorkflowOperations):
         next_responsibility = now + max(0, self.next_responsibility - monotonic)
         next_notification = max(now, self.notification_polled_at + self.notification_interval)
         next_poll = max(getattr(self.github, "retry_at", 0), min(next_responsibility, next_notification))
+        if self.investigation_errors:
+            pending = {(repo, kind, number) for repo, number, kind in self.queue.db.execute(
+                "SELECT repo, number, kind FROM investigations"
+            )}
+            self.investigation_errors = {key: error for key, error in self.investigation_errors.items() if key in pending}
         with self.snapshot_lock:
             previous = self.snapshot
+            investigations_changed = self.investigation_snapshot != self.investigation_errors
+            if investigations_changed:
+                self.investigation_snapshot = self.investigation_errors.copy()
             self.snapshot = self.redactor.value({
                 "errors": self.errors.copy(),
                 "error_timestamps": self.error_timestamps.copy(),
@@ -881,6 +891,8 @@ class DiscoveryWorker(Discovery, WorkflowOperations):
 
         if self.snapshot != previous:
             self.queue.notify("worker.changed")
+        if investigations_changed:
+            self.queue.notify("repositories.changed")
         if self.snapshot.get("effective_config") != previous.get("effective_config"):
             self.queue.notify("configuration.changed")
 

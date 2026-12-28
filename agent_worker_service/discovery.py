@@ -6,13 +6,14 @@ import logging
 import re
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
 from agent_worker_service import github_review
 from agent_worker_service.changes import ignore_change
-from agent_worker_service.context import collect_context, eligible_issue
+from agent_worker_service.context import collect_context, eligible_issue, fingerprint
 from agent_worker_service.github_client import GitHubHTTPError, RateLimitError
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
@@ -28,58 +29,84 @@ class Discovery:
             raise ValueError("Invalid repository name in GitHub collection")
         return next((repo for repo in self.config["repositories"] if repo.lower() == name.lower() and self.repository_allowed(repo)), None)
 
-    def discover_responsibilities(self) -> None:
+    @staticmethod
+    def assigned_resource(issue: dict[str, Any]) -> tuple[str, int, str, int]:
+        number, timestamp, comments = issue["number"], issue["updated_at"], issue["comments"]
+        if (
+            type(number) is not int
+            or number < 1
+            or not isinstance(timestamp, str)
+            or datetime.fromisoformat(timestamp).tzinfo is None
+            or type(comments) is not int
+            or comments < 0
+            or issue["state"] not in ("open", "closed")
+            or not isinstance(issue["labels"], list)
+            or any(not isinstance(label.get("name") if isinstance(label, dict) else label, str) for label in issue["labels"])
+            or not isinstance(issue["assignees"], list)
+            or any(not isinstance(user, dict) or not isinstance(user.get("login"), str) for user in issue["assignees"])
+            or ("pull_request" in issue and not isinstance(issue["pull_request"], dict))
+        ):
+            raise ValueError("Invalid assigned issue response")
+        kind = "pull" if "pull_request" in issue else "issue"
+        return kind, number, timestamp, comments
+
+    @staticmethod
+    def assigned_repository(issue: dict[str, Any]) -> str:
+        repository = issue.get("repository")
+        name = repository.get("full_name") if isinstance(repository, dict) else None
+        if not name:
+            url = issue.get("repository_url")
+            if not isinstance(url, str):
+                raise ValueError("Assigned issue response is missing its repository")
+            match = re.search(r"/repos/([^/]+/[^/]+)$", urlsplit(url).path)
+            name = match[1] if match else None
+        if not isinstance(name, str) or not name:
+            raise ValueError("Invalid repository in assigned issues")
+        return name
+
+    def discover_responsibilities(self, repository: str | None = None) -> None:
         started = time.monotonic()
         responsibilities: set[tuple[str, int]] = set()
         observations: dict[tuple[str, str, int], tuple[str, int]] = {}
         seen: set[tuple[str, str, int]] = set()
-        for issue in self.github.get_assigned_issues():
-            repository = issue.get("repository")
-            name = repository.get("full_name") if isinstance(repository, dict) else None
-            if not name:
-                # The issue representation also identifies its repository by URL.
-                url = issue.get("repository_url")
-                if not isinstance(url, str):
-                    raise ValueError("Assigned issue response is missing its repository")
-                match = re.search(r"/repos/([^/]+/[^/]+)$", urlsplit(url).path)
-                name = match[1] if match else None
-            if not isinstance(name, str) or not name:
-                raise ValueError("Invalid repository in assigned issues")
+        if repository is None:
+            issues = self.github.get_assigned_issues()
+        else:
+            issues = self.github.items(f"repos/{repository}/issues?state=open&assignee={self.config['developer']}")
+        for issue in issues:
+            name = self.assigned_repository(issue) if repository is None else repository
             repo = self.registered_repo(name)
             # Validate the entire feed before changing any persistent state.
-            number, timestamp, comments = issue["number"], issue["updated_at"], issue["comments"]
-            if (
-                type(number) is not int
-                or number < 1
-                or not isinstance(timestamp, str)
-                or datetime.fromisoformat(timestamp).tzinfo is None
-                or type(comments) is not int
-                or comments < 0
-                or issue["state"] not in ("open", "closed")
-                or not isinstance(issue["labels"], list)
-                or any(not isinstance(label.get("name") if isinstance(label, dict) else label, str) for label in issue["labels"])
-                or not isinstance(issue["assignees"], list)
-                or any(not isinstance(user, dict) or not isinstance(user.get("login"), str) for user in issue["assignees"])
-                or ("pull_request" in issue and not isinstance(issue["pull_request"], dict))
-            ):
-                raise ValueError("Invalid assigned issue response")
-            kind = "pull" if "pull_request" in issue else "issue"
+            kind, number, timestamp, comments = self.assigned_resource(issue)
             identity = (name.lower(), kind, number)
             if identity in seen:
                 raise ValueError("Duplicate resource in assigned issues")
             seen.add(identity)
             if repo and issue["state"] == "open" and self.config["developer"].lower() in [user["login"].lower() for user in issue["assignees"]]:
-                key = (repo, kind, number)
-                observations[key] = (timestamp, comments)
+                observations[repo, kind, number] = (timestamp, comments)
                 if kind == "issue" and eligible_issue(self.config, issue):
                     responsibilities.add((repo, number))
-        previous = self.queue.responsibilities()
-        added, removed = responsibilities - previous, previous - responsibilities
-        baseline = self.queue.observations()
-        changed = {key for key, value in observations.items() if baseline.get(key) != value}
-        missing = baseline.keys() - observations.keys()
-        missing_pulls = {key for key in missing if key[1] == "pull" and key[0] in self.config["repositories"]}
-        with self.eligibility_guard(), self.queue.db:
+        # A recovering repository has no running slots. Its local rebuild
+        # only needs to serialize the eligibility check with database writes.
+        guard = self.eligibility_guard() if repository is None else nullcontext()
+        with guard, self.queue.db:
+            if repository is not None:
+                self.queue.db.execute("BEGIN IMMEDIATE")
+            if repository is not None and not self.repository_allowed(repository):
+                raise RuntimeError(f"{repository}: repository is no longer monitored or accessible")
+            recovering = self.queue.recovering_repositories()
+
+            def in_scope(repo: str) -> bool:
+                return repo == repository if repository is not None else repo not in recovering
+
+            responsibilities = {key for key in responsibilities if in_scope(key[0])}
+            observations = {key: value for key, value in observations.items() if in_scope(key[0])}
+            previous = {key for key in self.queue.responsibilities() if in_scope(key[0])}
+            added, removed = responsibilities - previous, previous - responsibilities
+            baseline = {key: value for key, value in self.queue.observations().items() if in_scope(key[0])}
+            changed = {key for key, value in observations.items() if baseline.get(key) != value}
+            missing = baseline.keys() - observations.keys()
+            missing_pulls = {key for key in missing if key[1] == "pull" and key[0] in self.config["repositories"]}
             self.queue.db.executemany("DELETE FROM observations WHERE repo=? AND kind=? AND number=?", sorted(missing))
             self.queue.db.executemany("REPLACE INTO observations VALUES (?, ?, ?, ?, ?)", [(*key, *observations[key]) for key in sorted(changed)])
             self.queue.db.executemany("DELETE FROM responsibilities WHERE repo=? AND issue=?", sorted(removed))
@@ -89,23 +116,14 @@ class Discovery:
             for repo, kind, number in changed | missing_pulls:
                 if kind == "pull" or (repo, number) in responsibilities:
                     self.queue.investigate(repo, number, kind)
-            self.schedule_closure_checks(responsibilities, removed)
-            # Include pending jobs from databases created before responsibility tracking.
-            cancelled = self.queue.db.execute(
-                "UPDATE jobs SET state='cancelled' WHERE kind='issue' AND state NOT IN ('cancelled', 'superseded', 'done', 'reviewed') "
-                "AND NOT EXISTS (SELECT 1 FROM responsibilities WHERE responsibilities.repo=jobs.repo AND responsibilities.issue=jobs.issue)"
-                + (" AND repo IN (SELECT name FROM repositories WHERE state='ready' AND blacklisted=0)" if "original_names" in self.config else "")
-            ).rowcount
-            for row in self.queue.db.execute("SELECT DISTINCT repo FROM jobs WHERE kind='review'").fetchall():
-                if row[0] not in self.config["repositories"] and "original_names" not in self.config:
-                    cancelled += self.queue.db.execute(
-                        "UPDATE jobs SET state='cancelled' WHERE repo=? AND kind='review' AND state NOT IN ('cancelled', 'superseded', 'done', 'reviewed')",
-                        (row[0],),
-                    ).rowcount
+            self.schedule_closure_checks(responsibilities, removed, in_scope, backfill=repository is None)
+            cancelled = self.cancel_unassigned_jobs(repository)
             for repo, number in removed:
                 self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind='issue'", (repo, number))
         if cancelled:
             self.queue.notify("jobs.changed")
+        if changed or added or removed or missing:
+            self.queue.notify("repositories.changed")
         LOGGER.info(
             "Responsibility discovery in %.3fs: eligible=%s newly_eligible=%s removed=%s changed_issues=%s changed_pulls=%s missing_pulls=%s cancelled_jobs=%s",
             time.monotonic() - started,
@@ -118,12 +136,37 @@ class Discovery:
             cancelled,
         )
 
-    def schedule_closure_checks(self, responsibilities: set[tuple[str, int]], removed: set[tuple[str, int]]) -> None:
+    def cancel_unassigned_jobs(self, repository: str | None) -> int:
+        # Include pending jobs from databases created before responsibility tracking.
+        unassigned = (
+            "UPDATE jobs SET state='cancelled' WHERE kind='issue' "
+            "AND NOT EXISTS (SELECT 1 FROM responsibilities WHERE responsibilities.repo=jobs.repo AND responsibilities.issue=jobs.issue)"
+        )
+        if repository is not None:
+            return self.queue.db.execute(unassigned + " AND repo=? AND state='queued'", (repository,)).rowcount
+        query = unassigned + " AND state NOT IN ('cancelled', 'superseded', 'done', 'reviewed')"
+        if "original_names" in self.config:
+            query += " AND repo IN (SELECT name FROM repositories WHERE state='ready' AND blacklisted=0 "
+            query += "AND (recovery_status IS NULL OR recovery_status='completed'))"
+        cancelled = self.queue.db.execute(query).rowcount
+        if "original_names" not in self.config:
+            for row in self.queue.db.execute("SELECT DISTINCT repo FROM jobs WHERE kind='review'").fetchall():
+                if row[0] not in self.config["repositories"]:
+                    cancelled += self.queue.db.execute(
+                        "UPDATE jobs SET state='cancelled' WHERE repo=? AND kind='review' AND state NOT IN ('cancelled', 'superseded', 'done', 'reviewed')",
+                        (row[0],),
+                    ).rowcount
+        return cancelled
+
+    def schedule_closure_checks(self, responsibilities: set[tuple[str, int]], removed: set[tuple[str, int]],
+                                in_scope: Callable[[str], bool], *, backfill: bool) -> None:
         # The open-only feed cannot distinguish closure from unassignment.
         # Keep the verification durable while revoking eligibility immediately.
-        backfill = not self.queue.setting("closure_checks_initialized", False)
+        backfill = backfill and not self.queue.setting("closure_checks_initialized", False)
         for job in self.queue.summary():
             repo, number = job["repo"], job["issue"]
+            if not in_scope(repo):
+                continue
             resource = (repo, number)
             if job["kind"] != "issue" or resource in responsibilities or repo not in self.config["repositories"]:
                 continue
@@ -174,6 +217,7 @@ class Discovery:
             return updated.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
         with self.queue.db:
+            recovering = self.queue.recovering_repositories()
             for notification in sorted(notifications, key=updated_at):
                 thread = str(notification["id"])
                 updated = updated_at(notification)
@@ -194,6 +238,10 @@ class Discovery:
                 repo = self.registered_repo(notification["repository"]["full_name"])
                 if not repo or subject["type"] not in ("Issue", "PullRequest"):
                     continue
+                # Recovery reads current contexts for the whole repository.
+                # The discovery thread cannot consume notifications during its scan.
+                if repo in recovering:
+                    continue
                 # The API subject URL includes the resource number, not the thread ID.
                 match = re.search(r"/(issues|pulls)/(\d+)$", subject.get("url") or "")
                 if match is None:
@@ -207,6 +255,8 @@ class Discovery:
                     self.queue.investigate(repo, number, "pull")
                 relevant += 1
             self.queue.set_setting("notification_cursor", max(cursor, now))
+        if relevant:
+            self.queue.notify("repositories.changed")
         LOGGER.info(
             "Notification discovery in %.3fs: changed=%s relevant=%s effective_interval=%ss",
             time.monotonic() - started,
@@ -281,35 +331,47 @@ class Discovery:
                 queued += self.investigate_issue_once(repo, actual, collected, reconcile=self.queue.associated_pull(repo, actual) != number)
             return queued
         task = github_review.context(self.github, self.config, repo, pull)
-        if task is None:
-            # GitHub can consume the review request before a successful response
-            # reaches us. Recover the marker before cancelling the local turn.
-            jobs = self.queue.db.execute(
-                "SELECT * FROM jobs WHERE repo=? AND issue=? AND kind='review' "
-                "AND state IN ('queued','running','failed') ORDER BY id DESC", (repo, number)
-            ).fetchall()
-            if jobs:
-                reviews = self.github.items(f"repos/{repo}/pulls/{number}/reviews")
-                for job in jobs:
-                    if github_review.published(json.loads(job["context"]), reviews, self.config["developer"]):
-                        self.queue.update(job, "reviewed")
-            self.queue.cancel(repo, number, "review")
-            return queued
-        return queued + self.queue.enqueue(task)
+        if task is not None:
+            reviews = self.github.items(f"repos/{repo}/pulls/{number}/reviews")
+            if github_review.published(task, reviews, self.config["developer"]):
+                task["publication"] = {"state": "reviewed", "fingerprint": fingerprint(task)}
+            return queued + self.queue.enqueue(task)
+        # GitHub can consume the review request before a successful response
+        # reaches us. Recover the marker before cancelling the local turn.
+        jobs = self.queue.db.execute(
+            "SELECT * FROM jobs WHERE repo=? AND issue=? AND kind='review' "
+            "AND state IN ('queued','running','failed') ORDER BY id DESC", (repo, number)
+        ).fetchall()
+        if jobs:
+            reviews = self.github.items(f"repos/{repo}/pulls/{number}/reviews")
+            for job in jobs:
+                if github_review.published(json.loads(job["context"]), reviews, self.config["developer"]):
+                    self.queue.update(job, "reviewed")
+        self.queue.cancel(repo, number, "review")
+        return queued
 
     def collect_pull(self, repo: str, number: int,
-                     collected: dict[tuple[str, int], bool]) -> tuple[int, dict[str, Any]]:
+                     collected: dict[tuple[str, int], bool], *, stale: bool = False) -> tuple[int, dict[str, Any]]:
         with self.context_guard((repo, "review", number)):
-            pull = self.github.api(f"repos/{repo}/pulls/{number}")
+            try:
+                pull = self.github.api(f"repos/{repo}/pulls/{number}")
+            except GitHubHTTPError as error:
+                # This only handles a missing PR. A failed read of publication
+                # history on an existing PR leaves its investigation pending.
+                if not stale or error.status not in (404, 410):
+                    raise
+                self.queue.cancel(repo, number, "review")
+                self.queue.resolve_investigation(repo, number, "pull")
+                return 0, {}
             queued = self.investigate_pull(repo, pull, collected)
             self.queue.resolve_investigation(repo, number, "pull")
         return queued, pull
 
-    def verify_for_discovery(self, repo: str, checked: set[str]) -> None:
+    def verify_for_discovery(self, repo: str, checked: set[str], *, refresh_agent: bool = False) -> None:
         if repo in checked:
             return
         try:
-            self.verify_repository(repo)
+            self.verify_repository(repo, refresh_agent=refresh_agent)
         except RateLimitError:
             raise
         except (RuntimeError, OSError, ValueError, KeyError, TypeError):
@@ -329,12 +391,15 @@ class Discovery:
         if targets:
             self.publish_status()
         responsibilities = self.queue.responsibilities()
+        recovering = self.queue.recovering_repositories() if repository is None else set()
         log(f"Pending investigations: {len(targets)}")
         for repo, number, kind in targets:
+            if repo in recovering:
+                continue
+            key = (repo, kind, number)
             log(f"Investigating {kind} #{number}")
             if repo not in self.config["repositories"] or (kind == "issue" and (repo, number) not in responsibilities):
-                with self.queue.db:
-                    self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind=?", (repo, number, kind))
+                self.queue.resolve_investigation(repo, number, kind)
                 log(f"Removed obsolete investigation for {kind} #{number}")
                 continue
             if not self.repository_allowed(repo):
@@ -344,12 +409,12 @@ class Discovery:
                 try:
                     if (repo, number) not in responsibilities:
                         self.investigate_closure(repo, number, log)
-                    with self.queue.db:
-                        self.queue.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind=?", (repo, number, kind))
+                    self.queue.resolve_investigation(repo, number, kind)
                     log(f"Closure investigation #{number} resolved")
                 except RateLimitError:
                     raise
                 except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
+                    self.investigation_errors[key] = str(error)
                     log(f"Closure investigation #{number} deferred for retry: {error}")
                     # A failed history check must not block work on other issues.
                     LOGGER.warning("Issue=%s#%s closure verification failed; will retry: %s", repo, number, error)
@@ -374,6 +439,7 @@ class Discovery:
                 raise
             except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
                 self.record_error(repo, str(error))
+                self.investigation_errors[key] = str(error)
                 log(f"{kind.capitalize()} #{number} investigation failed: {error}")
                 LOGGER.error("Repository=%s %s=%s investigation failed: %s", repo, kind, number, error)
                 if reconcile and isinstance(error, OSError):
@@ -390,7 +456,7 @@ class Discovery:
 
     def reconcile(self, repo: str, collected: dict[tuple[str, int], bool] | None = None,
                   checked: set[str] | None = None, processed_pulls: set[tuple[str, int]] | None = None,
-                  *, log: Callable[[str], None] = ignore_change) -> int:
+                  *, rebuild: bool = False, log: Callable[[str], None] = ignore_change) -> int:
         if not self.repository_allowed(repo):
             raise RuntimeError(f"{repo}: repository is not monitored or accessible")
         if getattr(self.github, "retry_at", 0) > time.time():
@@ -411,8 +477,11 @@ class Discovery:
         self.publish_status()
         try:
             log("Verify repository and investigate issues")
-            self.verify_for_discovery(repo, checked)
+            self.verify_for_discovery(repo, checked, refresh_agent=rebuild)
             log("Repository verified")
+            if rebuild:
+                log("Refresh repository assignments")
+                self.discover_responsibilities(repo)
             responsibilities = {key for key in self.queue.responsibilities() if key[0] == repo}
             pending_issues = responsibilities - collected.keys()
             log(f"Eligible issues: {len(responsibilities)} ({len(responsibilities) - len(pending_issues)} already investigated this poll)")
@@ -434,17 +503,14 @@ class Discovery:
                 number = pull["number"]
                 log(f"Checking pull request #{number}")
                 if (repo, number) not in processed_pulls:
-                    # Make failed reconciliation targets recoverable too.
-                    with self.queue.db:
-                        self.queue.investigate(repo, number, "pull")
                     processed_pulls.add((repo, number))
-                    new_jobs, pull = self.collect_pull(repo, number, collected)
+                    new_jobs, pull = self.reconcile_pull(repo, number, collected)
                     queued += new_jobs
                     log(f"Pull request #{number} resolved: {new_jobs} newly queued jobs")
                 else:
                     log(f"Pull request #{number} already investigated this poll")
                 actual = self.workflow_issue(repo, pull)
-                if actual is not None and (repo, actual) in self.queue.responsibilities():
+                if not rebuild and actual is not None and (repo, actual) in self.queue.responsibilities():
                     log(f"Checking workflow assignment for PR #{number} (issue #{actual})")
                     with self.context_guard((repo, "issue", actual)):
                         self.ensure_workflow_assignment(repo, pull, strict=True)
@@ -498,19 +564,20 @@ class Discovery:
                 continue
             # The PR could have reopened since the listing. Use its current
             # state and let the normal investigation recover any review marker.
-            with self.context_guard((repo, "review", number)):
-                with self.queue.db:
-                    self.queue.investigate(repo, number, "pull")
-                try:
-                    new_jobs, _ = self.collect_pull(repo, number, collected)
-                    queued += new_jobs
-                except GitHubHTTPError as error:
-                    if error.status not in (404, 410):
-                        raise
-                    self.queue.cancel(repo, number, "review")
-                    self.queue.resolve_investigation(repo, number, "pull")
+            new_jobs, _ = self.reconcile_pull(repo, number, collected, stale=True)
+            queued += new_jobs
             log(f"Checked cancellation of review jobs for non-open PR #{number}")
         return queued
+
+    def reconcile_pull(self, repo: str, number: int, collected: dict[tuple[str, int], bool],
+                       *, stale: bool = False) -> tuple[int, dict[str, Any]]:
+        with self.queue.db:
+            self.queue.investigate(repo, number, "pull")
+        try:
+            return self.collect_pull(repo, number, collected, stale=stale)
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
+            self.investigation_errors[repo, "pull", number] = str(error)
+            raise
 
     def poll(self, manual: bool = False) -> tuple[dict[tuple[str, int], bool], set[str], set[tuple[str, int]]]:
         started = time.monotonic()
