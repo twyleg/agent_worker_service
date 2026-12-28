@@ -7,11 +7,12 @@ import type {
   ExecutionAttempt,
   ResourceUsage,
   Status,
+  StorageUsage,
   Usage,
 } from '../src/api/types'
 
 const bundle = resolve('../agent_worker_service/resources/frontend')
-export const sha = 'a'.repeat(40)
+export const commit = 'abcdef0123456789abcdef0123456789abcdef01'
 export async function service(page: Page) {
   const sockets: WebSocketRoute[] = []
   const reads: string[] = []
@@ -27,6 +28,12 @@ export async function service(page: Page) {
     invitation_manager_enabled: false,
     auto_accept_enabled: false,
     max_concurrent_jobs: 1,
+    automatic_gc_enabled: true,
+    gc_interval: 3600,
+    checkout_retention_hours: 24,
+    artifact_retention_hours: 24,
+    low_disk_warning_gib: 5,
+    minimum_free_space_gib: 2,
   }
   const config = {
     desired,
@@ -68,7 +75,10 @@ export async function service(page: Page) {
     state: 'ready',
     error: '',
     error_recorded_at: null as number | null,
-    permissions: { push: true },
+    permissions: { push: true, admin: false },
+    owner_login: 'example',
+    ownership: 'external',
+    branch_protection: 'enabled',
     reconciliation_status: 'never',
     reconciliation_log: '',
   }
@@ -86,14 +96,6 @@ export async function service(page: Page) {
     retryable: false,
     execution: null as null | { attempts?: ExecutionAttempt[]; totals?: unknown },
   }
-  const software = {
-    running: { version: '1.0' },
-    available: true,
-    install_available: true,
-    rollback_available: true,
-    previous: { slot: 'b', selection: 'previous', version: '0.9' },
-    transaction: { stage: 'succeeded' },
-  }
   const resourceUsage: ResourceUsage = {
     cpu_percent: 25,
     memory: { used_bytes: 2 * 1024 ** 3, total_bytes: 8 * 1024 ** 3 },
@@ -108,10 +110,10 @@ export async function service(page: Page) {
     config,
     job,
     repo,
-    software,
     otherRepositories: [] as (typeof repo)[],
     otherJobs: new Map<number, { job: typeof job; activity: ActivitySnapshot }>(),
     resourceUsage,
+    storage: null as StorageUsage | null,
     usage,
     total: 32,
     log: 'first\n'.repeat(200),
@@ -152,6 +154,13 @@ export async function service(page: Page) {
         status.paused = body.paused && status.execution.active_count === 0
         status.pause_pending = body.paused && status.execution.active_count > 0
       }
+      if (path === 'storage/preview' && state.storage) {
+        state.storage.operation = { trigger: 'preview', phase: 'requested', scanned_checkouts: 0 }
+      }
+      if (path === 'storage/cleanup' && state.storage) {
+        state.storage.operation = { trigger: 'manual', phase: 'requested', scanned_checkouts: 0 }
+        state.storage.preview = null
+      }
       if (path === 'config') {
         Object.assign(desired, body)
         config.pending = true
@@ -187,14 +196,9 @@ export async function service(page: Page) {
     }
     const responses: Record<string, unknown> = {
       session: { csrf: 'current-token' },
-      version: { version: '1.0', build_time: '2026-12-27T15:56:28Z' },
+      version: { version: '1.0', commit, build_time: '2026-12-27T15:56:28Z' },
       status,
       config,
-      software,
-      'software/refs': [
-        { ref: 'dev', sha },
-        { ref: 'main', sha: 'b'.repeat(40) },
-      ],
       repositories: [repo, ...state.otherRepositories],
       jobs: {
         items: state.total ? [job, ...Array.from(state.otherJobs.values(), ({ job }) => job)] : [],
@@ -212,6 +216,7 @@ export async function service(page: Page) {
       },
       usage: state.usage,
       'resource-usage': state.resourceUsage,
+      storage: state.storage,
       models: { models: ['model-a'] },
       invitations: { trusted: [], invitations: [] },
     }

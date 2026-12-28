@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { service, sha } from './service'
+import { commit, service } from './service'
 
 test.use({ timezoneId: 'America/Los_Angeles' })
 
@@ -43,6 +43,7 @@ test('dashboard, worker controls, themes and navigation', async ({ page }) => {
   await expect(header.getByRole('status')).toHaveAttribute('title', 'Connected')
   await expect(header.getByRole('button', { name: 'Refresh' })).toHaveCount(0)
   await expect(header.getByText('v1.0')).toBeVisible()
+  await expect(header.getByTitle('Git commit ' + commit)).toHaveText(commit.slice(0, 7))
   await expect(header.locator('time')).toHaveAttribute('datetime', '2026-12-27T15:56:28Z')
   await expect(header.locator('time')).toHaveText('27.12.2026 07:56:28')
   await expect(page.getByText('42% used')).toBeVisible()
@@ -242,6 +243,52 @@ test('inventory filters, reconciliation and monitoring survive refresh', async (
   expect(writes.at(-1)).toEqual({ path: 'repository-identities/7/monitoring', body: { enabled: false } })
 })
 
+test('repository details update ownership and admission after a transfer', async ({ page }) => {
+  const { state, send } = await service(page)
+  Object.assign(state.repo, {
+    name: 'bot/project',
+    owner_login: 'bot',
+    permissions: { push: true, admin: true },
+    ownership: 'agent',
+    branch_protection: 'missing',
+  })
+  await page.goto('/repositories')
+  await expect(page.getByText('Agent-owned', { exact: true })).toBeVisible()
+  await page.getByLabel('Details for bot/project').click()
+  const details = page.locator('#details-7')
+  await expect(details.getByText('Administrator (administrator privileges allowed)')).toBeVisible()
+  await expect(details.getByText('Not required (agent-owned repository)')).toBeVisible()
+  await expect(details.getByText('Missing', { exact: true })).toBeVisible()
+  await expect(details.getByText('Ready', { exact: true })).toBeVisible()
+
+  Object.assign(state.repo, {
+    name: 'manager/project',
+    owner_login: 'manager',
+    permissions: { push: true, admin: false },
+    ownership: 'external',
+    state: 'blocked',
+    error: 'Branch protection is required for externally owned repositories.',
+  })
+  send('repositories.changed')
+  await expect(details.getByText('External', { exact: true })).toBeVisible()
+  await expect(details.getByText('manager', { exact: true })).toBeVisible()
+  await expect(details.getByText('Write', { exact: true })).toBeVisible()
+  await expect(details.getByText('Missing', { exact: true })).toBeVisible()
+  await expect(details.getByText('Blocked', { exact: true })).toBeVisible()
+  await expect(
+    details.getByText('Branch protection is required for externally owned repositories.'),
+  ).toBeVisible()
+  await expect(page.getByText('Agent-owned', { exact: true })).toHaveCount(0)
+
+  state.repo.branch_protection = 'unknown'
+  send('repositories.changed')
+  await expect(details.getByText('Unknown', { exact: true })).toBeVisible()
+  Object.assign(state.repo, { branch_protection: 'enabled', state: 'ready', error: '' })
+  send('repositories.changed')
+  await expect(details.getByText('Enabled', { exact: true })).toBeVisible()
+  await expect(details.getByText('Ready', { exact: true })).toBeVisible()
+})
+
 test('repository dropdown filters combine selections and preserve bookmarked filters', async ({
   page,
 }) => {
@@ -336,36 +383,15 @@ test('settings preserve drafts through conflicts, errors and reconnect', async (
   await page.getByRole('button', { name: 'GitHub' }).click()
   await expect(page.getByText('No invitations recorded.')).toBeVisible()
 })
-test('software confirmations bind to the exact commit and retained installation', async ({ page }) => {
-  const { writes, send, state } = await service(page)
+test('settings expose runtime administration without software installation controls', async ({
+  page,
+}) => {
+  await service(page)
   await page.goto('/settings?tab=software')
-  await page.getByLabel('Version source').selectOption('branches')
-  await page.getByText('Load / refresh refs').click()
-  await page.getByLabel('Available branches').selectOption({ index: 1 })
-  await expect(page.getByRole('link', { name: sha })).toHaveAttribute(
-    'href',
-    new RegExp('/commit/' + sha),
-  )
-  await expect(page.getByText(/Development branches can execute/)).toBeVisible()
-  const install = page.getByText('Install selected version')
-  await expect(install).toBeDisabled()
-  await page.getByLabel(/confirm installation/).check()
-  await page.getByLabel('Available branches').selectOption({ index: 2 })
-  await expect(install).toBeDisabled()
-  await page.getByLabel('Available branches').selectOption({ index: 1 })
-  await page.getByLabel(/confirm installation/).check()
-  await install.click()
-  await expect.poll(() => writes.length).toBe(1)
-  expect(writes[0].body).toEqual({ confirmed: true, source: 'branches', sha, ref: 'dev' })
-  const rollback = page.getByText('Restore previous version')
-  await expect(rollback).toBeDisabled()
-  await page.getByLabel(/confirm restoring/).check()
-  await rollback.click()
-  await expect.poll(() => writes.length).toBe(2)
-  expect(writes[1].body).toEqual({ confirmed: true, selection: 'previous' })
-  state.software.transaction.stage = 'draining'
-  send('software.changed')
-  await expect(page.getByText(/Waiting for active work/)).toBeVisible()
+  await expect(page.getByRole('button', { name: 'General' })).toHaveAttribute('aria-current', 'page')
+  await expect(page.getByRole('button', { name: 'Software Update' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Codex' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'GitHub' })).toBeVisible()
 })
 test('late response cannot replace a newer route', async ({ page }) => {
   const { state } = await service(page)
@@ -390,15 +416,7 @@ test('late response cannot replace a newer route', async ({ page }) => {
 test('mobile layout keeps wide content inside scroll containers', async ({ page }) => {
   await service(page)
   await page.setViewportSize({ width: 360, height: 740 })
-  for (const route of [
-    '/',
-    '/jobs',
-    '/jobs/1',
-    '/repositories',
-    '/settings',
-    '/settings?tab=github',
-    '/settings?tab=software',
-  ]) {
+  for (const route of ['/', '/jobs', '/jobs/1', '/repositories', '/settings', '/settings?tab=github']) {
     await page.goto(route)
     await expect(page.locator('h1')).toBeVisible()
     await expect(page.getByText('Loading…')).toHaveCount(0)
@@ -493,4 +511,113 @@ test('an invalidated in-flight read is followed by one fresh read', async ({ pag
   release()
   await expect(page.locator('.badge')).toHaveText('done')
   expect(calls).toBe(2)
+})
+
+test('storage preview, confirmation, progress and warnings update live', async ({ page }) => {
+  const { state, reads, writes, send } = await service(page)
+  const gib = 1024 ** 3
+  const metrics = {
+    trigger: 'inventory',
+    finished_at: 1800000000,
+    checkout_bytes: 10 * gib,
+    protected_bytes: 3 * gib,
+    protected_checkouts: 2,
+    eligible_checkouts: 1,
+    eligible_artifacts: 3,
+    reclaimable_checkout_bytes: 4 * gib,
+    reclaimable_artifact_bytes: gib,
+    removed_checkouts: 0,
+    removed_artifacts: 0,
+    estimated_reclaimed_bytes: 0,
+    available_bytes: gib,
+    state_available_bytes: gib,
+    interrupted: false,
+    skipped_targets: 0,
+    errors: 0,
+    reasons: { 'Working tree has uncommitted changes': 2 },
+    diagnostics: [],
+  }
+  state.storage = {
+    checkout: { total_bytes: 20 * gib, used_bytes: 19 * gib, available_bytes: gib, utilization: 95 },
+    state: null,
+    state_separate: false,
+    level: 'critical',
+    limiting_filesystem: 'Checkout filesystem',
+    execution_blocker: 'Insufficient disk space for execution',
+    warning_bytes: 5 * gib,
+    minimum_bytes: 2 * gib,
+    inventory: metrics,
+    preview: null,
+    operation: null,
+    last_result: null,
+  }
+  await page.goto('/')
+  const resources = page.getByRole('region', { name: 'Resource usage' })
+  const disk = resources.getByRole('progressbar', { name: 'Service disk usage' })
+  await expect(disk).toHaveAttribute('value', '95')
+  await expect(resources.getByText('19 GiB of 20 GiB')).toBeVisible()
+  await expect(resources.getByRole('progressbar', { name: 'Checkout filesystem usage' })).toBeHidden()
+  await expect(resources.getByRole('button', { name: 'Run cleanup' })).toBeHidden()
+  await expect(resources.getByRole('alert')).toContainText('Insufficient disk space for execution')
+  await resources.getByText('Checkout storage', { exact: true }).click()
+  await expect(resources.getByRole('progressbar', { name: 'Checkout filesystem usage' })).toHaveAttribute('value', '95')
+  await expect(resources.getByText('10 GiB · 3 GiB protected')).toBeVisible()
+  await resources.getByLabel('Include checkouts and artifacts still in retention').check()
+  await resources.getByRole('button', { name: 'Run cleanup' }).click()
+  await expect.poll(() => writes[0]).toEqual({ path: 'storage/preview', body: { bypass_retention: true } })
+  expect(writes).toHaveLength(1)
+  await expect(resources.getByText(/Storage preview requested/)).toBeVisible()
+
+  state.storage.operation = null
+  state.storage.preview = { ...metrics, id: 'preview', bypass_retention: true }
+  send('storage.changed')
+  const dialog = page.getByRole('dialog', { name: 'Confirm checkout cleanup' })
+  await expect(dialog.getByText(/Estimated space to reclaim · 5 GiB/)).toBeVisible()
+  await expect(dialog.getByText('2 protected checkouts')).toBeVisible()
+  await dialog.getByText('Protection reasons and cleanup diagnostics').click()
+  await expect(dialog.getByText(/2 · Working tree has uncommitted changes/)).toBeVisible()
+  await dialog.getByRole('button', { name: 'Confirm cleanup', exact: true }).click()
+  await expect.poll(() => writes[1]).toEqual({ path: 'storage/cleanup', body: { confirmed: true, preview_id: 'preview' } })
+  await expect(dialog).toHaveCount(0)
+
+  state.storage.operation = { trigger: 'manual', phase: 'running', scanned_checkouts: 2, checkout: '@7/issue-2' }
+  send('storage.changed')
+  await expect(resources.getByText(/2 checkouts inspected/)).toBeVisible()
+  state.storage.operation = null
+  state.storage.last_result = {
+    ...metrics,
+    trigger: 'manual',
+    removed_checkouts: 1,
+    removed_artifacts: 3,
+    available_bytes: 6 * gib,
+    estimated_reclaimed_bytes: 5 * gib,
+    errors: 1,
+    diagnostics: ['Could not remove artifact', ...Array.from({ length: 25 }, (_, index) => `Diagnostic ${index}`)],
+  }
+  state.storage.level = 'normal'
+  state.storage.execution_blocker = null
+  state.job.scheduling_reason = 'Waiting for available disk space'
+  send('storage.changed')
+  await expect(resources.getByText(/Removed 1 checkout and 3 artifact directories/)).toBeVisible()
+  await expect(resources.getByText(/6 GiB available on the checkout filesystem after cleanup/)).toBeVisible()
+  await expect(resources.getByText('Cleanup errors · 1')).toBeVisible()
+  await expect(resources.getByText('Could not remove artifact')).toBeHidden()
+  await resources.getByText('Protection reasons and cleanup diagnostics').click()
+  await expect(resources.getByText('Could not remove artifact')).toBeVisible()
+  const diagnostics = resources.locator('.cleanup-diagnostics')
+  await expect.poll(() => diagnostics.evaluate((list) => list.scrollHeight > list.clientHeight)).toBe(true)
+  await resources.getByText('Checkout storage', { exact: true }).click()
+  await expect(resources.getByText('Could not remove artifact')).toBeHidden()
+  await expect(disk).toBeVisible()
+  await expect(resources.getByRole('alert')).toHaveCount(0)
+
+  await page.getByRole('link', { name: 'Job history' }).click()
+  await expect(page.getByText('Waiting for available disk space')).toBeVisible()
+  await page.getByRole('link', { name: 'Settings' }).click()
+  await page.getByRole('button', { name: 'Storage', exact: true }).click()
+  await expect(page.getByLabel('Cleanup interval')).toHaveValue('3600')
+  await page.getByLabel('Automatic garbage collection').uncheck()
+  await page.getByRole('button', { name: 'Save settings' }).click()
+  await expect.poll(() => writes[2]).toEqual({ path: 'config', body: { automatic_gc_enabled: false } })
+  expect(reads.filter((path) => path === 'storage').length).toBeGreaterThan(1)
 })

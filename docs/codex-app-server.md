@@ -110,10 +110,9 @@ lease, GitHub client, App Server supervisor and WebSocket change hub per service
 schedule as slots start and finish. `Inventory.discover` rechecks access and
 defers repository history migration until all of that repository's slots drain.
 Manual reconciliations run one at a time and can inspect repositories with
-active jobs. Pause and the managed update gate prevent claims without
-interrupting turns. During a normal shutdown, the
-scheduler drains every slot before the App Server is closed. Managed update
-quiescence also waits for pending publication work inside any occupied slot.
+active jobs. Pause prevents new claims while turns and publication finish.
+During graceful shutdown, the scheduler drains every slot before closing the
+App Server.
 
 ## Conversation and recovery state
 
@@ -166,12 +165,9 @@ App Server storage depends on the service account's persistent Codex
 home. If thread history is deleted or moved, the worker records recovery
 before starting a new conversation for later jobs. A fresh database can
 still reconcile existing GitHub publication markers, as before. Existing
-jobs without IDs remain readable. AWS generation 3 uses the same SQLite
-schema as generation 2 but introduces a recovery contract that the old
-executor cannot respect. Use the README's offline upgrade procedure from
-generation 1 or 2. The A/B helper continues to enforce compatible state
-generation and unchanged database schema within generation 3. Do not
-downgrade across the recovery-contract boundary.
+jobs without IDs remain readable. Older executors may be unable to reconcile
+uncertain App Server turns. Keep a matching backup when changing versions and
+follow the offline upgrade procedure in the README.
 
 ## Model, permissions and measurements
 
@@ -335,12 +331,8 @@ serves the selected attempt's captured files without accessing its checkout.
 invalidations, delivered through the existing authenticated WebSocket. See
 the README for the API contract and [frontend screenshots](frontend/README.md).
 
-No additional migration of the main database or state generation is required
-for structured activity. Existing generation 3 managed installations can
-use the existing compatibility checks. Older generation 1 and 2 installations
-still require the documented offline App Server upgrade. A generation 3 rollback
-to code without activity recording leaves existing sidecars readable after a
-later upgrade; intervening attempts may have no structured activity.
+Structured activity uses sidecar files. Those sidecars remain readable after
+a later upgrade even if an intervening version did not record activity.
 
 `thread/tokenUsage/updated` provides cumulative `total` and latest
 response `last` counts. A fresh thread starts with a zero baseline.

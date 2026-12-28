@@ -18,20 +18,20 @@ from agent_worker_service.activity import read_activity
 from agent_worker_service.changes import Notify, ignore_change
 from agent_worker_service.codex_app_server import CodexAppServerClient, ExecutionLimitActive, Incompatible, ProtocolError
 from agent_worker_service.codex_conversation import read_record
-from agent_worker_service.config import Identity, Paths, RuntimeSettings
+from agent_worker_service.config import STORAGE_SETTINGS, Identity, Paths, RuntimeSettings
 from agent_worker_service.executor import Executor, LocalExecutor
+from agent_worker_service.checkout_inventory import Checkout
+from agent_worker_service.garbage_collection import GarbageCollector
 from agent_worker_service.git_operations import exclusive
 from agent_worker_service.github_client import GitHub, RateLimitError
 from agent_worker_service.inventory import Inventory
-from agent_worker_service.managed_update import (
-    Managed, UpdateError, claim_lock, frozen, managed_directory,
-)
 from agent_worker_service.publication import PublicationGate
 from agent_worker_service.queue import Queue
 from agent_worker_service.redaction import Redactor
 from agent_worker_service.scheduler import ExecutionSlot, JobScheduler
+from agent_worker_service.storage import DiskMonitor, DiskSpaceUnavailable
 from agent_worker_service.store import Conflict, Store
-from agent_worker_service.systemd import RUNNING_SOFTWARE
+from agent_worker_service.version_info import RUNNING_SOFTWARE
 from agent_worker_service.workflow import DiscoveryWorker, JobExecution, RepositoryRemoved, ResourceLocation
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
@@ -60,6 +60,7 @@ class Runtime:
             raise ValueError("Machine, management and registration credentials must be nonempty and distinct")
         self.redactor = Redactor(self.machine_token, self.management_token, self.registration_token)
         self.github = github
+        self.storage_github = github
         self.executor = executor
         self.codex: CodexAppServerClient | None = None
         self.lock = threading.RLock()
@@ -72,7 +73,6 @@ class Runtime:
         self.access_thread: threading.Thread | None = None
         self.wake = threading.Event()
         self.stopping = threading.Event()
-        self.update_quiescent = threading.Event()
         self.poll_requested = False
         self.discovery_requested = True
         self.invitations_requested = True
@@ -83,6 +83,11 @@ class Runtime:
         self.scheduler_thread: threading.Thread | None = None
         self.scheduler_wake = threading.Event()
         self.scheduler = JobScheduler(self.execute_slot, self.slots_changed, self.slot_finished)
+        self.recovered = threading.Event()
+        self.disk = DiskMonitor(paths, self.disk_changed)
+        self.garbage: GarbageCollector | None = None
+        self.storage_thread: threading.Thread | None = None
+        self.disk_deferred_jobs: set[int] = set()
         self.execution_settings: dict[str, Any] | None = None
         self.execution_generations: dict[str, str] = {}
         self.blocked: set[str] = set()
@@ -100,13 +105,23 @@ class Runtime:
         self.lease = exclusive(self.paths.state / "worker.lock")
         self.lease.__enter__()
         try:
-            self.store = Store(self.paths.database, self.changed)
-            self.inventory = Inventory(self.store, self.identity.model_dump(), self.redactor, self.access_guard)
+            try:
+                self.store = Store(self.paths.database, self.changed)
+                self.store.settings()
+            except (sqlite3.Error, ValueError, OSError) as error:
+                message = self.redactor.text(str(error))
+                raise RuntimeError(f"Could not initialize or migrate the database at {self.paths.database}: {message}") from error
+            self.inventory = Inventory(self.store, self.identity.model_dump(), self.redactor)
             if self.github is None:
                 self.github = GitHub(self.machine_token)
+                # A slow verification request must not hold up the workflow's
+                # GitHub client, which serializes requests on its own lock.
+                self.storage_github = GitHub(self.machine_token)
             with self.store.connection() as db:
                 retry = db.execute("SELECT value FROM polling_state WHERE key='rate_retry_at'").fetchone()
                 self.github.retry_at = max(getattr(self.github, "retry_at", 0), float(retry[0]) if retry else 0)
+                if self.storage_github is not self.github:
+                    self.storage_github.retry_at = self.github.retry_at
             self.log_handler = RotatingFileHandler(self.paths.logs / "workflow.log", maxBytes=5 * 1024 * 1024, backupCount=3)
             (self.paths.logs / "workflow.log").chmod(0o600)
             self.log_handler.setFormatter(RedactingFormatter(self.redactor))
@@ -115,6 +130,13 @@ class Runtime:
             LOGGER.propagate = False
             self.codex = CodexAppServerClient(self.redactor, self.codex_changed, cwd=self.paths.state)
             self.codex.start()
+            self.disk.sample(self.store.settings())
+            self.garbage = GarbageCollector(
+                self.paths, self.store, self.storage_github, self.scheduler, self.disk, self.redactor,
+                self.changed, self.checkout_deletion_guard, self.stopping, self.recovered,
+            )
+            self.storage_thread = threading.Thread(target=self.garbage.run, name="checkout-garbage-collection")
+            self.storage_thread.start()
             self.heartbeat = time.time()
             self.thread = threading.Thread(target=self.run, name="github-worker")
             self.access_thread = threading.Thread(target=self.run_access, name="github-access")
@@ -134,6 +156,10 @@ class Runtime:
         self.wake.set()
         self.access_wake.set()
         self.scheduler_wake.set()
+        if self.garbage:
+            self.garbage.wake.set()
+        if self.storage_thread and self.storage_thread.ident is not None:
+            self.storage_thread.join()
         if self.thread and self.thread.ident is not None:
             self.thread.join()
         if self.access_thread and self.access_thread.ident is not None:
@@ -156,6 +182,16 @@ class Runtime:
         if topic in ("jobs.changed", "repositories.changed", "configuration.changed"):
             self.scheduler_wake.set()
 
+    def disk_changed(self, scheduling_changed: bool) -> None:
+        self.notify("storage.changed")
+        if scheduling_changed:
+            with self.lock:
+                if self.disk.status.execution_blocker is None:
+                    self.disk_deferred_jobs.clear()
+            self.changed("jobs.changed")
+            if self.garbage:
+                self.garbage.wake.set()
+
     def codex_changed(self, topic: str, job_id: int | None = None) -> None:
         self.changed(topic, job_id)
         if topic == "worker.changed":
@@ -170,38 +206,15 @@ class Runtime:
         self.wake.set()
         self.access_wake.set()
 
-    def beat(self):
-        previous_freeze = frozen(self.paths.root)
-        previous_update = None
+    def beat(self) -> None:
         while not self.stopping.wait(5):
+            try:
+                self.disk.sample(self.store.settings())
+            except sqlite3.Error:
+                LOGGER.exception("Could not read disk space settings")
             if self.thread and self.thread.is_alive():
                 self.heartbeat = time.time()
                 self.notify("heartbeat.changed")
-            current_freeze = frozen(self.paths.root)
-            if current_freeze and not self.update_quiescent.is_set():
-                self.wake.set()
-            if current_freeze != previous_freeze:
-                previous_freeze = current_freeze
-                self.wake.set()
-                self.access_wake.set()
-                self.scheduler_wake.set()
-                self.notify("worker.changed")
-            update = self.update_stamp()
-            if update != previous_update:
-                previous_update = update
-                self.notify("software.changed")
-
-    def update_stamp(self) -> tuple | None:
-        directory = managed_directory()
-        try:
-            managed = Managed(directory)
-            if managed.home != self.paths.root:
-                return None
-            stamp = managed.transaction_path.stat().st_mtime_ns
-            helper = managed.helper_state(timeout=2) if managed.pending() else None
-            return stamp, helper
-        except (OSError, ValueError, UpdateError, KeyError, TypeError):
-            return None
 
     def request_poll(self):
         with self.lock:
@@ -219,8 +232,8 @@ class Runtime:
                             checked: set[str], processed_pulls: set[tuple[str, int]]) -> bool:
         if worker.errors.get("responsibility") or getattr(worker.github, "retry_at", 0) > time.time():
             return False
-        with claim_lock(self.paths.root), self.admission_lock:
-            if frozen(self.paths.root) or self.stopping.is_set():
+        with self.admission_lock:
+            if self.stopping.is_set():
                 return False
             record = self.store.claim_reconciliation()
         if record is None:
@@ -267,10 +280,14 @@ class Runtime:
             if "repository_discovery_interval" in changes:
                 self.discovery_requested = True
             self.access_wake.set()
-            if changes.keys() - {"max_concurrent_jobs"}:
+            if changes.keys() - (STORAGE_SETTINGS | {"max_concurrent_jobs"}):
                 self.request_poll()
             self.wake.set()
-            return result
+        if changes.keys() & STORAGE_SETTINGS:
+            self.disk.sample(result)
+            if self.garbage:
+                self.garbage.wake.set()
+        return result
 
     def register(self, repo: str):
         with self.admission_lock:
@@ -301,19 +318,40 @@ class Runtime:
                 identifier = self.store.repository_identity(repo)
                 repository = f"@{identifier}" if identifier is not None else repo.lower()
             keys.add((repository, kind, number))
-        with self.context_locks_guard:
-            locks = [self.context_locks.setdefault(key, threading.RLock()) for key in sorted(keys)]
+        locks = [self.resource_lock(key) for key in sorted(keys)]
         with contextlib.ExitStack() as stack:
             for lock in locks:
                 stack.enter_context(lock)
             yield
+
+    def resource_lock(self, key: tuple[str, str, int]) -> threading.RLock:
+        with self.context_locks_guard:
+            return self.context_locks.setdefault(key, threading.RLock())
+
+    @contextlib.contextmanager
+    def checkout_deletion_guard(self, checkout: Checkout) -> Iterator[bool]:
+        identifier, kind, number = checkout.key
+        resource = self.resource_lock((f"@{identifier}", kind, number))
+        if not resource.acquire(blocking=False):
+            yield False
+            return
+        try:
+            # Admission serializes identity changes and discovery resets.
+            # The runtime lock also serializes manual retries. Both are held
+            # only for the final metadata check and atomic directory rename.
+            with self.admission_lock, self.lock:
+                yield True
+        finally:
+            resource.release()
 
     def allowed(self, repo: str):
         return self.store.allowed(repo, self.generations.get(repo))
 
     def admission_failed(self, repo: str, state: str, error: str) -> None:
         with self.change_authorization():
-            self.store.admission(repo, self.generations.get(repo), state, self.redactor.text(error))
+            changed = self.store.admission(repo, self.generations.get(repo), state, self.redactor.text(error))
+        if changed:
+            self.request_repository_refresh()
         self.wake.set()
 
     def unrestricted(self, repo: str) -> bool:
@@ -325,18 +363,12 @@ class Runtime:
             yield
 
     @contextlib.contextmanager
-    def guard(self, repo: str, *, allowed: Callable[[str], bool] | None = None,
-              repository_id: int | None = None) -> Iterator[None]:
+    def guard(self, repo: str, *, allowed: Callable[[str], bool] | None = None) -> Iterator[None]:
         # Concurrent publishers share the gate. Revocation waits for writes
         # already underway and rechecks apply to every subsequent mutation.
         with self.publication_gate.publish():
             if not (allowed or self.allowed)(repo):
                 raise RepositoryRemoved(repo)
-            expected = repository_id if repository_id is not None else self.store.repository_identity(repo)
-            if expected is not None:
-                metadata = self.github.api(f"repos/{repo}")
-                if metadata.get("id") != expected:
-                    raise RepositoryRemoved(repo)
             yield
 
     def publish_schedule(self, worker: DiscoveryWorker) -> None:
@@ -372,8 +404,6 @@ class Runtime:
             return "The worker is stopping"
         if self.store.paused():
             return "Execution is paused"
-        if frozen(self.paths.root):
-            return "Waiting for software maintenance"
         if getattr(self.github, "retry_at", 0) > time.time():
             return "Waiting for the GitHub API cooldown"
         if self.blocked & {"poll", "responsibility"}:
@@ -383,6 +413,9 @@ class Runtime:
         return None
 
     def execution_blocker(self) -> str | None:
+        disk = self.disk.status.execution_blocker
+        if disk:
+            return disk
         if self.executor is not None:
             return None
         if not self.codex or not self.codex.ready.is_set():
@@ -391,15 +424,34 @@ class Runtime:
             return "Waiting for the Codex execution cooldown"
         return None
 
+    def checkout_can_recover(self, job: sqlite3.Row) -> bool:
+        if job["id"] in self.disk_deferred_jobs:
+            return False
+        namespace = job["checkout_namespace"] or job["repo"]
+        resource = "review-pr" if job["kind"] == "review" else "issue"
+        return (self.paths.checkouts / namespace / f"{resource}-{job['issue']}" / ".git").is_dir()
+
+    def require_disk_space(self, *, recovery: bool = False) -> None:
+        disk = self.disk.sample(self.store.settings())
+        if disk.execution_blocker and not (recovery and disk.recovery_available):
+            raise DiskSpaceUnavailable(disk.execution_blocker)
+
     def claim_job(self, queue: Queue) -> bool:
-        with claim_lock(self.paths.root), self.admission_lock, self.lock:
+        settings = self.store.settings()
+        self.disk.sample(settings)
+        with self.admission_lock, self.lock:
             settings = self.store.settings()
+            disk = self.disk.status
             if self.scheduling_blocker(settings):
                 return False
             assert self.execution_settings is not None
             config = {**self.execution_settings, **settings.model_dump()}
-            return self.scheduler.claim(queue, config, self.execution_generations, self.blocked,
-                                        execution_available=self.execution_blocker() is None)
+            return self.scheduler.claim(
+                queue, config, self.execution_generations, self.blocked,
+                execution_available=self.execution_blocker() is None,
+                recovery_available=disk.recovery_available if disk.execution_blocker else True,
+                recovery_requires_checkout=self.checkout_can_recover if disk.execution_blocker else None,
+            )
 
     def jobs(self, *, state: str | None, repo: str | None, kind: str | None, offset: int, limit: int) -> dict[str, Any]:
         history = self.store.jobs(state=state, repo=repo, kind=kind, offset=offset, limit=limit)
@@ -412,7 +464,9 @@ class Runtime:
             generations = self.execution_generations
             blocked = self.blocked
             occupied = self.scheduler.resources()
+            cleaning = self.scheduler.cleaning_resources()
             execution_blocker = self.execution_blocker()
+            disk = self.disk.status
         if blocker:
             for job in queued:
                 job["scheduling_reason"] = blocker
@@ -423,6 +477,8 @@ class Runtime:
             reasons = queue.scheduling_reasons(
                 [job["id"] for job in queued], generations, blocked, occupied,
                 slots_full=len(occupied) >= settings.max_concurrent_jobs, execution_blocker=execution_blocker,
+                cleaning=cleaning, recovery_available=disk.recovery_available if disk.execution_blocker else True,
+                recovery_requires_checkout=self.checkout_can_recover if disk.execution_blocker else None,
             )
         finally:
             queue.db.close()
@@ -446,7 +502,9 @@ class Runtime:
 
         def admission_failed(name: str, state: str, error: str) -> None:
             with self.change_authorization():
-                self.store.admission(name, generation, state, self.redactor.text(error))
+                changed = self.store.admission(name, generation, state, self.redactor.text(error))
+            if changed:
+                self.request_repository_refresh()
             self.wake.set()
 
         @contextlib.contextmanager
@@ -457,9 +515,8 @@ class Runtime:
                 return (allowed(repo) and queue.state(job["id"]) in states
                         and (not slot.progress.get("unrestricted") or unrestricted(repo)))
 
-            with self.context_guard((name, job["kind"], job["issue"])), self.guard(
-                name, allowed=publishable, repository_id=job["github_id"],
-            ):
+            resource = (name, job["kind"], job["issue"])
+            with self.context_guard(resource), self.guard(name, allowed=publishable):
                 yield
 
         try:
@@ -470,11 +527,18 @@ class Runtime:
                 allowed=allowed, mutation_guard=mutation_guard, unrestricted_allowed=unrestricted,
                 cleanup_guard=partial(mutation_guard, cleanup=True),
                 admission_failed=admission_failed, context_guard=self.context_guard,
-                progress=partial(self.scheduler.update, slot),
+                progress=partial(self.scheduler.update, slot), require_disk_space=self.require_disk_space,
+                disk_blocked=lambda: self.disk.status.execution_blocker is not None,
             )
             self.run_slot_workflow(slot, runner, allowed)
         except RepositoryRemoved:
             queue.update(job, "cancelled")
+        except DiskSpaceUnavailable:
+            if queue.has_result(job):
+                with self.lock:
+                    if self.disk.status.execution_blocker:
+                        self.disk_deferred_jobs.add(job["id"])
+            queue.update(job, "queued")
         except (Incompatible, ExecutionLimitActive):
             queue.update(job, "queued")
         except Exception as error:
@@ -600,9 +664,12 @@ class Runtime:
         active = slots[0] if slots else None
         settings = self.store.settings()
         limit = settings.max_concurrent_jobs
-        paused = self.store.paused() or frozen(self.paths.root)
+        paused = self.store.paused()
         if result.get("effective_config") is not None:
-            result["effective_config"] = {**result["effective_config"], "max_concurrent_jobs": limit}
+            result["effective_config"] = {
+                **result["effective_config"], "max_concurrent_jobs": limit,
+                **{key: getattr(settings, key) for key in STORAGE_SETTINGS},
+            }
         if slots and result["phase"] == "idle":
             result["phase"] = "job execution"
         result.update(
@@ -624,7 +691,6 @@ class Runtime:
             running=self.healthy(),
             pid=os.getpid(),
             software=RUNNING_SOFTWARE,
-            update_quiescent=not slots and self.update_quiescent.is_set() and frozen(self.paths.root),
             desired_config=settings.model_dump(),
             last_repository_discovery=self.inventory.last_discovery(),
         )
@@ -679,18 +745,11 @@ class Runtime:
         return {slot["repository_id"]: slot["repository"] for slot in self.scheduler.snapshot()}
 
     @contextlib.contextmanager
-    def access_guard(self):
-        with claim_lock(self.paths.root):
-            if frozen(self.paths.root):
-                raise Conflict("Repository and invitation changes are paused for software activation")
-            yield
-
-    @contextlib.contextmanager
-    def inventory_guard(self):
+    def inventory_guard(self) -> Iterator[None]:
         # Discovery may fetch while an issue poll or Codex execution is active.
         # Only the inventory transaction needs to serialize with issue discovery
         # and job claims; a running job's name migration is deferred.
-        with self.cycle_lock, self.access_guard(), self.change_authorization():
+        with self.cycle_lock, self.change_authorization():
             yield
 
     def refresh_access(self, github: Any, invitations_due: bool, discovery_due: bool) -> set[int]:
@@ -734,11 +793,6 @@ class Runtime:
         try:
             while not self.stopping.is_set():
                 self.access_wake.clear()
-                if frozen(self.paths.root):
-                    with self.lock:
-                        self.discovery_requested = self.invitations_requested = True
-                    self.access_wake.wait(1)
-                    continue
                 cooldown = getattr(github, "retry_at", 0) - time.time()
                 if cooldown > 0:
                     self.access_wake.wait(min(cooldown, 60))
@@ -757,12 +811,9 @@ class Runtime:
                     deferred = self.refresh_access(github, invitations_due, discovery_due)
                     if discovery_due or deferred:
                         deferred_repositories = deferred
-                    try:
-                        with self.access_guard(), self.store.connection() as db:
-                            db.execute("INSERT OR REPLACE INTO polling_state VALUES ('rate_retry_at', ?)",
-                                       (str(getattr(github, "retry_at", 0)),))
-                    except Conflict:
-                        pass
+                    with self.store.connection() as db:
+                        db.execute("INSERT OR REPLACE INTO polling_state VALUES ('rate_retry_at', ?)",
+                                   (str(getattr(github, "retry_at", 0)),))
                 delay = max(0.1, min(next_discovery, next_invitations) - time.monotonic())
                 self.access_wake.wait(min(delay, 60))
         except Exception as error:
@@ -777,7 +828,6 @@ class Runtime:
         queue.enforce_inventory = True
         try:
             github = self.github
-            recover_pending = True
             settings = self.store.settings().model_dump()
             worker = DiscoveryWorker({**self.identity.model_dump(), **settings, "repositories": []}, github, queue,
                             state=self.paths.state, checkouts=self.paths.checkouts,
@@ -786,25 +836,14 @@ class Runtime:
                             admission_failed=self.admission_failed, context_guard=self.context_guard,
                             eligibility_guard=self.change_authorization)
             self.worker = worker
+            queue.recover_running(self.redactor)
+            self.store.recover_reconciliations()
+            self.recovered.set()
+            if self.garbage:
+                self.garbage.wake.set()
             worker.publish_status()
             while not self.stopping.is_set():
                 self.wake.clear()
-                with claim_lock(self.paths.root):
-                    maintenance = frozen(self.paths.root)
-                    if maintenance:
-                        if not self.scheduler.repositories():
-                            self.update_quiescent.set()
-                    else:
-                        self.update_quiescent.clear()
-                        if recover_pending:
-                            queue.recover_running(self.redactor)
-                            self.store.recover_reconciliations()
-                            recover_pending = False
-                if maintenance:
-                    worker.phase = "software update draining" if self.scheduler.repositories() else "software update paused"
-                    worker.publish_status()
-                    self.wake.wait(1)
-                    continue
                 if not self.inventory_initialized.is_set():
                     self.wake.wait(1)
                     continue

@@ -17,7 +17,6 @@ import pytest
 
 from agent_worker_service import workflow
 from agent_worker_service.github_client import RateLimitError
-from agent_worker_service.managed_update import claim_lock, gate_path, write_json
 from agent_worker_service.queue import Queue
 from agent_worker_service.runtime import Runtime
 from agent_worker_service.scheduler import ExecutionSlot, JobScheduler
@@ -286,17 +285,15 @@ def test_runtime_increases_decreases_and_drains_while_discovery_continues(
             paused = client.patch("/api/v1/worker", headers=AUTH, json={"paused": True}).json()
             assert paused["pause_pending"]
             assert paused["execution"]["active_count"] == 2
-            with claim_lock(service_paths.root):
-                write_json(gate_path(service_paths.root), {"id": "test", "block_mutations": False})
             release(gate, 1)
             wait_for(lambda: len(active(client)) == 1)
             partial = status(client)
             assert partial["active_job"] == partial["execution"]["active_jobs"][0]["job_id"]
-            assert not partial["update_quiescent"]
+            assert partial["pause_pending"] and not partial["paused"]
             assert len(turns(trace)) == 2
             assert account.repositories[FIRST].pull is None
             release(gate, 3)
-            wait_for(lambda: status(client)["update_quiescent"])
+            wait_for(lambda: status(client)["paused"])
             drained = status(client)
             assert drained["active_job"] is None and drained["paused"]
             assert account.repositories[THIRD].pull is not None
@@ -307,8 +304,6 @@ def test_runtime_increases_decreases_and_drains_while_discovery_continues(
                 attempt = details["execution"]["attempts"][0]
                 assert "account_changes" not in attempt
                 assert attempt["usage"]["total_tokens"] == 120
-            with claim_lock(service_paths.root):
-                gate_path(service_paths.root).unlink()
             gate.touch()
             assert client.patch("/api/v1/worker", headers=AUTH, json={"paused": False}).status_code == 200
             wait_for(lambda: len(turns(trace)) == 4 and not active(client))
@@ -558,10 +553,9 @@ def test_github_cooldown_retries_only_publication_and_keeps_slot(
             assert account.rate_limited.wait(5)
             wait_for(lambda: any(slot["phase"] == "publication cooldown" for slot in active(client)))
             assert len(turns(trace)) == 1
-            with claim_lock(service_paths.root):
-                write_json(gate_path(service_paths.root), {"id": "test", "block_mutations": False})
-            assert not status(client)["update_quiescent"]
-            wait_for(lambda: status(client)["update_quiescent"])
+            paused = client.patch("/api/v1/worker", headers=AUTH, json={"paused": True}).json()
+            assert paused["pause_pending"]
+            wait_for(lambda: status(client)["paused"])
             assert account.repositories[FIRST].pull is not None
             assert len(turns(trace)) == 1
             assert jobs(client)[0]["state"] == "review"

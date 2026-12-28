@@ -5,9 +5,8 @@ import { write } from '../api/client'
 import type { Config, Settings } from '../api/types'
 import { Feedback, Heading, useAction } from '../components/Common'
 import { InvitationManager } from './Invitations'
-import { SoftwareUpdate } from './Software'
 
-const tabs = { general: 'General', codex: 'Codex', github: 'GitHub', software: 'Software Update' }
+const tabs = { general: 'General', codex: 'Codex', github: 'GitHub', storage: 'Storage' }
 type Interval =
   'interval' | 'notification_overlap' | 'repository_discovery_interval' | 'invitation_poll_interval'
 interface Draft {
@@ -62,6 +61,33 @@ function Editor({ config, tab }: { config: Config; tab: string }) {
           />
           <span className="input-group-text">seconds</span>
           {invalid && <span className="invalid-feedback">Enter a whole number from 1 to 86400.</span>}
+        </span>
+      </label>
+    )
+  }
+  function storageNumber(
+    key: 'gc_interval' | 'checkout_retention_hours' | 'artifact_retention_hours' |
+      'low_disk_warning_gib' | 'minimum_free_space_gib',
+    label: string,
+    unit: string,
+    min: number,
+    max: number,
+  ) {
+    return (
+      <label>
+        {label}
+        <span className="input-group">
+          <input
+            className="form-control"
+            type="number"
+            required
+            min={min}
+            max={max}
+            step={key === 'gc_interval' ? 1 : 'any'}
+            value={values[key]}
+            onChange={(event) => edit({ [key]: Number(event.target.value) })}
+          />
+          <span className="input-group-text">{unit}</span>
         </span>
       </label>
     )
@@ -225,6 +251,26 @@ function Editor({ config, tab }: { config: Config; tab: string }) {
               Automatically accept trusted invitations
             </label>
           </section>
+          <section id="storage" hidden={tab !== 'storage'}>
+            <h2>Checkout storage</h2>
+            <label className="form-check mb-3">
+              <input
+                type="checkbox"
+                className="form-check-input"
+                checked={values.automatic_gc_enabled}
+                onChange={(event) => edit({ automatic_gc_enabled: event.target.checked })}
+              />
+              Automatic garbage collection
+            </label>
+            <div className="filters">
+              {storageNumber('gc_interval', 'Cleanup interval', 'seconds', 1, 604800)}
+              {storageNumber('checkout_retention_hours', 'Completed checkout retention', 'hours', 0, 87600)}
+              {storageNumber('artifact_retention_hours', 'Inactive development artifact retention', 'hours', 0, 87600)}
+              {storageNumber('low_disk_warning_gib', 'Low disk warning', 'GiB', 0, 1048576)}
+              {storageNumber('minimum_free_space_gib', 'Minimum free space for execution', 'GiB', 0, 1048576)}
+            </div>
+            <p className="form-text mt-2">Preview and run manual cleanup from Resource usage on the dashboard.</p>
+          </section>
           {stale && (
             <p role="alert" className="alert alert-warning mt-3">
               Newer settings are available. Your edits have been preserved.{' '}
@@ -266,7 +312,7 @@ function Editor({ config, tab }: { config: Config; tab: string }) {
 }
 export function SettingsPage() {
   const [params, set] = useSearchParams()
-  const selected = params.get('tab') || (params.has('source') ? 'software' : 'general')
+  const selected = params.get('tab') || 'general'
   const tab = Object.hasOwn(tabs, selected) ? selected : 'general'
   const config = useResource<Config>('config', 'configuration.changed')
   return (
@@ -284,11 +330,8 @@ export function SettingsPage() {
           </button>
         ))}
       </nav>
-      <div hidden={tab === 'software'}>
-        <Feedback resource={config} />
-        {config.data && <Editor config={config.data} tab={tab} />}
-      </div>
-      {tab === 'software' && <SoftwareUpdate />}
+      <Feedback resource={config} />
+      {config.data && <Editor config={config.data} tab={tab} />}
     </>
   )
 }

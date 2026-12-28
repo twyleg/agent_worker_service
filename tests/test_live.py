@@ -12,17 +12,32 @@ from typing import Any
 
 import anyio
 import pytest
+import uvicorn
+from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
+from test_service import (
+    AUTH,
+    MACHINE,
+    MANAGEMENT,
+    REGISTER,
+    REPO,
+    FakeGitHub,
+    admit,
+    connect,
+    state,
+    wait_for,
+)
+from test_service import fake_codex as fake_codex  # noqa: PLC0414
+from test_service import local_remote as local_remote  # noqa: PLC0414
+from test_service import service_paths as service_paths  # noqa: PLC0414
 
+from agent_worker_service import web
 from agent_worker_service.config import Paths
-from agent_worker_service.live import ChangeHub, MAX_JOB_IDS
+from agent_worker_service.live import MAX_JOB_IDS, ChangeHub
 from agent_worker_service.log_stream import read_log
 from agent_worker_service.redaction import Redactor
+from agent_worker_service.runtime import Runtime
 from agent_worker_service.store import Store
-from test_service import (
-    AUTH, MACHINE, MANAGEMENT, REGISTER, REPO, FakeGitHub, admit, connect,
-    fake_codex, local_remote, service_paths, state, wait_for,
-)
 
 ORIGIN = {"Origin": "http://testserver"}
 BASIC = {"Authorization": "Basic " + base64.b64encode(f"admin:{MANAGEMENT}".encode()).decode()}
@@ -71,6 +86,65 @@ def test_websocket_rejects_untrusted_access(service_paths, headers):
             with client.websocket_connect("/api/v1/ws", headers=headers):
                 pytest.fail("Unauthenticated or cross-origin socket was accepted")
         assert error.value.code == 1008
+
+
+@pytest.mark.parametrize(
+    "peer,extra_headers,accepted",
+    [
+        ("192.168.1.10", AUTH | {"Origin": "https://worker.example"}, True),
+        ("2001:db8:1::10", AUTH | {"Origin": "https://worker.example"}, True),
+        ("192.168.1.11", AUTH | {"Origin": "https://worker.example"}, False),
+        ("192.168.1.10", {"Origin": "https://worker.example"}, False),
+        ("192.168.1.10", AUTH, False),
+        ("192.168.1.10", AUTH | {"Origin": "https://other.example"}, False),
+    ],
+)
+def test_websocket_origin_through_uvicorn_proxy_headers(
+    service_paths: Paths,
+    monkeypatch: pytest.MonkeyPatch,
+    peer: str,
+    extra_headers: dict[str, str],
+    accepted: bool,
+) -> None:
+    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "192.168.1.10,2001:db8:1::/48")
+    app = web.create_app(
+        service_paths, runtime=Runtime(service_paths, github=FakeGitHub())
+    )
+    config = uvicorn.Config(app, log_config=None)
+    config.load()
+    headers = {
+        "Host": "worker.example",
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-For": "192.168.1.10",
+        **extra_headers,
+    }
+    with TestClient(config.loaded_app, client=(peer, 12345)) as client:
+        if accepted:
+            with client.websocket_connect("/api/v1/ws", headers=headers) as socket:
+                receive(socket, "sync")
+        else:
+            with (
+                pytest.raises(WebSocketDisconnect) as error,
+                client.websocket_connect("/api/v1/ws", headers=headers),
+            ):
+                pytest.fail("WebSocket handshake was accepted")
+            assert error.value.code == 1008
+
+
+def test_loopback_websocket_through_default_uvicorn_configuration(
+    service_paths: Paths,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+    app = web.create_app(
+        service_paths, runtime=Runtime(service_paths, github=FakeGitHub())
+    )
+    config = uvicorn.Config(app, log_config=None)
+    config.load()
+    # A local SSH tunnel presents the same loopback peer to the backend.
+    client = TestClient(config.loaded_app, client=("127.0.0.1", 12345))
+    with client, client.websocket_connect("/api/v1/ws", headers=ORIGIN | BASIC) as socket:
+        receive(socket, "sync")
 
 
 def test_multiple_clients_receive_committed_changes_and_reconnect(service_paths: Paths) -> None:
@@ -331,7 +405,7 @@ def test_long_log_line_is_delivered_whole_for_redaction(tmp_path: Path):
 
 
 def test_reconciliation_runs_during_codex_and_updates_live(
-    service_paths: Paths, fake_codex: tuple[Path, Path], local_remote: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+    service_paths: Paths, fake_codex: tuple[Path, Path], local_remote: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
 
     trace, gate = fake_codex

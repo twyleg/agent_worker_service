@@ -5,7 +5,7 @@ import contextlib
 import json
 import logging
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Collection, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -271,7 +271,7 @@ class Queue:
     def has_blocking_investigations(self, repo: str) -> bool:
         return self.db.execute(self.blocking_investigations + " AND repo=?", (repo,)).fetchone() is not None
 
-    scheduling_query = f"""SELECT jobs.*, repositories.github_id, repositories.generation,
+    scheduling_query = f"""SELECT jobs.*, repositories.github_id, repositories.generation, repositories.checkout_namespace,
         CASE
             WHEN repositories.github_id IS NULL OR repositories.state!='ready' OR repositories.blacklisted!=0
                 THEN 'Repository monitoring or access is unavailable'
@@ -292,7 +292,11 @@ class Queue:
         WHERE jobs.state='queued'"""
 
     def claim_blocker(self, job: sqlite3.Row, generations: dict[str, str], blocked: set[str],
-                      occupied: set[ResourceKey], execution_blocker: str | None) -> str | None:
+                      occupied: set[ResourceKey], execution_blocker: str | None, *,
+                      cleaning: Collection[ResourceKey] = (), recovery_available: bool = True,
+                      recovery_requires_checkout: Callable[[sqlite3.Row], bool] | None = None) -> str | None:
+        if resource_key(job) in cleaning:
+            return "Waiting for checkout garbage collection"
         if resource_key(job) in occupied:
             return "Another job owns this resource"
         if job["database_blocker"]:
@@ -301,25 +305,35 @@ class Queue:
             return "Waiting for refreshed repository admission"
         if job["repo"] in blocked:
             return "Repository discovery failed"
-        if execution_blocker and not self.has_result(job):
-            return execution_blocker
+        if execution_blocker:
+            if not recovery_available or not self.has_result(job):
+                return execution_blocker
+            if recovery_requires_checkout is not None and not recovery_requires_checkout(job):
+                return execution_blocker
         return None
 
     def scheduling_reasons(self, job_ids: list[int], generations: dict[str, str], blocked: set[str],
                            occupied: set[ResourceKey], *, slots_full: bool,
-                           execution_blocker: str | None) -> dict[int, str]:
+                           execution_blocker: str | None, cleaning: Collection[ResourceKey] = (),
+                           recovery_available: bool = True,
+                           recovery_requires_checkout: Callable[[sqlite3.Row], bool] | None = None) -> dict[int, str]:
         placeholders = ", ".join("?" for _ in job_ids)
         rows = self.db.execute(self.scheduling_query + f" AND jobs.id IN ({placeholders})", job_ids)
         reasons = {}
         for job in rows:
-            reason = self.claim_blocker(job, generations, blocked, occupied, execution_blocker)
+            reason = self.claim_blocker(
+                job, generations, blocked, occupied, execution_blocker, cleaning=cleaning,
+                recovery_available=recovery_available, recovery_requires_checkout=recovery_requires_checkout,
+            )
             if reason is None:
                 reason = "All execution slots are occupied" if slots_full else "Waiting for the scheduler"
             reasons[job["id"]] = reason
         return reasons
 
     def claim(self, generations: dict[str, str], blocked: set[str], occupied: set[ResourceKey], *,
-              execution_available: bool) -> sqlite3.Row | None:
+              execution_available: bool, cleaning: Collection[ResourceKey] = (),
+              recovery_available: bool = True,
+              recovery_requires_checkout: Callable[[sqlite3.Row], bool] | None = None) -> sqlite3.Row | None:
         execution_blocker = None if execution_available else "Waiting for Codex availability"
         with self.job_changes():
             self.db.execute("BEGIN IMMEDIATE")
@@ -327,7 +341,10 @@ class Queue:
             # defers moving its job history while a resource is reserved.
             candidates = self.db.execute(self.scheduling_query + " ORDER BY jobs.id")
             for job in candidates:
-                if self.claim_blocker(job, generations, blocked, occupied, execution_blocker):
+                if self.claim_blocker(
+                    job, generations, blocked, occupied, execution_blocker, cleaning=cleaning,
+                    recovery_available=recovery_available, recovery_requires_checkout=recovery_requires_checkout,
+                ):
                     continue
                 self.db.execute("UPDATE jobs SET state='running', error='' WHERE id=?", (job["id"],))
                 return job

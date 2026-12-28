@@ -215,7 +215,7 @@ def test_poll_blocks_unsafe_repository_and_wrong_account(environment: Any) -> No
     worker.poll()
     assert worker.errors and queue.next() is None
     github.login = "manager"
-    worker.authenticated = False  # A new service authenticates before discovery.
+    worker.agent = None  # A new service authenticates before discovery.
     with pytest.raises(RuntimeError, match="Machine token must authenticate"):
         reconcile_poll(worker)
 

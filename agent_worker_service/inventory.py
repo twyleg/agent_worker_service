@@ -14,9 +14,16 @@ from typing import Any
 from agent_worker_service.context import validate_identity, validate_repo
 from agent_worker_service.github_client import RateLimitError
 from agent_worker_service.protection import (
+    Ownership,
+    ProtectionStatus,
     RepositoryAdmissionError,
+    RepositoryOwner,
     authenticate,
-    check_repository,
+    check_branch_protection,
+    positive_id,
+    repository_metadata,
+    repository_owner,
+    require_repository_access,
 )
 from agent_worker_service.redaction import Redactor
 from agent_worker_service.store import Conflict, Store
@@ -25,9 +32,10 @@ REPOSITORY_HISTORY_TABLES = ("jobs", "responsibilities", "observations", "invest
 
 
 def github_id(value: Any) -> int:
-    if type(value) is not int or value < 1:
+    identifier = positive_id(value)
+    if identifier is None:
         raise ValueError("Invalid GitHub identity")
-    return value
+    return identifier
 
 
 @dataclass(frozen=True)
@@ -36,18 +44,18 @@ class DiscoveredRepository:
     full_name: str
     visibility: str
     permissions: dict[str, Any]
+    owner: RepositoryOwner
+    ownership: Ownership
+    protection: ProtectionStatus
     state: str
     error: str
 
 
 class Inventory:
-    def __init__(self, store: Store, identity: dict, redactor: Redactor,
-                 write_guard: Callable[[], AbstractContextManager] = contextlib.nullcontext) -> None:
+    def __init__(self, store: Store, identity: dict, redactor: Redactor) -> None:
         self.store = store
         self.identity = identity
         self.redactor = redactor
-        self.write_guard = write_guard
-        self.verified: set[int] = set()
         with store.connection() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS inventory_metadata (key TEXT PRIMARY KEY, value REAL);
@@ -65,48 +73,62 @@ class Inventory:
             return row[0] if row else None
 
     def fetch_repositories(self, github: Any) -> dict[int, DiscoveredRepository]:
-        authenticate(github, self.identity)
+        agent = authenticate(github, self.identity)
         records: dict[int, DiscoveredRepository] = {}
-        names = set()
-        previous_records = {row["github_id"]: row for row in self.store.repositories()}
+        listed: dict[int, tuple[Any, ...]] = {}
+        names: set[str] = set()
         for item in github.get_accessible_repositories():
             identifier = github_id(item["id"])
             name = validate_repo(item["full_name"]).lower()
             if type(item["private"]) is not bool:
                 raise ValueError("Invalid GitHub repository visibility")
-            visibility = "private" if item["private"] else "public"
-            permissions = item.get("permissions") or {}
-            if not isinstance(permissions, dict):
-                raise TypeError("Invalid GitHub repository permissions")
-            if identifier in records:
-                duplicate = records[identifier]
-                if duplicate.name != name or duplicate.visibility != visibility or duplicate.permissions != permissions:
+            identity = (name, item["private"], item.get("permissions") or {}, repository_owner(item),
+                        bool(item.get("archived")), bool(item.get("disabled")))
+            if identifier in listed:
+                if identity != listed[identifier]:
                     raise ValueError("Conflicting GitHub repository records")
                 continue
             if name in names:
                 raise ValueError("Conflicting GitHub repository names")
+            listed[identifier] = identity
             names.add(name)
-            state, error = "ready", ""
-            previous = previous_records.get(identifier)
-            if permissions.get("push") is not True or permissions.get("admin") is not False:
-                state, error = "insufficient", "Requires write access without administrator privileges"
-            elif item.get("archived") or item.get("disabled"):
-                state, error = "blocked", "Repository is archived or disabled"
-            elif (identifier not in self.verified or not previous or previous["name"] != name
-                  or previous["state"] != "ready"):
-                try:
-                    metadata = check_repository(github, name)
-                    if metadata.get("id") != identifier:
-                        raise ValueError("Repository identity changed during discovery")
-                    self.verified.add(identifier)
-                except RepositoryAdmissionError as exc:
-                    state, error = exc.state, self.redactor.text(str(exc))
-                except RuntimeError as exc:
-                    # The complete repository listing is valid. Admission can
-                    # be retried independently for this repository.
-                    state, error = "blocked", self.redactor.text(str(exc))
-            records[identifier] = DiscoveredRepository(name, item["full_name"], visibility, permissions, state, error)
+            records[identifier] = self.assess_repository(github, name, item, agent)
         return records
+
+    def assess_repository(
+        self, github: Any, name: str, listed: dict[str, Any], agent: dict[str, Any]
+    ) -> DiscoveredRepository:
+        metadata = listed
+        owner = repository_owner(metadata)
+        ownership = owner.ownership(agent)
+        protection: ProtectionStatus = "unknown"
+        state, error = "ready", ""
+        try:
+            require_repository_access(name, metadata, ownership == "agent")
+            metadata = repository_metadata(github, name)
+            owner = repository_owner(metadata)
+            ownership = owner.ownership(agent)
+            require_repository_access(name, metadata, ownership == "agent")
+            if metadata.get("id") != listed["id"]:
+                raise RepositoryAdmissionError("Repository identity changed during discovery", "inaccessible")
+            protection = check_branch_protection(
+                github, name, metadata, agent_owned=ownership == "agent", observe_optional=True
+            )
+        except RateLimitError:
+            raise
+        except RepositoryAdmissionError as exc:
+            state, error = exc.state, self.redactor.text(str(exc))
+            protection = exc.protection
+        except RuntimeError as exc:
+            # Retry a repository's failed check independently of the rest of the listing.
+            state, error = "blocked", self.redactor.text(str(exc))
+        permissions = metadata.get("permissions") or {}
+        if not isinstance(permissions, dict):
+            raise TypeError("Invalid GitHub repository permissions")
+        return DiscoveredRepository(
+            name, listed["full_name"], "private" if listed["private"] else "public",
+            permissions, owner, ownership, protection, state, error,
+        )
 
     def resolve_legacy_repositories(self, github: Any, records: dict[int, DiscoveredRepository]) -> dict[str, int]:
         by_name = {record.name: identifier for identifier, record in records.items()}
@@ -157,6 +179,7 @@ class Inventory:
 
     def discover(self, github: Any, admission_lock: AbstractContextManager | None = None,
                  active_repositories: Callable[[], dict[int, str]] = dict) -> set[int]:
+        generations = {row["github_id"]: row["generation"] for row in self.store.repositories()}
         records = self.fetch_repositories(github)
         resolved = self.resolve_legacy_repositories(github, records)
         names = {record.name for record in records.values()}
@@ -177,11 +200,24 @@ class Inventory:
                 records = {key: value for key, value in records.items()
                            if key not in deferred and value.name not in reserved}
                 names = {record.name for record in records.values()}
-            for row in db.execute("SELECT github_id, name, state FROM repositories").fetchall():
-                target = records.get(row["github_id"])
-                if row["state"] == "ready" and (not target or target.name != row["name"] or target.state != "ready"):
+            stale = set()
+            for row in db.execute("SELECT * FROM repositories").fetchall():
+                identifier = row["github_id"]
+                target = records.get(identifier)
+                if (target and target.name == row["name"] and target.state == "ready"
+                        and row["state"] != "ready" and generations.get(identifier) != row["generation"]):
+                    # An execution check revoked admission after discovery started.
+                    stale.add(identifier)
+                    continue
+                owner_changed = target and (
+                    row["owner_id"], row["owner_type"], row["ownership"]
+                ) != (target.owner.id, target.owner.type, target.ownership)
+                if row["state"] == "ready" and (
+                    not target or target.name != row["name"] or target.state != "ready" or owner_changed
+                ):
                     db.execute("UPDATE repositories SET generation=? WHERE name=?", (uuid.uuid4().hex, row["name"]))
-            db.execute("UPDATE repositories SET state='inaccessible' WHERE state!='inaccessible'")
+                if not target or target.name != row["name"]:
+                    db.execute("UPDATE repositories SET state='inaccessible' WHERE name=?", (row["name"],))
             # Vacate names before assigning current names. The same name can
             # belong to a different repository after a transfer or deletion.
             # Park history under its immutable ID until access is restored.
@@ -191,6 +227,8 @@ class Inventory:
                 if (target and target.name != row["name"]) or (not target and row["name"] in names):
                     self.move_repository(db, row, f"@{identifier}", None)
             for identifier, record in records.items():
+                if identifier in stale:
+                    continue
                 name = record.name
                 previous = db.execute("SELECT * FROM repositories WHERE github_id=?", (identifier,)).fetchone()
                 named = db.execute("SELECT * FROM repositories WHERE name=?", (name,)).fetchone()
@@ -212,16 +250,20 @@ class Inventory:
                 db.execute("""
                     INSERT INTO repositories(name, generation, state, error, approved_at, github_id,
                                              visibility, permissions, discovered_at, original_name,
-                                             original_url_name, last_name, checkout_namespace)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                             original_url_name, last_name, checkout_namespace,
+                                             owner_id, owner_type, owner_login, ownership, branch_protection)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(name) DO UPDATE SET github_id=excluded.github_id, state=excluded.state,
                         error=excluded.error, visibility=excluded.visibility, permissions=excluded.permissions,
                         discovered_at=excluded.discovered_at, last_name=excluded.last_name,
+                        owner_id=excluded.owner_id, owner_type=excluded.owner_type, owner_login=excluded.owner_login,
+                        ownership=excluded.ownership, branch_protection=excluded.branch_protection,
                         checkout_namespace=COALESCE(repositories.checkout_namespace, excluded.checkout_namespace),
                         original_name=COALESCE(repositories.original_name, excluded.original_name),
                         original_url_name=COALESCE(repositories.original_url_name, excluded.original_url_name)
                 """, (name, uuid.uuid4().hex, record.state, record.error, now, identifier,
-                      record.visibility, json.dumps(record.permissions), now, name, record.full_name, name, namespace))
+                      record.visibility, json.dumps(record.permissions), now, name, record.full_name, name, namespace,
+                      record.owner.id, record.owner.type, record.owner.login, record.ownership, record.protection))
                 db.execute("INSERT OR IGNORE INTO repository_aliases VALUES (?, ?)", (identifier, name))
             db.execute("REPLACE INTO inventory_metadata VALUES ('discovery', ?)", (now,))
         self.store.notify("repositories.changed")
@@ -260,12 +302,12 @@ class Inventory:
         if expected_id is not None and identifier != expected_id:
             raise Conflict("Inviter username no longer identifies the selected GitHub user")
         canonical = validate_identity(user["login"])
-        with self.write_guard(), self.store.connection() as db:
+        with self.store.connection() as db:
             db.execute("REPLACE INTO trusted_inviters VALUES (?, ?)", (identifier, canonical))
         self.store.notify("configuration.changed")
 
     def untrust(self, identifier: int) -> None:
-        with self.write_guard(), self.store.connection() as db:
+        with self.store.connection() as db:
             db.execute("DELETE FROM trusted_inviters WHERE id=?", (identifier,))
         self.store.notify("configuration.changed")
 
@@ -297,7 +339,7 @@ class Inventory:
                 "permission": item.get("permissions"),
                 "created_at": item.get("created_at"),
             })
-        with self.write_guard(), self.store.connection() as db:
+        with self.store.connection() as db:
             before = db.total_changes
             pending = {row[0] for row in db.execute("SELECT id FROM invitations WHERE state='pending'")}
             for record in records:
@@ -327,13 +369,12 @@ class Inventory:
                           or (expected_inviter_id is not None and current["inviter_id"] != expected_inviter_id)):
             return False
         try:
-            with self.write_guard():
-                github.api(f"user/repository_invitations/{identifier}", "PATCH" if accept else "DELETE")
-                with self.store.connection() as db:
-                    db.execute("UPDATE invitations SET state=?, processed_at=?, automatic=?, error='' WHERE id=?",
-                               ("accepted" if accept else "declined", time.time(), automatic, identifier))
+            github.api(f"user/repository_invitations/{identifier}", "PATCH" if accept else "DELETE")
+            with self.store.connection() as db:
+                db.execute("UPDATE invitations SET state=?, processed_at=?, automatic=?, error='' WHERE id=?",
+                           ("accepted" if accept else "declined", time.time(), automatic, identifier))
         except RuntimeError as error:
-            with self.write_guard(), self.store.connection() as db:
+            with self.store.connection() as db:
                 db.execute("UPDATE invitations SET error=? WHERE id=?",
                            (self.redactor.text(str(error)), identifier))
             self.store.notify("configuration.changed")
