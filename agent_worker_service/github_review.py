@@ -91,6 +91,17 @@ def marker(task: dict[str, Any]) -> str:
 
 def published(task: dict[str, Any], reviews: list[dict[str, Any]], developer: str) -> bool:
     expected = marker(task)
+    for review in reviews:
+        if (
+            not isinstance(review, dict)
+            or not {"body", "state", "user"} <= review.keys()
+            or (review["body"] is not None and not isinstance(review["body"], str))
+            or not isinstance(review["state"], str)
+            or (review["user"] is not None and (
+                not isinstance(review["user"], dict) or not isinstance(review["user"].get("login"), str)
+            ))
+        ):
+            raise ValueError("Incomplete GitHub review history; retry context investigation")
     return any(
         (review.get("body") or "").rstrip().endswith(expected)
         and (review.get("user") or {}).get("login", "").lower() == developer.lower()

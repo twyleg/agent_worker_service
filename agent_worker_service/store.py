@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import sqlite3
 import time
 import uuid
+from collections.abc import Collection
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -18,6 +20,7 @@ from agent_worker_service.queue import Queue
 
 # Keep the latest request's diagnostic output bounded for live dashboard refreshes.
 RECONCILIATION_LOG_LIMIT = 65536
+LOGGER = logging.getLogger(__name__)
 
 
 def reconciliation_log_line(message: str) -> str:
@@ -86,6 +89,7 @@ class Store:
                     ("reconciliation_result_error", "TEXT NOT NULL DEFAULT ''"),
                     ("reconciliation_retry_at", "REAL NOT NULL DEFAULT 0"),
                     ("reconciliation_log", "TEXT NOT NULL DEFAULT ''"),
+                    ("recovery_status", "TEXT"),
                 ):
                     if name not in columns:
                         queue.db.execute(f"ALTER TABLE repositories ADD COLUMN {name} {definition}")
@@ -174,10 +178,20 @@ class Store:
         with self.connection() as db:
             return [dict(row) for row in db.execute("SELECT * FROM repositories ORDER BY name")]
 
+    def investigations(self) -> dict[str, list[dict]]:
+        pending: dict[str, list[dict]] = {}
+        with self.connection() as db:
+            for repo, kind, number, blocking in db.execute(
+                "SELECT repo, kind, number, kind!='closure' FROM investigations ORDER BY repo, kind, number"
+            ):
+                pending.setdefault(repo, []).append({"kind": kind, "number": number, "blocking": bool(blocking)})
+        return pending
+
     def recover_reconciliations(self) -> None:
         with self.connection() as db:
             changed = db.execute(
                 "UPDATE repositories SET reconciliation_status='queued', "
+                "recovery_status=CASE WHEN recovery_status IN ('resetting','reconciling') THEN 'requested' ELSE recovery_status END, "
                 "reconciliation_log=substr(reconciliation_log || ?, -?) WHERE reconciliation_status='running'",
                 (reconciliation_log_line("Interrupted by service restart; queued for retry"), RECONCILIATION_LOG_LIMIT),
             ).rowcount
@@ -185,7 +199,7 @@ class Store:
             self.notify("repositories.changed")
             self.notify("worker.changed")
 
-    def request_reconciliation(self, identifier: int) -> None:
+    def request_reconciliation(self, identifier: int, *, reset: bool = False) -> None:
         if type(identifier) is not int or not 0 < identifier <= 2**63 - 1:
             raise ValueError("Invalid GitHub repository identity")
         with self.connection() as db:
@@ -195,34 +209,102 @@ class Store:
                 raise Missing("Repository is unknown")
             if record["state"] != "ready" or record["blacklisted"]:
                 raise Conflict("Repository is not monitored or accessible")
-            if record["reconciliation_status"] in ("queued", "running"):
+            status = record["reconciliation_status"]
+            recovery = record["recovery_status"]
+            if recovery and recovery != "completed":
+                if not reset:
+                    raise Conflict("Repository discovery recovery is required. Use Reset and reconcile.")
+                if recovery != "failed":
+                    return
+            if reset and status == "running":
+                # The discovery thread finishes its current scan before it can
+                # claim the reset. Execution claims are blocked immediately.
+                db.execute(
+                    "UPDATE repositories SET recovery_status='requested', "
+                    "reconciliation_log=substr(reconciliation_log || ?, -?) WHERE github_id=?",
+                    (reconciliation_log_line("Reset requested. Waiting for current reconciliation"),
+                     RECONCILIATION_LOG_LIMIT, identifier),
+                )
+            elif reset or status not in ("queued", "running"):
+                message = "Reset requested" if reset else "Reconciliation requested; waiting for worker"
+                db.execute(
+                    "UPDATE repositories SET reconciliation_status='queued', reconciliation_requested=?, "
+                    "reconciliation_started=NULL, reconciliation_error='', reconciliation_retry_at=0, "
+                    "reconciliation_log=?, recovery_status=? WHERE github_id=?",
+                    (time.time(), reconciliation_log_line(message), "requested" if reset else None, identifier),
+                )
+            else:
                 return
-            db.execute(
-                "UPDATE repositories SET reconciliation_status='queued', reconciliation_requested=?, "
-                "reconciliation_started=NULL, reconciliation_error='', reconciliation_retry_at=0, "
-                "reconciliation_log=? WHERE github_id=?",
-                (time.time(), reconciliation_log_line("Reconciliation requested; waiting for worker"), identifier),
-            )
         self.notify("repositories.changed")
         self.notify("worker.changed")
+        if reset:
+            LOGGER.info("Repository=%s id=%s discovery reset requested", record["name"], identifier)
 
-    def claim_reconciliation(self) -> dict | None:
+    def claim_reconciliation(self, active_repositories: Collection[int] = (), *, normal_available: bool = True) -> dict | None:
+        claimed = None
+        waiting = []
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            record = db.execute(
+            candidates = db.execute(
                 "SELECT * FROM repositories WHERE reconciliation_status='queued' AND state='ready' "
                 "AND blacklisted=0 AND github_id IS NOT NULL AND reconciliation_retry_at<=? "
                 "AND NOT EXISTS (SELECT 1 FROM repositories WHERE reconciliation_status='running') "
-                "ORDER BY reconciliation_requested, github_id LIMIT 1", (time.time(),),
+                "ORDER BY reconciliation_requested, github_id", (time.time(),),
+            ).fetchall()
+            for record in candidates:
+                identifier = record["github_id"]
+                reset = record["recovery_status"] in ("requested", "waiting")
+                if reset and identifier in active_repositories:
+                    if record["recovery_status"] != "waiting":
+                        db.execute(
+                            "UPDATE repositories SET recovery_status='waiting', "
+                            "reconciliation_log=substr(reconciliation_log || ?, -?) WHERE github_id=?",
+                            (reconciliation_log_line("Waiting for active jobs"), RECONCILIATION_LOG_LIMIT, identifier),
+                        )
+                        waiting.append((record["name"], identifier))
+                    continue
+                if not reset and not normal_available:
+                    continue
+                phase = "resetting" if reset else None
+                message = "Resetting discovery state" if reset else "Reconciliation started"
+                db.execute(
+                    "UPDATE repositories SET reconciliation_status='running', reconciliation_started=?, "
+                    "reconciliation_error='', recovery_status=?, "
+                    "reconciliation_log=substr(reconciliation_log || ?, -?) WHERE github_id=?",
+                    (time.time(), phase, reconciliation_log_line(message), RECONCILIATION_LOG_LIMIT, identifier),
+                )
+                claimed = dict(record, recovery_status=phase)
+                break
+        for repo, identifier in waiting:
+            LOGGER.info("Repository=%s id=%s recovery waiting for active jobs", repo, identifier)
+        if claimed or waiting:
+            self.notify("repositories.changed")
+            self.notify("worker.changed")
+        return claimed
+
+    def reset_discovery(self, identifier: int, generation: str) -> int:
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            record = db.execute(
+                "SELECT name FROM repositories WHERE github_id=? AND generation=? AND state='ready' "
+                "AND blacklisted=0 AND reconciliation_status='running' AND recovery_status='resetting'",
+                (identifier, generation),
             ).fetchone()
             if record is None:
-                return None
-            db.execute("UPDATE repositories SET reconciliation_status='running', reconciliation_started=?, "
-                       "reconciliation_error='', reconciliation_log=substr(reconciliation_log || ?, -?) WHERE github_id=?",
-                       (time.time(), reconciliation_log_line("Reconciliation started"), RECONCILIATION_LOG_LIMIT, record["github_id"]))
+                raise Conflict("Repository admission changed before discovery reset")
+            repo = record["name"]
+            cleared = db.execute("DELETE FROM investigations WHERE repo=?", (repo,)).rowcount
+            for table in ("associations", "responsibilities", "observations"):
+                db.execute(f"DELETE FROM {table} WHERE repo=?", (repo,))
+            db.execute(
+                "UPDATE repositories SET recovery_status='reconciling', "
+                "reconciliation_log=substr(reconciliation_log || ?, -?) WHERE github_id=?",
+                (reconciliation_log_line(f"Discovery state reset. Cleared {cleared} investigations. Reconciling repository"),
+                 RECONCILIATION_LOG_LIMIT, identifier),
+            )
         self.notify("repositories.changed")
         self.notify("worker.changed")
-        return dict(record)
+        return cleared
 
     def log_reconciliation(self, identifier: int, message: str) -> None:
         with self.connection() as db:
@@ -234,21 +316,41 @@ class Store:
         if changed:
             self.notify("repositories.changed")
 
-    def finish_reconciliation(self, identifier: int, error: str = "", retry_at: float = 0) -> None:
+    def finish_reconciliation(self, identifier: int, error: str = "", retry_at: float = 0, *, reset: bool = False) -> None:
         now = time.time()
         status = "queued" if retry_at else "failed" if error else "succeeded"
         message = f"Retry pending: {error}" if retry_at else f"Failed: {error}" if error else "Reconciliation completed successfully"
+        recovery = ("requested" if retry_at else "failed" if error else "completed") if reset else None
+        if recovery == "completed":
+            message += ". Recovery completed and scheduling restored"
         with self.connection() as db:
-            db.execute(
-                "UPDATE repositories SET reconciliation_status=?, reconciliation_error=?, reconciliation_retry_at=?, "
-                "reconciliation_finished=?, reconciliation_result=?, reconciliation_result_error=?, "
-                "last_reconciliation=CASE WHEN ?='succeeded' THEN ? ELSE last_reconciliation END, "
+            # A reset submitted during a normal scan takes precedence over its
+            # result. Keep the claim blocked between those two operations.
+            promoted = not reset and db.execute(
+                "UPDATE repositories SET reconciliation_status='queued', reconciliation_started=NULL, "
+                "reconciliation_retry_at=0, reconciliation_error='', "
                 "reconciliation_log=substr(reconciliation_log || ?, -?) "
-                "WHERE github_id=? AND reconciliation_status='running'",
-                (status, error, retry_at, now, "retry pending" if retry_at else status, error, status, now, reconciliation_log_line(message), RECONCILIATION_LOG_LIMIT, identifier),
-            )
+                "WHERE github_id=? AND reconciliation_status='running' AND recovery_status='requested'",
+                (reconciliation_log_line(message), RECONCILIATION_LOG_LIMIT, identifier),
+            ).rowcount
+            if not promoted:
+                db.execute(
+                    "UPDATE repositories SET reconciliation_status=?, reconciliation_error=?, reconciliation_retry_at=?, "
+                    "reconciliation_finished=?, reconciliation_result=?, reconciliation_result_error=?, "
+                    "recovery_status=?, last_reconciliation=CASE WHEN ?='succeeded' THEN ? ELSE last_reconciliation END, "
+                    "reconciliation_log=substr(reconciliation_log || ?, -?) "
+                    "WHERE github_id=? AND reconciliation_status='running'",
+                    (status, error, retry_at, now, "retry pending" if retry_at else status, error, recovery,
+                     status, now, reconciliation_log_line(message), RECONCILIATION_LOG_LIMIT, identifier),
+                )
         self.notify("repositories.changed")
         self.notify("worker.changed")
+
+    def recovery_required(self, identifier: int) -> bool:
+        with self.connection() as db:
+            return db.execute(
+                "SELECT 1 FROM repositories WHERE github_id=? AND recovery_status!='completed'", (identifier,)
+            ).fetchone() is not None
 
     def register(self, repo: str) -> dict:
         repo = validate_repo(repo).lower()
@@ -276,6 +378,7 @@ class Store:
                            (int(not enabled), uuid.uuid4().hex, value))
             if not enabled:
                 db.execute(f"UPDATE repositories SET reconciliation_status='failed', reconciliation_error='Monitoring disabled', "
+                           f"recovery_status=CASE WHEN recovery_status!='completed' THEN 'failed' ELSE recovery_status END, "
                            f"reconciliation_finished=?, reconciliation_result='failed', reconciliation_result_error='Monitoring disabled', "
                            f"reconciliation_log=substr(reconciliation_log || ?, -?) "
                            f"WHERE {field}=? AND reconciliation_status IN ('queued','running')",

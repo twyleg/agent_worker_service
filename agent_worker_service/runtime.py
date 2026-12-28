@@ -223,46 +223,68 @@ class Runtime:
                 self.wake.set()
                 self.notify("worker.changed")
 
-    def request_reconciliation(self, identifier: int) -> None:
+    def request_reconciliation(self, identifier: int, *, reset: bool = False) -> None:
         with self.admission_lock:
-            self.store.request_reconciliation(identifier)
+            self.store.request_reconciliation(identifier, reset=reset)
         self.wake.set()
 
     def reconcile_requested(self, worker: DiscoveryWorker, collected: dict[tuple[str, int], bool],
                             checked: set[str], processed_pulls: set[tuple[str, int]]) -> bool:
-        if worker.errors.get("responsibility") or getattr(worker.github, "retry_at", 0) > time.time():
+        if getattr(worker.github, "retry_at", 0) > time.time():
             return False
+        normal_available = not (worker.errors.get("responsibility") or worker.errors.get("poll"))
         with self.admission_lock:
             if self.stopping.is_set():
                 return False
-            record = self.store.claim_reconciliation()
+            record = self.store.claim_reconciliation(self.scheduler.repositories(), normal_available=normal_available)
         if record is None:
             return False
         repo = record["name"]
         identifier = record["github_id"]
+        reset = record["recovery_status"] == "resetting"
         if not worker.repository_allowed(repo):
             self.store.finish_reconciliation(identifier, "Waiting for refreshed repository admission",
-                                             time.time() + worker.config["interval"])
+                                             time.time() + worker.config["interval"], reset=reset)
             return True
         try:
+            if reset:
+                LOGGER.info("Repository=%s id=%s resetting discovery state", repo, identifier)
+                cleared = self.store.reset_discovery(identifier, record["generation"])
+                worker.clear_error(repo)
+                worker.verification_blockers.discard(repo)
+                worker.investigation_errors = {key: error for key, error in worker.investigation_errors.items() if key[0] != repo}
+                worker.publish_status()
+                LOGGER.info("Repository=%s id=%s cleared %s investigations. Reconciling repository", repo, identifier, cleared)
+                collected, checked, processed_pulls = {}, set(), set()
             worker.reconcile(
-                repo, collected, checked, processed_pulls,
+                repo, collected, checked, processed_pulls, rebuild=reset,
                 log=lambda message: self.store.log_reconciliation(identifier, self.redactor.text(message)),
             )
+            with self.admission_lock:
+                if reset and (
+                    not worker.repository_allowed(repo)
+                    or self.store.settings().agent_id != worker.config["agent_id"]
+                ):
+                    self.store.finish_reconciliation(identifier, "Waiting for refreshed repository eligibility",
+                                                     time.time() + 1, reset=True)
+                else:
+                    self.store.finish_reconciliation(identifier, reset=reset)
+                    if reset:
+                        LOGGER.info("Repository=%s id=%s recovery completed. Scheduling restored", repo, identifier)
         except RateLimitError as error:
             worker.record_error("poll", self.redactor.text(str(error)))
             worker.phase = "rate-limit cooldown"
             self.store.finish_reconciliation(identifier, self.redactor.text(str(error)),
-                                             max(time.time() + 1, getattr(worker.github, "retry_at", 0)))
+                                             max(time.time() + 1, getattr(worker.github, "retry_at", 0)), reset=reset)
         except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
             message = self.redactor.text(str(error) or type(error).__name__)
             retry_at = 0.0
             if (isinstance(error, OSError) or "connection failed" in message
                     or re.search(r"HTTP (?:408|5[0-9]{2})\b", message)):
                 retry_at = time.time() + worker.config["interval"]
-            self.store.finish_reconciliation(identifier, message, retry_at)
-        else:
-            self.store.finish_reconciliation(identifier)
+            self.store.finish_reconciliation(identifier, message, retry_at, reset=reset)
+            if reset:
+                LOGGER.warning("Repository=%s id=%s discovery recovery failed: %s", repo, identifier, message)
         return True
 
     def pause(self, value: bool):
@@ -340,7 +362,7 @@ class Runtime:
             # The runtime lock also serializes manual retries. Both are held
             # only for the final metadata check and atomic directory rename.
             with self.admission_lock, self.lock:
-                yield True
+                yield not self.store.recovery_required(identifier)
         finally:
             resource.release()
 
@@ -467,11 +489,6 @@ class Runtime:
             cleaning = self.scheduler.cleaning_resources()
             execution_blocker = self.execution_blocker()
             disk = self.disk.status
-        if blocker:
-            for job in queued:
-                job["scheduling_reason"] = blocker
-            return history
-
         queue = Queue(self.paths.database, initialize=False)
         try:
             reasons = queue.scheduling_reasons(
@@ -479,6 +496,7 @@ class Runtime:
                 slots_full=len(occupied) >= settings.max_concurrent_jobs, execution_blocker=execution_blocker,
                 cleaning=cleaning, recovery_available=disk.recovery_available if disk.execution_blocker else True,
                 recovery_requires_checkout=self.checkout_can_recover if disk.execution_blocker else None,
+                scheduler_blocker=blocker,
             )
         finally:
             queue.db.close()
@@ -850,6 +868,9 @@ class Runtime:
                 settings = self.store.settings().model_dump()
                 manual = False
                 reconciled = False
+                collected: dict[tuple[str, int], bool] = {}
+                checked: set[str] = set()
+                processed_pulls: set[tuple[str, int]] = set()
                 try:
                     with self.cycle_lock:
                         if getattr(github, "retry_at", 0) <= time.time():
@@ -896,7 +917,7 @@ class Runtime:
                             self.notify("worker.changed")
 
                 self.publish_schedule(worker)
-                if worker.config["repositories"] and not worker.errors.get("poll"):
+                if worker.config["repositories"]:
                     with self.cycle_lock:
                         reconciled = self.reconcile_requested(worker, collected, checked, processed_pulls)
                     self.publish_schedule(worker)

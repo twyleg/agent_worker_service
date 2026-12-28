@@ -17,7 +17,7 @@ import pytest
 
 from agent_worker_service import workflow
 from agent_worker_service.github_client import RateLimitError
-from agent_worker_service.queue import Queue
+from agent_worker_service.queue import RECOVERY_BLOCKER, Queue
 from agent_worker_service.runtime import Runtime
 from agent_worker_service.scheduler import ExecutionSlot, JobScheduler
 from agent_worker_service.store import Store
@@ -200,6 +200,8 @@ class SharedRepository(ReviewGitHub):
         return super().api(path, method, body, pages)
 
     def items(self, path: str) -> list[dict]:
+        if "/issues?" in path:
+            return [issue for issue in self.get_assigned_issues() if issue["state"] == "open"]
         if "/pulls?" in path:
             pulls = [self.request, *self.workflow_pulls.values()]
             head = parse_qs(urlsplit(path).query).get("head")
@@ -455,6 +457,57 @@ def test_same_repository_runs_two_issues_and_review_during_reconciliation(
         finally:
             gate.touch()
             publishing.abort()
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_reset_drains_selected_repository_and_other_repositories_can_claim(
+    concurrency: int, service_paths, fake_codex, local_repositories,
+) -> None:
+    account = RepositoryAccount()
+    github = shared_repository(account, local_repositories, 3, 4, 5)
+    github.request["draft"] = True
+    store = Store(service_paths.database)
+    store.patch({"max_concurrent_jobs": concurrency, "interval": 1})
+    trace, gate = fake_codex
+    reset = "/api/v1/repository-identities/1/reconciliation?reset=true"
+
+    def recovery(client) -> str | None:
+        rows = client.get("/api/v1/repositories", headers=AUTH).json()
+        return next(row["recovery_status"] for row in rows if row["github_id"] == 1)
+
+    with connect(service_paths, account) as client:
+        try:
+            wait_for(lambda: len(turns(trace)) == concurrency)
+            slots = active(client)
+            assert {slot["repository_id"] for slot in slots} == {1}
+            for _ in range(2):
+                assert client.post(reset, headers=AUTH).status_code == 202
+            wait_for(lambda: recovery(client) == "waiting")
+            for job in jobs(client):
+                if job["state"] == "queued":
+                    assert job["scheduling_reason"] == RECOVERY_BLOCKER
+            with account.lock:
+                account.names[SECOND] = 2
+            client.post("/api/v1/repositories/refresh", headers=AUTH)
+            client.patch("/api/v1/config", headers=AUTH, json={"max_concurrent_jobs": concurrency + 1})
+            wait_for(lambda: len(turns(trace)) == concurrency + 1)
+            assert {slot["repository_id"] for slot in active(client)} == {1, 2}
+            release(gate, 2)
+            wait_for(lambda: account.repositories[SECOND].pull is not None)
+            if concurrency == 2:
+                release_resource(gate, f"issue-{slots[0]['issue']}")
+                wait_for(lambda: len(active(client)) == 1)
+                assert recovery(client) == "waiting"
+                assert len(turns(trace)) == 3
+            client.patch("/api/v1/worker", headers=AUTH, json={"paused": True})
+            release(gate, 1)
+            wait_for(lambda: recovery(client) == "completed")
+            assert not active(client)
+            assert len(turns(trace)) == concurrency + 1
+            assert set(github.workflow_pulls) == {100 + slot["issue"] for slot in slots}
+            assert sum(job["state"] == "queued" and job["repo"] == FIRST for job in jobs(client)) == 3 - concurrency
+        finally:
+            gate.touch()
 
 
 def test_review_rechecks_its_base_after_related_issue_push(

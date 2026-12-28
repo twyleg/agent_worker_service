@@ -17,6 +17,7 @@ from agent_worker_service.redaction import Redactor
 LOGGER = logging.getLogger("agent_worker_service.workflow")
 
 ResourceKey = tuple[int, str, int]
+RECOVERY_BLOCKER = "Waiting for repository discovery recovery"
 
 
 def resource_key(job: sqlite3.Row) -> ResourceKey:
@@ -128,12 +129,21 @@ class Queue:
     def observations(self) -> dict[tuple[str, str, int], tuple[str, int]]:
         return {(row[0], row[1], row[2]): (row[3], row[4]) for row in self.db.execute("SELECT * FROM observations")}
 
+    def recovering_repositories(self) -> set[str]:
+        if not self.enforce_inventory:
+            return set()
+        return {row[0] for row in self.db.execute(
+            "SELECT name FROM repositories WHERE recovery_status!='completed'"
+        )}
+
     def investigate(self, repo: str, number: int, kind: str) -> None:
         self.db.execute("INSERT OR IGNORE INTO investigations VALUES (?, ?, ?)", (repo, number, kind))
 
     def resolve_investigation(self, repo: str, number: int, kind: str) -> None:
         with self.job_changes():
-            self.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind=?", (repo, number, kind))
+            removed = self.db.execute("DELETE FROM investigations WHERE repo=? AND number=? AND kind=?", (repo, number, kind)).rowcount
+        if removed:
+            self.notify("repositories.changed")
 
     def associated_pull(self, repo: str, issue: int) -> int | None:
         row = self.db.execute("SELECT pull FROM associations WHERE repo=? AND issue=?", (repo, issue)).fetchone()
@@ -181,13 +191,13 @@ class Queue:
             if expected_job is not None and (not exists or exists["id"] != expected_job or exists["state"] != "running"):
                 return False
             previous = json.loads(exists["context"]) if exists else {}
-            publication = context.get("publication") if kind == "issue" else None
+            publication = context.get("publication")
             same_context = exists and exists["fingerprint"] == digest
             if publication and publication["fingerprint"] == digest:
                 state = publication["state"]
                 self.db.execute(
-                    "UPDATE jobs SET state='superseded' WHERE repo=? AND issue=? AND kind=? AND state IN ('queued', 'running')",
-                    (repo, issue, kind),
+                    "UPDATE jobs SET state='superseded' WHERE repo=? AND issue=? AND kind=? AND state IN ('queued', 'running') AND id!=?",
+                    (repo, issue, kind, exists["id"] if same_context else -1),
                 )
                 if same_context and exists["state"] == state and previous.get("publication") == publication:
                     return False
@@ -195,7 +205,9 @@ class Queue:
                     data = self.execution(exists["id"])
                     error = data.get("configuration", {}).get("error", "Invalid job configuration") if state == "failed" else ""
                     self.db.execute("UPDATE jobs SET state=?, error=?, context=? WHERE id=?", (state, error, json.dumps(context), exists["id"]))
-                    if data.get("comment_id") and data["comment_id"] == publication.get("comment_id"):
+                    if data and (state == "reviewed" or (
+                        data.get("comment_id") and data["comment_id"] == publication.get("comment_id")
+                    )):
                         data["publication_state"] = state
                         self.db.execute("UPDATE jobs SET execution=? WHERE id=?", (json.dumps(data), exists["id"]))
                 else:
@@ -204,7 +216,8 @@ class Queue:
                         (repo, issue, digest, json.dumps(context), state, kind,
                          "Invalid job configuration" if state == "failed" else ""),
                     )
-                LOGGER.info("Recovered published issue=%s#%s marker_version=%s state=%s", repo, issue, publication["version"], state)
+                LOGGER.info("Recovered published %s=%s#%s marker_version=%s state=%s",
+                            kind, repo, issue, publication.get("version", 1), state)
                 return False
             # A different final reply can have been published on another worker
             # since this instance last saw the issue. Even if feedback returns
@@ -273,6 +286,8 @@ class Queue:
 
     scheduling_query = f"""SELECT jobs.*, repositories.github_id, repositories.generation, repositories.checkout_namespace,
         CASE
+            WHEN repositories.recovery_status!='completed'
+                THEN '{RECOVERY_BLOCKER}'
             WHEN repositories.github_id IS NULL OR repositories.state!='ready' OR repositories.blacklisted!=0
                 THEN 'Repository monitoring or access is unavailable'
             WHEN EXISTS (SELECT 1 FROM jobs running
@@ -316,11 +331,18 @@ class Queue:
                            occupied: set[ResourceKey], *, slots_full: bool,
                            execution_blocker: str | None, cleaning: Collection[ResourceKey] = (),
                            recovery_available: bool = True,
-                           recovery_requires_checkout: Callable[[sqlite3.Row], bool] | None = None) -> dict[int, str]:
+                           recovery_requires_checkout: Callable[[sqlite3.Row], bool] | None = None,
+                           scheduler_blocker: str | None = None) -> dict[int, str]:
         placeholders = ", ".join("?" for _ in job_ids)
         rows = self.db.execute(self.scheduling_query + f" AND jobs.id IN ({placeholders})", job_ids)
         reasons = {}
         for job in rows:
+            if job["database_blocker"] == RECOVERY_BLOCKER:
+                reasons[job["id"]] = RECOVERY_BLOCKER
+                continue
+            if scheduler_blocker:
+                reasons[job["id"]] = scheduler_blocker
+                continue
             reason = self.claim_blocker(
                 job, generations, blocked, occupied, execution_blocker, cleaning=cleaning,
                 recovery_available=recovery_available, recovery_requires_checkout=recovery_requires_checkout,

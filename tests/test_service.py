@@ -363,7 +363,8 @@ def test_removal_during_codex_prevents_all_publication(service_paths, fake_codex
         assert git("branch", "--list", cwd=local_remote) == "* main"
 
 
-def test_lost_pr_response_retry_reuses_completed_result(service_paths, fake_codex, local_remote, monkeypatch):
+@pytest.mark.parametrize("reset_first", [False, True])
+def test_lost_pr_response_retry_reuses_completed_result(service_paths, fake_codex, local_remote, monkeypatch, reset_first):
     trace, gate = fake_codex
     gate.touch()
     github = FakeGitHub()
@@ -382,6 +383,11 @@ def test_lost_pr_response_retry_reuses_completed_result(service_paths, fake_code
         monkeypatch.setattr(github, "api", api)
         client.app.state.runtime.codex.close()
         assert client.get("/api/v1/status", headers=AUTH).json()["app_server"]["state"] == "unavailable"
+        if reset_first:
+            action = "/api/v1/repository-identities/1/reconciliation?reset=true"
+            assert client.post(action, headers=AUTH).status_code == 202
+            wait_for(lambda: client.get("/api/v1/repositories", headers=AUTH).json()[0]["recovery_status"] == "completed")
+            assert state(client, "failed")["id"] == failed["id"]
         assert client.post(f"/api/v1/jobs/{failed['id']}/retries", headers=AUTH).status_code == 202
         wait_for(lambda: state(client, "review"))
         assert len(trace.read_text().splitlines()) == 1

@@ -6,14 +6,15 @@ import json
 import logging
 import re
 import sqlite3
+from collections.abc import Collection
 from datetime import datetime
-from typing import Any, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
-from .github_client import GitHub, matches_agent
+from agent_worker_service.github_client import GitHub, matches_agent
 
 if TYPE_CHECKING:
-    from .queue import Queue
+    from agent_worker_service.queue import Queue
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
 
@@ -133,7 +134,19 @@ def parse_issue_marker(body: str) -> dict[str, Any] | None:
     return payload
 
 
-def latest_publication(comments: list[dict[str, Any]], developer: str, pull: dict[str, Any] | None) -> dict[str, Any] | None:
+def legacy_review_reply(body: str, pull: dict[str, Any] | None, aliases: Collection[str]) -> bool:
+    if not pull or pull["state"] != "open":
+        return False
+    link = pull.get("html_url")
+    if link and body.startswith(f"Ready for review: {link}\n\n"):
+        return True
+    # A legacy ready-for-review reply keeps the URL from before a transfer.
+    match = re.match(r"Ready for review: https://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)\n\n", body)
+    return bool(match and match[2] == str(pull["number"]) and match[1].lower() in aliases)
+
+
+def latest_publication(comments: list[dict[str, Any]], developer: str, pull: dict[str, Any] | None,
+                       aliases: Collection[str] = ()) -> dict[str, Any] | None:
     latest = None
     order = None
     for item in by_manager(comments, developer):
@@ -155,8 +168,7 @@ def latest_publication(comments: list[dict[str, Any]], developer: str, pull: dic
         if marker["version"] == 1:
             # The old worker used this exact introduction for successful PR
             # publication. Other legacy replies could be questions or results.
-            link = pull.get("html_url") if pull and pull["state"] == "open" else None
-            marker["state"] = "review" if link and body.startswith(f"Ready for review: {link}\n\n") else "recovered"
+            marker["state"] = "review" if legacy_review_reply(body, pull, aliases) else "recovered"
         latest = {key: marker[key] for key in ("version", "state", "fingerprint")}
         latest["comment_id"] = identifier
     return latest
@@ -214,6 +226,10 @@ def collect_context(
         result["user"] = {"login": (item.get("user") or {}).get("login") or ""}
         return result
 
+    repository_id = config.get("repository_ids", {}).get(repo)
+    original = config.get("original_names", {}).get(repo, repo)
+    aliases = {name.lower() for name in config.get("repository_aliases", {}).get(repository_id, ())}
+    aliases.add(original.lower())
     context = {
         "repository": repo,
         "manager": config["manager"],
@@ -221,14 +237,12 @@ def collect_context(
         "comments": [event(item) for item in comments],
         "pull_request": {key: pull.get(key) for key in ("number", "state", "html_url", "merged_at")} if pull else None,
         "reviews": [event(item) for item in discussion],
-        "publication": latest_publication(comments, config["developer"], pull),
+        "publication": latest_publication(comments, config["developer"], pull, aliases),
     }
     if issue.get("id") is not None:
         context["resource_id"] = issue["id"]
-    repository_id = config.get("repository_ids", {}).get(repo)
     if repository_id is not None:
         context["repository_id"] = repository_id
-    original = config.get("original_names", {}).get(repo, repo)
     if original != repo or repo in config.get("original_url_names", {}):
         context["fingerprint_repository"] = original
         context["fingerprint_url_repository"] = config.get("original_url_names", {}).get(repo, original)

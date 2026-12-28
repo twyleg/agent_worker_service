@@ -28,6 +28,15 @@ interface ResultInfo {
   reconciliation_result: string | null
   reconciliation_result_error: string
 }
+export interface Investigation {
+  kind: 'issue' | 'pull' | 'closure'
+  number: number
+  blocking: boolean
+  error: string | null
+}
+export type RecoveryStatus =
+  'requested' | 'waiting' | 'resetting' | 'reconciling' | 'completed' | 'failed'
+
 export interface Repository extends ResultInfo {
   github_id: number | null
   name_reused: boolean
@@ -47,6 +56,8 @@ export interface Repository extends ResultInfo {
   reconciliation_started: number | null
   reconciliation_error: string
   reconciliation_log: string
+  recovery_status: RecoveryStatus | null
+  investigations: Investigation[]
 }
 export interface ActiveExecution {
   job_id: number
@@ -299,7 +310,6 @@ export interface Invitations {
     error: string
   }[]
 }
-
 
 export interface FilesystemUsage {
   total_bytes: number

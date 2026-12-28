@@ -2,20 +2,269 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
-from test_github_workflow import environment  # noqa: F401
+from test_github_polling import manager_comment, workflow_pull
+from test_github_recovery import publication
+from test_github_reviews import ReviewGitHub
+from test_github_workflow import (
+    environment,  # noqa: F401
+    git,
+)
+from test_live import BASIC, ORIGIN, receive
+from test_parallel_jobs import SECOND, RepositoryAccount
 from test_service import AUTH, REPO, FakeGitHub, connect, service_paths, wait_for  # noqa: F401
 
+from agent_worker_service import github_review
 from agent_worker_service.config import Paths
-from agent_worker_service.github_client import RateLimitError
+from agent_worker_service.github_client import GitHubHTTPError, RateLimitError
+from agent_worker_service.queue import RECOVERY_BLOCKER
 from agent_worker_service.store import RECONCILIATION_LOG_LIMIT, Conflict, Store
 
 ACTION = "/api/v1/repository-identities/1/reconciliation"
+RESET = f"{ACTION}?reset=true"
+
+
+def repository(client: Any) -> dict[str, Any]:
+    return next((row for row in client.get("/api/v1/repositories", headers=AUTH).json() if row["github_id"] == 1), {})
+
+
+def queued_jobs(client: Any) -> list[dict[str, Any]]:
+    return client.get("/api/v1/jobs?state=queued", headers=AUTH).json()["items"]
+
+
+def repo_jobs(client: Any) -> list[dict[str, Any]]:
+    return client.get("/api/v1/jobs", headers=AUTH).json()["items"]
+
+
+def test_reset_rebuilds_only_repository_discovery_state(
+    service_paths: Paths, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    account = RepositoryAccount()
+    account.names[SECOND] = 2
+    github = account.repositories[REPO]
+    other = account.repositories[SECOND]
+    other.issue["assignees"] = []
+    api = other.api
+
+    def unavailable_pull(path: str, *args: Any, **kwargs: Any) -> Any:
+        if path.endswith("/pulls/7"):
+            raise RuntimeError("Other repository context is unavailable")
+        return api(path, *args, **kwargs)
+
+    monkeypatch.setattr(other, "api", unavailable_pull)
+    store = Store(service_paths.database)
+    store.patch({"interval": 3600, "automatic_gc_enabled": False})
+    store.pause(True)
+    with connect(service_paths, account) as client:
+        job = wait_for(lambda: queued_jobs(client))[0]
+        transitions = store.job(job["id"])["transitions"]
+        original = repository(client)
+        directory = service_paths.state / "runs" / str(job["id"])
+        directory.mkdir(parents=True)
+        result = {"status": "ready", "title": "Saved result", "message": "Resume publication"}
+        (directory / "result.json").write_text(json.dumps(result))
+        (directory / "codex.log").write_text("Execution log")
+        checkout = service_paths.checkouts / "@1" / "issue-1"
+        git("init", "--initial-branch=agent-worker/issue-1", str(checkout))
+        (checkout / "uncommitted").write_text("Keep local changes")
+        execution = {"publication_state": "publication pending", "attempts": [{"state": "completed", "usage": {"total_tokens": 12}}],
+                     "session": {"thread_id": "original-session"}}
+        with store.connection() as db:
+            db.execute("UPDATE repositories SET unrestricted=1 WHERE github_id=1")
+            db.execute("UPDATE jobs SET execution=? WHERE id=?", (json.dumps(execution), job["id"]))
+            db.execute("UPDATE associations SET pull=99 WHERE repo=? AND issue=1", (REPO,))
+            db.execute("INSERT INTO investigations VALUES (?, 99, 'issue'), (?, 98, 'closure'), (?, 7, 'pull')", (REPO, REPO, SECOND))
+            db.execute("INSERT INTO observations VALUES (?, 'pull', 7, '2026-12-24T21:00:00Z', 4)", (SECOND,))
+            cursor = db.execute("SELECT value FROM polling_state WHERE key='notification_cursor'").fetchone()[0]
+            db.execute("INSERT INTO notifications VALUES ('existing', '2026-12-24T21:00:00Z', NULL, '[]')")
+        github.pull = dict(workflow_pull(), html_url=f"https://github.com/{REPO}/pull/2")
+        assert client.post(RESET, headers=AUTH).status_code == 202
+        wait_for(lambda: repository(client)["recovery_status"] == "completed")
+        rebuilt = repository(client)
+        assert not rebuilt["investigations"]
+        assert "Cleared 2 investigations" in rebuilt["reconciliation_log"]
+        for field in ("github_id", "state", "original_name", "original_url_name", "checkout_namespace", "blacklisted"):
+            assert rebuilt[field] == original[field]
+        assert rebuilt["unrestricted"] == 1
+        assert queued_jobs(client)[0]["id"] == job["id"]
+        assert store.job(job["id"])["transitions"] == transitions
+        with store.connection() as db:
+            assert json.loads(db.execute("SELECT execution FROM jobs WHERE id=?", (job["id"],)).fetchone()[0]) == execution
+            assert [tuple(row) for row in db.execute("SELECT repo, issue, pull FROM associations")] == [(REPO, 1, 2)]
+            assert [tuple(row) for row in db.execute("SELECT * FROM investigations")] == [(SECOND, 7, "pull")]
+            assert db.execute("SELECT comments FROM observations WHERE repo=?", (SECOND,)).fetchone()[0] == 4
+            assert db.execute("SELECT value FROM polling_state WHERE key='notification_cursor'").fetchone()[0] == cursor
+            assert db.execute("SELECT thread FROM notifications").fetchone()[0] == "existing"
+        assert (directory / "result.json").read_text() == json.dumps(result)
+        assert (directory / "codex.log").read_text() == "Execution log"
+        assert (checkout / "uncommitted").read_text() == "Keep local changes"
+        assert git("branch", "--show-current", cwd=checkout) == "agent-worker/issue-1"
+        with account.lock:
+            github.issue["assignees"] = []
+        assert client.post(RESET, headers=AUTH).status_code == 202
+        wait_for(lambda: repository(client)["recovery_status"] == "completed")
+        assert store.job(job["id"])["state"] == "cancelled"
+        assert (directory / "result.json").is_file()
+        assert not github.posts
+
+
+def test_reset_failure_blocks_claims_and_retry_recovers_published_turn(
+    service_paths: Paths, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    github = FakeGitHub()
+    store = Store(service_paths.database)
+    store.pause(True)
+    with connect(service_paths, github) as client:
+        job = wait_for(lambda: queued_jobs(client))[0]
+        items = github.items
+
+        def unreadable_history(path: str) -> list[dict[str, Any]]:
+            if path.endswith("/issues/1/comments"):
+                raise GitHubHTTPError(403, "HTTP 403 ghp_private_history")
+            return items(path)
+
+        monkeypatch.setattr(github, "items", unreadable_history)
+        assert client.post(RESET, headers=AUTH).status_code == 202
+        wait_for(lambda: repository(client)["recovery_status"] == "failed")
+        row = repository(client)
+        assert row["investigations"] == [{"kind": "issue", "number": 1, "blocking": True, "error": "HTTP 403 [redacted]"}]
+        assert "HTTP 403 [redacted]" in row["reconciliation_error"]
+        assert "ghp_private_history" not in row["reconciliation_log"]
+        assert queued_jobs(client)[0]["scheduling_reason"] == RECOVERY_BLOCKER
+        assert client.post(ACTION, headers=AUTH).status_code == 409
+        monkeypatch.setattr(github, "items", items)
+        github.comments[1] = [publication(job, "waiting")]
+        assert client.post(RESET, headers=AUTH).status_code == 202
+        wait_for(lambda: repository(client)["recovery_status"] == "completed")
+        assert store.job(job["id"])["state"] == "waiting"
+        assert client.get("/api/v1/status", headers=AUTH).json()["errors"].get(REPO) is None
+        assert not repository(client)["investigations"]
+        assert not github.posts
+
+
+def test_restart_resumes_reset_after_transaction(service_paths: Paths) -> None:  # noqa: F811
+    github = FakeGitHub()
+    store = Store(service_paths.database)
+    store.pause(True)
+    with connect(service_paths, github) as client:
+        original = wait_for(lambda: queued_jobs(client))[0]
+        generation = store.repositories()[0]["generation"]
+
+    store.request_reconciliation(1, reset=True)
+    assert store.claim_reconciliation()["recovery_status"] == "resetting"
+    store.reset_discovery(1, generation)
+    assert store.repositories()[0]["recovery_status"] == "reconciling"
+    with store.connection() as db:
+        assert not db.execute("SELECT * FROM responsibilities").fetchall()
+    github.comments[1] = [publication(original, "done")]
+    with connect(service_paths, github) as client:
+        wait_for(lambda: repository(client).get("recovery_status") == "completed")
+        assert "Interrupted by service restart" in repository(client)["reconciliation_log"]
+        assert store.job(original["id"])["state"] == "done"
+        assert not queued_jobs(client)
+
+
+def test_reset_recovers_reviews_after_repository_transfer_and_accepts_new_requests(service_paths: Paths) -> None:  # noqa: F811
+    account = RepositoryAccount()
+    transferred = "new-owner/renamed"
+    github = ReviewGitHub("a" * 40, "b" * 40)
+    github.issue["assignees"] = []
+    account.repositories[REPO] = account.repositories[transferred] = github
+    expected = {"repository": REPO, "issue": {"number": 2}, "request_id": "10", "head_sha": "a" * 40}
+    github.published.append({"id": 120, "state": "COMMENTED", "user": {"login": "developer"},
+                             "body": "Existing review\n\n" + github_review.marker(expected)})
+    github.published.append({"id": 121})
+    store = Store(service_paths.database)
+    store.pause(True)
+
+    with connect(service_paths, account) as client:
+        wait_for(lambda: repository(client).get("state") == "ready")
+        with account.lock:
+            account.names = {transferred: 1}
+        client.post("/api/v1/repositories/refresh", headers=AUTH)
+        wait_for(lambda: repository(client)["name"] == transferred)
+        assert client.post(RESET, headers=AUTH).status_code == 202
+        wait_for(lambda: repository(client)["recovery_status"] == "failed")
+        assert "Incomplete GitHub review history" in repository(client)["reconciliation_error"]
+        assert repo_jobs(client) == []
+        with account.lock:
+            github.published.pop()
+        assert client.post(RESET, headers=AUTH).status_code == 202
+        wait_for(lambda: repository(client)["recovery_status"] == "completed")
+        jobs = repo_jobs(client)
+        assert [(job["repo"], job["kind"], job["state"]) for job in jobs] == [(transferred, "review", "reviewed")]
+
+        with account.lock:
+            github.events.append(dict(github.events[0], id=11))
+        assert client.post(RESET, headers=AUTH).status_code == 202
+        wait_for(lambda: repository(client)["recovery_status"] == "completed")
+        followup = queued_jobs(client)[0]
+        assert store.job(followup["id"])["context"]["request_id"] == "11"
+        assert followup["repo"] == transferred
+        assert not github.posts
+
+
+def test_reset_queues_behind_reconciliation_and_preserves_notifications(
+    service_paths: Paths, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    github = FakeGitHub()
+    store = Store(service_paths.database)
+    store.patch({"interval": 1})
+    store.pause(True)
+    started = [threading.Event(), threading.Event()]
+    gates = [threading.Event(), threading.Event()]
+    scans = []
+    items = github.items
+
+    def scan(path: str) -> list[dict[str, Any]]:
+        if path == f"repos/{REPO}/pulls?state=open" and len(scans) < 2:
+            index = len(scans)
+            scans.append(path)
+            started[index].set()
+            assert gates[index].wait(5)
+        return items(path)
+
+    monkeypatch.setattr(github, "items", scan)
+    with connect(service_paths, github) as client:
+        try:
+            job = wait_for(lambda: queued_jobs(client))[0]
+            github.comments[1] = [publication(job, "done")]
+            assert client.post(ACTION, headers=AUTH).status_code == 202
+            assert started[0].wait(5)
+            with client.websocket_connect("/api/v1/ws", headers=ORIGIN | AUTH) as socket:
+                receive(socket, "sync")
+                csrf = client.get("/api/v1/session", headers=BASIC).json()["csrf"]
+                assert client.post(RESET, headers=BASIC).status_code == 403
+                assert client.post(RESET.replace("/1/", "/99/"), headers=AUTH).status_code == 404
+                for _ in range(2):
+                    assert client.post(RESET, headers=BASIC | {"X-CSRF-Token": csrf}).status_code == 202
+                receive(socket, "repositories.changed", ready=lambda: repository(client)["recovery_status"] == "requested")
+                gates[0].set()
+                assert started[1].wait(5)
+                receive(socket, "repositories.changed", ready=lambda: repository(client)["recovery_status"] == "reconciling")
+                github.comments[1].append(manager_comment("New feedback during recovery", 500))
+                github.notifications.append({
+                    "id": "during-recovery", "updated_at": "2026-12-27T18:00:00Z", "reason": "comment",
+                    "subject": {"type": "Issue", "url": f"https://api.github.com/repos/{REPO}/issues/1",
+                                "latest_comment_url": f"https://api.github.com/repos/{REPO}/issues/comments/500"},
+                    "repository": {"full_name": REPO},
+                })
+                gates[1].set()
+                receive(socket, "repositories.changed", ready=lambda: repository(client)["recovery_status"] == "completed")
+            assert repository(client)["reconciliation_log"].count("Reset requested") == 1
+            assert store.job(job["id"])["state"] == "done"
+            followup = wait_for(lambda: queued_jobs(client))[0]
+            assert followup["id"] != job["id"]
+            assert not github.posts
+        finally:
+            for gate in gates:
+                gate.set()
 
 
 def test_reconcile_only_selected_repository(environment: Any, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
@@ -56,8 +305,10 @@ def test_runtime_migration_and_reconciliation_restart(tmp_path: Path) -> None:
         db.execute("INSERT INTO repositories(name, generation, state, error, approved_at, github_id) "
                    "VALUES (?, 'gen', 'ready', '', 1, 1)", (REPO,))
         db.execute("ALTER TABLE repositories DROP COLUMN reconciliation_log")
+        db.execute("ALTER TABLE repositories DROP COLUMN recovery_status")
     store = Store(path)
     assert store.repositories()[0]["reconciliation_log"] == ""
+    assert store.repositories()[0]["recovery_status"] is None
     assert store.settings().interval == 23
     assert store.settings().notification_overlap == 42
     assert store.settings().model == "chosen"
@@ -111,12 +362,14 @@ def test_runtime_migration_and_reconciliation_restart(tmp_path: Path) -> None:
     assert log.endswith("Reconciliation completed successfully\n")
 
 
-def test_manual_reconciliation_rate_limit_failure_success_and_polling(service_paths: Paths, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+@pytest.mark.parametrize("reset", [False, True])
+def test_manual_reconciliation_rate_limit_failure_success_and_polling(service_paths: Paths, monkeypatch: pytest.MonkeyPatch, reset: bool) -> None:  # noqa: F811
     github = FakeGitHub()
     github.issue["assignees"] = []
     items = github.items
     scans = []
     failure = ["rate"]
+    action = RESET if reset else ACTION
 
     def scan(path: str) -> list[dict[str, Any]]:
         if path == f"repos/{REPO}/pulls?state=open":
@@ -141,20 +394,21 @@ def test_manual_reconciliation_rate_limit_failure_success_and_polling(service_pa
         wait_for(lambda: repository().get("state") == "ready")
         wait_for(lambda: len(github.discovery_calls) >= 4)
         assert not scans
-        assert client.post(ACTION, headers=AUTH).status_code == 202
+        assert client.post(action, headers=AUTH).status_code == 202
         wait_for(lambda: repository().get("reconciliation_error") == "API cooldown")
         assert repository()["reconciliation_status"] == "queued"
+        assert repository()["recovery_status"] == ("requested" if reset else None)
         assert repository()["last_reconciliation"] is None
         assert "Retry pending: API cooldown" in repository()["reconciliation_log"]
         assert len(scans) == 1
-        assert client.post(ACTION, headers=AUTH).status_code == 202
+        assert client.post(action, headers=AUTH).status_code == 202
         wait_for(lambda: repository().get("reconciliation_status") == "succeeded")
         timestamp = repository()["last_reconciliation"]
         assert "Retry pending: API cooldown" in repository()["reconciliation_log"]
         assert "Reconciliation completed successfully" in repository()["reconciliation_log"]
         assert len(scans) == 2
         failure[0] = "failed"
-        assert client.post(ACTION, headers=AUTH).status_code == 202
+        assert client.post(action, headers=AUTH).status_code == 202
         wait_for(lambda: repository().get("reconciliation_status") == "failed")
         assert repository()["last_reconciliation"] == timestamp
         assert "HTTP 403" in repository()["reconciliation_error"]
@@ -164,7 +418,7 @@ def test_manual_reconciliation_rate_limit_failure_success_and_polling(service_pa
         assert repository()["reconciliation_result"] == "failed"
         assert "HTTP 403" in repository()["reconciliation_result_error"]
         failure[0] = "temporary"
-        assert client.post(ACTION, headers=AUTH).status_code == 202
+        assert client.post(action, headers=AUTH).status_code == 202
         wait_for(lambda: "connection failed" in repository().get("reconciliation_error", ""))
         wait_for(lambda: repository().get("reconciliation_status") == "succeeded")
         assert repository()["last_reconciliation"] > timestamp
