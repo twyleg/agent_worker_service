@@ -383,12 +383,18 @@ class Runtime:
         try:
             while not self.stopping.is_set() and not self.failure:
                 self.scheduler_wake.clear()
+                before_claims = time.time()
                 while self.claim_job(queue):
                     pass
                 retry_at = max(getattr(self.github, "retry_at", 0), self.codex.execution_retry_at if self.codex else 0)
-                cooldown = max(0, retry_at - time.time())
+                # Saved results can become eligible while Codex is still unavailable.
+                publication_at = queue.next_publication_retry(before_claims)
+                now = time.time()
+                delay = min(60, retry_at - now) if retry_at > now else 60
+                if publication_at is not None:
+                    delay = min(delay, max(0, publication_at - now))
                 if not self.stopping.is_set():
-                    self.scheduler_wake.wait(min(cooldown, 60) if cooldown else 60)
+                    self.scheduler_wake.wait(delay)
         except Exception as error:
             self.record_failure(error)
             LOGGER.exception("Job scheduler stopped unexpectedly")
@@ -519,6 +525,7 @@ class Runtime:
             with self.context_guard(resource), self.guard(name, allowed=publishable):
                 yield
 
+        runner = None
         try:
             runner = JobExecution(
                 slot.config, self.github, queue, state=self.paths.state, checkouts=self.paths.checkouts,
@@ -542,7 +549,10 @@ class Runtime:
         except (Incompatible, ExecutionLimitActive):
             queue.update(job, "queued")
         except Exception as error:
-            queue.update(job, "failed", self.redactor.text(str(error) or type(error).__name__))
+            if runner is not None and queue.has_result(job):
+                runner.publication_failed(job, error)
+            else:
+                queue.update(job, "failed", self.redactor.text(str(error) or type(error).__name__))
         finally:
             try:
                 if not allowed(repo):

@@ -141,6 +141,7 @@ export function Jobs() {
   )
 }
 function Execution({ job }: { job: Details }) {
+  const retry = job.execution?.publication_retry
   const config = job.execution?.configuration
   const attempt = job.execution?.attempts?.at(-1)
   return (
@@ -195,7 +196,21 @@ function Execution({ job }: { job: Details }) {
             <dd>{config.error}</dd>
           </>
         )}
-        {job.error && (
+        {retry && (
+          <>
+            <dt>Failed publication attempts</dt>
+            <dd>{retry.failed_attempts} of {retry.max_attempts}</dd>
+            {retry.next_retry_at && (
+              <>
+                <dt>Next publication retry</dt>
+                <dd>{stamp(retry.next_retry_at)}</dd>
+              </>
+            )}
+            <dt>Last publication error</dt>
+            <dd className="text-break">{retry.last_error}</dd>
+          </>
+        )}
+        {job.error && job.error !== retry?.last_error && (
           <>
             <dt>Error</dt>
             <dd className="text-danger-emphasis">{job.error}</dd>

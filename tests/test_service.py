@@ -6,8 +6,10 @@ import io
 import json
 import re
 import shutil
+import subprocess
 import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -16,6 +18,7 @@ from fastapi.testclient import TestClient
 from agent_worker_service import __version__, cli, resource_usage, web, workflow
 from agent_worker_service.config import Identity, Paths
 from agent_worker_service.git_operations import atomic_json
+from agent_worker_service.github_client import GitHubHTTPError
 from agent_worker_service.runtime import Runtime
 from agent_worker_service.store import Store
 from agent_worker_service.version_info import RUNNING_SOFTWARE, STARTUP_LOG_PREFIX
@@ -363,13 +366,165 @@ def test_removal_during_codex_prevents_all_publication(service_paths, fake_codex
         assert git("branch", "--list", cwd=local_remote) == "* main"
 
 
-def test_lost_pr_response_retry_reuses_completed_result(service_paths, fake_codex, local_remote, monkeypatch):
+def pending_retry(client: TestClient) -> dict[str, Any] | None:
+    job = state(client, "queued")
+    if job and (job["execution"] or {}).get("publication_retry"):
+        return job
+    return None
+
+
+def test_restart_preserves_deadline_and_budget_then_manual_retry(
+    service_paths: Paths, fake_codex: tuple[Path, Path], local_remote: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    trace, gate = fake_codex
+    gate.touch()
+    github = FakeGitHub()
+    command = workflow.command
+    pushes: list[float] = []
+
+    def offline(*args: str, **kwargs: Any) -> str:
+        if args[:2] == ("git", "push"):
+            pushes.append(time.time())
+            raise RuntimeError(f"git failed: Network is unreachable {MACHINE}")
+        return command(*args, **kwargs)
+
+    monkeypatch.setattr(workflow, "command", offline)
+    with connect(service_paths, github) as client:
+        for bad in ({"publication_max_attempts": 0}, {"publication_retry_delay_seconds": -1}):
+            assert client.patch("/api/v1/config", headers=AUTH, json=bad).status_code == 422
+        settings = {"publication_max_attempts": 2, "publication_retry_delay_seconds": 2}
+        assert client.patch("/api/v1/config", headers=AUTH, json=settings).status_code == 200
+        admit(client)
+        job = wait_for(lambda: pending_retry(client))
+        retry = job["execution"]["publication_retry"]
+        assert retry["failed_attempts"] == 1
+        assert retry["next_retry_at"] > time.time()
+        assert retry["last_error"] == "git failed: Network is unreachable [redacted]"
+        assert (service_paths.state / "runs" / str(job["id"]) / "result.json").is_file()
+        assert not github.pull
+    assert len(pushes) == 1
+    store = Store(service_paths.database)
+    assert store.settings().publication_max_attempts == 2
+    store.patch({"publication_max_attempts": 5})
+    with connect(service_paths, github) as client:
+        failed = wait_for(lambda: state(client, "failed"))
+        assert failed["id"] == job["id"]
+        assert len(pushes) == 2 and pushes[1] >= retry["next_retry_at"]
+        assert failed["error"] == retry["last_error"]
+        assert failed["execution"]["publication_retry"] == dict(retry, failed_attempts=2, next_retry_at=None)
+        detail = store.job(job["id"])
+        assert detail["retryable"] and MACHINE not in json.dumps(detail)
+        monkeypatch.setattr(workflow, "command", command)
+        assert client.post(f"/api/v1/jobs/{job['id']}/retries", headers=AUTH).status_code == 202
+        recovered = wait_for(lambda: state(client, "review"))
+        assert "publication_retry" not in recovered["execution"]
+        assert len(trace.read_text().splitlines()) == 1
+
+
+def test_accepted_push_and_permanent_pr_error(
+    service_paths: Paths, fake_codex: tuple[Path, Path], local_remote: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    trace, gate = fake_codex
+    gate.touch()
+    github = FakeGitHub()
+    command = workflow.command
+    api = github.api
+    pushes = 0
+    creates = 0
+
+    def lose_push_response(*args: str, **kwargs: Any) -> str:
+        nonlocal pushes
+        result = command(*args, **kwargs)
+        if args[:2] == ("git", "push"):
+            pushes += 1
+            raise subprocess.TimeoutExpired(args, 120)
+        return result
+
+    def deny_create(path: str, method: str = "GET", body: Any = None, pages: bool = False) -> Any:
+        nonlocal creates
+        if path.endswith("/pulls") and method == "POST":
+            creates += 1
+            raise GitHubHTTPError(403, "Insufficient permission")
+        return api(path, method, body, pages)
+
+    monkeypatch.setattr(workflow, "command", lose_push_response)
+    monkeypatch.setattr(github, "api", deny_create)
+    Store(service_paths.database).patch({"publication_retry_delay_seconds": 1})
+    with connect(service_paths, github) as client:
+        admit(client)
+        failed = wait_for(lambda: state(client, "failed"))
+        assert failed["error"] == "Insufficient permission"
+        assert failed["execution"]["publication_retry"]["failed_attempts"] == 2
+        assert pushes == creates == 1
+        assert git("rev-list", "--count", "main..agent-worker/issue-1", cwd=local_remote) == "1"
+        assert len(trace.read_text().splitlines()) == 1
+
+
+def test_context_read_failures_after_execution_use_publication_budget(
+    service_paths: Paths, fake_codex: tuple[Path, Path], local_remote: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    trace, gate = fake_codex
+    gate.touch()
+    github = FakeGitHub()
+    items = github.items
+    saved = service_paths.state / "runs" / "1" / "result.json"
+
+    def unavailable_history(path: str) -> list[dict[str, Any]]:
+        if path.endswith("/issues/1/comments") and saved.exists():
+            raise GitHubHTTPError(503, "Issue history unavailable")
+        return items(path)
+
+    monkeypatch.setattr(github, "items", unavailable_history)
+    Store(service_paths.database).patch({"publication_max_attempts": 2, "publication_retry_delay_seconds": 1})
+    with connect(service_paths, github) as client:
+        admit(client)
+        failed = wait_for(lambda: state(client, "failed"))
+        assert failed["execution"]["publication_retry"]["failed_attempts"] == 2
+        assert failed["error"] == "Issue history unavailable"
+        assert git("branch", "--list", cwd=local_remote) == "* main"
+        assert len(trace.read_text().splitlines()) == 1
+        assert saved.exists() and not github.pull
+
+
+def test_dns_failure_retries_push_without_rerunning_codex(
+    service_paths: Paths, fake_codex: tuple[Path, Path], local_remote: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    trace, gate = fake_codex
+    gate.touch()
+    github = FakeGitHub()
+    command = workflow.command
+    pushes: list[str] = []
+
+    def offline_once(*args: str, **kwargs: Any) -> str:
+        if args[:2] == ("git", "push"):
+            pushes.append(git("rev-parse", "HEAD", cwd=kwargs["cwd"]))
+            if len(pushes) == 1:
+                raise RuntimeError(f"git failed: Could not resolve host: github.com {MACHINE}")
+        return command(*args, **kwargs)
+
+    monkeypatch.setattr(workflow, "command", offline_once)
+    Store(service_paths.database).patch({"publication_retry_delay_seconds": 1})
+    with connect(service_paths, github) as client:
+        admit(client)
+        job = wait_for(lambda: state(client, "review") or state(client, "failed"))
+        assert job["state"] == "review"
+        assert len(pushes) == 2 and pushes[0] == pushes[1]
+        assert len(trace.read_text().splitlines()) == 1
+        assert len(job["execution"]["attempts"]) == 1
+        assert len(github.comments[1]) == 1
+        assert MACHINE not in json.dumps(job)
+
+
+@pytest.mark.parametrize("limit", [1, 5])
+def test_lost_pr_response_retry_reuses_completed_result(
+    service_paths: Paths, fake_codex: tuple[Path, Path], local_remote: Path, monkeypatch: pytest.MonkeyPatch, limit: int,
+) -> None:
     trace, gate = fake_codex
     gate.touch()
     github = FakeGitHub()
     api = github.api
 
-    def lost(path, method="GET", body=None, pages=False):
+    def lost(path: str, method: str = "GET", body: Any = None, pages: bool = False) -> Any:
         result = api(path, method, body, pages)
         if path.endswith("/pulls") and method == "POST":
             raise RuntimeError("Connection lost after PR creation")
@@ -377,17 +532,20 @@ def test_lost_pr_response_retry_reuses_completed_result(service_paths, fake_code
 
     monkeypatch.setattr(github, "api", lost)
     with connect(service_paths, github) as client:
+        settings = {"publication_max_attempts": limit, "publication_retry_delay_seconds": 1}
+        assert client.patch("/api/v1/config", headers=AUTH, json=settings).status_code == 200
         admit(client)
-        failed = wait_for(lambda: state(client, "failed"))
-        monkeypatch.setattr(github, "api", api)
-        client.app.state.runtime.codex.close()
-        assert client.get("/api/v1/status", headers=AUTH).json()["app_server"]["state"] == "unavailable"
-        assert client.post(f"/api/v1/jobs/{failed['id']}/retries", headers=AUTH).status_code == 202
+        if limit == 1:
+            failed = wait_for(lambda: state(client, "failed"))
+            client.app.state.runtime.codex.close()
+            assert client.get("/api/v1/status", headers=AUTH).json()["app_server"]["state"] == "unavailable"
+            assert client.post(f"/api/v1/jobs/{failed['id']}/retries", headers=AUTH).status_code == 202
         wait_for(lambda: state(client, "review"))
         assert len(trace.read_text().splitlines()) == 1
         assert sum(path == "repos/owner/project/pulls" for path, _ in github.posts) == 1
         assert len(github.comments[1]) == 1
         assert github.comments[2] == []
+        assert github.pull["assignees"] == [{"login": "developer"}]
 
 
 def test_startup_migrates_existing_database_and_recovers_execution(service_paths, capsys):

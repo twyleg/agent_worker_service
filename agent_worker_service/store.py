@@ -396,6 +396,8 @@ class Store:
         job["execution"] = json.loads(job["execution"]) if job["execution"] else None
         if job["execution"] is not None:
             job["execution"]["totals"] = aggregate(job["execution"].get("attempts", []))
+            if job["state"] != "queued" and "publication_retry" in job["execution"]:
+                job["execution"]["publication_retry"]["next_retry_at"] = None
             if job["state"] in ("cancelled", "superseded") and job["execution"].get("publication_state") not in (
                 "cancelled", "superseded", "done", "review", "reviewed", "waiting"
             ):
@@ -447,7 +449,8 @@ class Store:
             if job is None:
                 raise Missing("Job not found")
             updated = db.execute(
-                f"UPDATE jobs SET state='queued', error='' WHERE id=? AND {self.retry_condition}", (job_id,)
+                "UPDATE jobs SET state='queued', error='', execution=json_remove(execution, '$.publication_retry') "
+                f"WHERE id=? AND {self.retry_condition}", (job_id,)
             )
             if not updated.rowcount:
                 raise Conflict("Only the latest failed job in a ready repository can be retried")
