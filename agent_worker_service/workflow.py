@@ -12,6 +12,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
+from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,7 @@ from agent_worker_service.protection import (
     repository_owner,
     require_repository_access,
 )
+from agent_worker_service.publication_retry import PublicationRetry, transient_publication_error
 from agent_worker_service.queue import Queue
 from agent_worker_service.redaction import Redactor
 from agent_worker_service.storage import DiskSpaceUnavailable
@@ -262,6 +264,9 @@ class JobExecution(WorkflowOperations):
         except RateLimitError:
             raise
         except (RuntimeError, OSError, ValueError, KeyError, TypeError) as error:
+            if self.queue.has_result(job):
+                # Recovery reads are part of the bounded publication attempt.
+                raise
             # Missing history is not evidence that a turn is unpublished.
             # Retain this job and retry the targeted investigation first.
             self.queue.update(job, "queued")
@@ -358,14 +363,17 @@ class JobExecution(WorkflowOperations):
             self.execute_issue(job)
         except (RateLimitError, ExecutionLimitActive, DiskSpaceUnavailable):
             raise
-        except (subprocess.TimeoutExpired, ConnectionLost):
-            self.finish_incomplete_lifecycle(job, "interrupted")
-            raise
         except RepositoryRemoved:
             self.finish_incomplete_lifecycle(job, "cancelled")
             raise
-        except Exception:
-            if not self.queue.execution(job["id"]).get("configuration", {}).get("error"):
+        except Exception as error:
+            if self.queue.execution_only and self.queue.has_result(job):
+                # The scheduler handles both issue and review publication failures.
+                # Leave the lifecycle comment intact while retries are pending.
+                raise
+            if isinstance(error, (subprocess.TimeoutExpired, ConnectionLost)):
+                self.finish_incomplete_lifecycle(job, "interrupted")
+            elif not self.queue.execution(job["id"]).get("configuration", {}).get("error"):
                 self.finish_incomplete_lifecycle(job, "failed")
             raise
         state = self.queue.db.execute("SELECT state FROM jobs WHERE id=?", (job["id"],)).fetchone()[0]
@@ -375,6 +383,26 @@ class JobExecution(WorkflowOperations):
             data = self.queue.execution(job["id"])
             if data.get("comment_id") and data.get("publication_state") not in ("done", "review", "waiting"):
                 self.finish_incomplete_lifecycle(job, "superseded")
+
+    def publication_failed(self, job: sqlite3.Row, error: Exception) -> None:
+        if self.queue.state(job["id"]) != "running":
+            return
+        message = self.redactor.text(str(error) or type(error).__name__)
+        previous = self.queue.execution(job["id"]).get("publication_retry", {})
+        transient = transient_publication_error(error)
+        retry = PublicationRetry.after_failure(previous, self.config, message, transient=transient, now=time.time())
+        if retry.next_retry_at is None:
+            reason = "attempt limit reached" if transient else "non-retryable error"
+            LOGGER.error("Job=%s publication attempt %s/%s failed (%s): %s",
+                         job["id"], retry.failed_attempts, retry.max_attempts, reason, message)
+            if job["kind"] == "issue":
+                self.finish_incomplete_lifecycle(job, "failed")
+            self.queue.update(job, "failed", message, publication_retry=retry)
+            return
+        deadline = datetime.fromtimestamp(retry.next_retry_at, UTC).isoformat()
+        LOGGER.warning("Job=%s publication attempt %s/%s failed; next retry at %s: %s",
+                       job["id"], retry.failed_attempts, retry.max_attempts, deadline, message)
+        self.queue.update(job, "queued", message, publication_retry=retry)
 
     def finish_incomplete_lifecycle(self, job: sqlite3.Row, state: str) -> None:
         data = self.queue.execution(job["id"])
@@ -437,6 +465,10 @@ class JobExecution(WorkflowOperations):
         directory = self.state / "runs" / str(job["id"])
         saved_result = directory / "result.json"
         data = self.queue.execution(job["id"])
+        if data.get("attempts") and data["attempts"][-1]["state"] == "completed":
+            if not saved_result.is_file():
+                raise RuntimeError("Completed execution result is missing; restore it before retrying")
+            self.progress(unrestricted=data["attempts"][-1].get("unrestricted", False))
         configuration = data.get("configuration")
         if configuration is None and not saved_result.exists():
             issue = self.github.api(f"repos/{repo}/issues/{number}")
@@ -458,6 +490,8 @@ class JobExecution(WorkflowOperations):
         path = self.checkout_path(repo, f"issue-{number}")
         self.progress(checkout=str(path))
         if not path.exists():
+            if saved_result.exists():
+                raise RuntimeError("Completed execution checkout is missing; restore it before retrying")
             self.require_disk_space()
             path.parent.mkdir(parents=True, exist_ok=True)
             LOGGER.info("Job=%s cloning repository=%s into %s", job["id"], repo, path)
@@ -474,7 +508,9 @@ class JobExecution(WorkflowOperations):
         if not recovery_only:
             LOGGER.info("Job=%s synchronizing branch=%s checkout=%s", job["id"], branch, path)
             self.git("git", "fetch", "origin", cwd=path)
-            if self.git("git", "branch", "-r", "--list", f"origin/{branch}", cwd=path):
+            # Reuse the exact local result on recovery. A newly advanced remote
+            # branch must not silently replace the commit we intended to publish.
+            if not saved and self.git("git", "branch", "-r", "--list", f"origin/{branch}", cwd=path):
                 # Fast-forward only. Never reset a checkout or discard local work.
                 self.git("git", "merge", "--ff-only", f"origin/{branch}", cwd=path)
             self.git("git", "config", "user.name", user["login"], cwd=path)
@@ -539,8 +575,9 @@ class JobExecution(WorkflowOperations):
                     raise RepositoryRemoved(repo)
                 if self.unrestricted_allowed is not None:
                     config["repository_unrestricted"] = self.unrestricted_allowed(repo)
+                attempt["unrestricted"] = config.get("repository_unrestricted", False)
                 self.progress(phase="executing", model=attempt["model"], reasoning_effort=attempt["reasoning_effort"],
-                              unrestricted=config.get("repository_unrestricted", False))
+                              unrestricted=attempt["unrestricted"])
                 result = self.redactor.value(self.executor.issue(path, context, directory, config))
                 validate_result(result)
                 atomic_json(saved_result, result)
@@ -566,10 +603,10 @@ class JobExecution(WorkflowOperations):
             LOGGER.info("Job=%s Codex finished: result=%s elapsed=%.1fs", job["id"], result["status"], time.monotonic() - started)
         self.progress(phase="publishing")
         with self.context_guard((repo, "issue", number)):
-            self.publish_issue(job, result, path, branch, base, recovery_only=recovery_only)
+            self.publish_issue(job, result, path, branch, base, recovery_only=recovery_only, saved=saved)
 
     def publish_issue(self, job: sqlite3.Row, result: dict[str, Any], path: Path, branch: str, base: str,
-                      *, recovery_only: bool = False) -> None:
+                      *, recovery_only: bool = False, saved: bool = False) -> None:
         repo, number = job["repo"], job["issue"]
         # Revalidate assignment, PR lifecycle and protections after a long run.
         LOGGER.info("Job=%s rechecking assignment, feedback and branch protection before publication", job["id"])
@@ -604,17 +641,15 @@ class JobExecution(WorkflowOperations):
         if self.git("git", "diff", "--name-only", f"origin/{base}...HEAD", cwd=path):
             if not self.confirm_issue_eligibility(job):
                 return
-            if recovery_only:
-                # A push can create a large pack. Continue with GitHub
-                # publication only when the implementation is already remote.
-                try:
-                    remote = self.git("git", "ls-remote", "--refs", "origin", f"refs/heads/{branch}", cwd=path)
-                except (RuntimeError, subprocess.TimeoutExpired) as error:
-                    raise DiskSpaceUnavailable("Could not verify the already-pushed result") from error
+            pushed = False
+            if saved:
+                # A push may have succeeded even if its response was lost.
+                remote = self.git("git", "ls-remote", "--refs", "origin", f"refs/heads/{branch}", cwd=path)
                 head = self.git("git", "rev-parse", "HEAD", cwd=path)
-                if remote != f"{head}\trefs/heads/{branch}":
+                pushed = remote == f"{head}\trefs/heads/{branch}"
+            if not pushed:
+                if recovery_only:
                     raise DiskSpaceUnavailable("Saved result needs a branch push before publication")
-            else:
                 LOGGER.info("Job=%s pushing branch=%s", job["id"], branch)
                 with self.authorized_repository_operation(repo) as current_repository:
                     if branch == current_repository["default_branch"]:
@@ -640,7 +675,10 @@ class JobExecution(WorkflowOperations):
                 LOGGER.info("Job=%s updating existing pull request=%s", job["id"], pull["html_url"])
                 existing_pull = self.github.api(f"repos/{repo}/pulls/{pull['number']}")
                 marker = parse_issue_marker(existing_pull.get("body") or "")
-                if not (marker and marker["fingerprint"] == job["fingerprint"] and marker["job_id"] == job["id"]) and not self.reply(job, pull["number"], result["message"], "review", latest):
+                created = bool(marker and marker["fingerprint"] == job["fingerprint"] and marker["job_id"] == job["id"])
+                if created:
+                    pull = existing_pull
+                elif not self.reply(job, pull["number"], result["message"], "review", latest):
                     return
             with self.queue.job_changes(job["id"]):
                 self.queue.db.execute("UPDATE jobs SET context=? WHERE id=?", (
@@ -681,6 +719,9 @@ class JobExecution(WorkflowOperations):
         self.progress(checkout=str(path))
         directory = self.state / "runs" / str(job["id"])
         saved = directory / "review-result.json"
+        attempts = self.queue.execution(job["id"]).get("attempts", [])
+        if attempts and attempts[-1]["state"] == "completed" and not saved.is_file():
+            raise RuntimeError("Completed review result is missing; restore it before retrying")
         if not path.exists():
             self.require_disk_space()
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -876,7 +917,11 @@ class DiscoveryWorker(Discovery, WorkflowOperations):
                 "next_poll": next_poll if self.config["repositories"] else None,
                 "next_responsibility": next_responsibility if self.config["repositories"] else None,
                 "next_notification": next_notification if self.config["repositories"] else None,
-                "effective_config": {key: self.config.get(key) for key in ("interval", "notification_overlap", "agent_id", "model", "reasoning_effort", "max_concurrent_jobs", "repository_discovery_interval", "invitation_poll_interval", "invitation_manager_enabled", "auto_accept_enabled")},
+                "effective_config": {key: self.config.get(key) for key in (
+                    "interval", "notification_overlap", "agent_id", "model", "reasoning_effort", "max_concurrent_jobs",
+                    "publication_max_attempts", "publication_retry_delay_seconds", "repository_discovery_interval",
+                    "invitation_poll_interval", "invitation_manager_enabled", "auto_accept_enabled",
+                )},
             })
 
         if self.snapshot != previous:

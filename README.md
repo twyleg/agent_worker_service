@@ -371,6 +371,41 @@ Codex request is checked against its journal and thread history before reuse.
 A local checkout with an unexpected branch, remote or conflicting history is
 blocked for manual resolution to protect existing work.
 
+### Automatic publication retries
+
+After Codex saves an issue or review result, the worker retries transient
+publication errors such as DNS failures, connection timeouts and temporary
+GitHub outages. Authentication failures, permission errors, rejected pushes
+and other permanent errors stop the job immediately. GitHub API rate limits
+continue to use the shared cooldown.
+
+Configure retries under **Settings → GitHub** or with `PATCH /api/v1/config`.
+
+| Setting | Default | Range |
+| --- | --- | --- |
+| `publication_max_attempts` | 5 including the first attempt | 1–20 |
+| `publication_retry_delay_seconds` | 5 seconds | 1–3600 |
+
+Set the limit to 1 to disable automatic retries. The delay doubles after each
+failure up to an hour. Each wait is randomized between half and all of the
+delay. With the defaults, the four waits are 2.5–5, 5–10, 10–20 and 20–40
+seconds. Other scheduling constraints can postpone a retry.
+
+During backoff, the job is `queued` and releases its execution slot. The worker
+keeps the checkout and saved result, rechecks eligibility and reconciles the
+remote branch, PR and publication markers before repeating writes. It does
+not run Codex again. The retry policy at the first failure, failed attempt
+count and deadline survive restarts in the existing SQLite execution record.
+Older records need no migration.
+
+Job details and the service log show the failed attempt count, last error
+and next retry time. The jobs API exposes these as
+`execution.publication_retry.failed_attempts`, `last_error` and `next_retry_at`
+(Unix seconds, or null when no retry is scheduled), alongside `max_attempts`
+and `initial_delay_seconds`. When the limit is reached, the job becomes
+`failed` with the last error. After fixing the cause, use **Retry job** or
+`POST /api/v1/jobs/{id}/retries` to start a fresh budget with current settings.
+
 ### Parallel execution
 
 **Settings → Codex → Maximum concurrent jobs** controls how many jobs can

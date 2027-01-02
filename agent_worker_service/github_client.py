@@ -126,7 +126,7 @@ class GitHub:
 
     def _request_locked(self, path: str, method: str, operation: Callable[[], Any]) -> Any:
         from github import GithubException, RateLimitExceededException
-        from requests import RequestException
+        from requests.exceptions import ChunkedEncodingError, ConnectionError, RequestException, SSLError, Timeout
 
         now = time.time()
         if self.rate_limits and self.rate_limits["remaining"] == 0 and self.rate_limits["reset"] > now:
@@ -177,8 +177,12 @@ class GitHub:
                 error.status,
                 f"GitHub operation {method} /{endpoint.lstrip('/')} failed (HTTP {error.status}); check token permissions and repository settings"
             ) from None
-        except RequestException:
+        except SSLError:
+            raise RuntimeError("GitHub API TLS verification failed") from None
+        except (ConnectionError, Timeout, ChunkedEncodingError):
             raise RuntimeError("GitHub API connection failed; check connectivity and retry") from None
+        except RequestException:
+            raise RuntimeError("GitHub API request failed; check the client configuration") from None
 
     def get_accessible_repositories(self) -> list[dict[str, Any]]:
         return self._collection("/user/repos", {

@@ -7,6 +7,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 from agent_worker_service.github_client import GitHub, RateLimitError
+from agent_worker_service.publication_retry import transient_publication_error
 
 
 def authenticate(github: GitHub, config: dict[str, Any]) -> dict[str, Any]:
@@ -131,6 +132,10 @@ def check_branch_protection(
     except RuntimeError as error:
         if agent_owned:
             return "unknown"
+        # A transport failure blocks this operation, but is not evidence that
+        # protection was revoked. Let the caller retry the entire check.
+        if transient_publication_error(error):
+            raise
         raise RepositoryAdmissionError(
             f"{repo}: branch protection status is unavailable. "
             "Branch protection is required for externally owned repositories. " + str(error)

@@ -5,13 +5,16 @@ import contextlib
 import json
 import logging
 import sqlite3
+import time
 from collections.abc import Callable, Collection, Iterator
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from agent_worker_service.changes import Notify, ignore_change
 from agent_worker_service.context import fingerprint
 from agent_worker_service.execution_stats import merge_measurement
+from agent_worker_service.publication_retry import PublicationRetry
 from agent_worker_service.redaction import Redactor
 
 LOGGER = logging.getLogger("agent_worker_service.workflow")
@@ -247,8 +250,19 @@ class Queue:
             )
             return True
 
+    retry_deadline = "json_extract(jobs.execution, '$.publication_retry.next_retry_at')"
+
+    def next_publication_retry(self, after: float) -> float | None:
+        return self.db.execute(
+            f"SELECT MIN({self.retry_deadline}) FROM jobs WHERE state='queued' AND {self.retry_deadline}>?",
+            (after,),
+        ).fetchone()[0]
+
     def next(self, blocked: set[str] | None = None, *, execution_available: bool = True) -> sqlite3.Row | None:
-        for row in self.db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY id"):
+        for row in self.db.execute(
+            f"SELECT * FROM jobs WHERE state='queued' AND COALESCE({self.retry_deadline}, 0)<=? ORDER BY id",
+            (time.time(),),
+        ):
             if row["repo"] in (blocked or set()):
                 continue
             if execution_available:
@@ -272,6 +286,7 @@ class Queue:
         return self.db.execute(self.blocking_investigations + " AND repo=?", (repo,)).fetchone() is not None
 
     scheduling_query = f"""SELECT jobs.*, repositories.github_id, repositories.generation, repositories.checkout_namespace,
+        {retry_deadline} AS publication_retry_at,
         CASE
             WHEN repositories.github_id IS NULL OR repositories.state!='ready' OR repositories.blacklisted!=0
                 THEN 'Repository monitoring or access is unavailable'
@@ -301,6 +316,8 @@ class Queue:
             return "Another job owns this resource"
         if job["database_blocker"]:
             return job["database_blocker"]
+        if job["publication_retry_at"] and job["publication_retry_at"] > time.time():
+            return "Waiting to retry publication"
         if generations.get(job["repo"]) != job["generation"]:
             return "Waiting for refreshed repository admission"
         if job["repo"] in blocked:
@@ -353,12 +370,18 @@ class Queue:
     def state(self, job_id: int) -> str:
         return self.db.execute("SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
 
-    def update(self, job: sqlite3.Row | dict[str, Any], state: str, error: str = "") -> None:
+    def update(self, job: sqlite3.Row | dict[str, Any], state: str, error: str = "", *,
+               publication_retry: PublicationRetry | None = None) -> None:
         with self.job_changes(job["id"]):
             self.db.execute("BEGIN IMMEDIATE")
             previous = self.state(job["id"])
             if self.execution_only and previous != "running":
                 return  # Discovery may have revoked this execution while Codex was running.
+            if publication_retry is not None:
+                # Persist the budget and deadline in the same transaction as the state transition.
+                data = self.execution(job["id"])
+                data["publication_retry"] = asdict(publication_retry)
+                self.db.execute("UPDATE jobs SET execution=? WHERE id=?", (json.dumps(data), job["id"]))
             self.db.execute("UPDATE jobs SET state=?, error=? WHERE id=? AND (state IS NOT ? OR error IS NOT ?)",
                             (state, error, job["id"], state, error))
             if state == "reviewed":

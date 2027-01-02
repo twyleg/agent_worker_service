@@ -9,6 +9,8 @@ export interface Settings {
   model: string | null
   reasoning_effort: string | null
   max_concurrent_jobs: number
+  publication_max_attempts: number
+  publication_retry_delay_seconds: number
   automatic_gc_enabled: boolean
   gc_interval: number
   checkout_retention_hours: number
@@ -176,6 +178,12 @@ export interface Details extends Job {
   transitions: { recorded_at: number; state: string; error: string }[]
   execution: null | {
     configuration?: { model: Option; reasoning_effort: Option; error?: string }
+    publication_retry?: {
+      failed_attempts: number
+      max_attempts: number
+      last_error: string
+      next_retry_at: number | null
+    }
     attempts?: ExecutionAttempt[]
     totals: {
       duration_seconds: number | null

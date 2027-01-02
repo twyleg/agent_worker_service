@@ -621,3 +621,31 @@ test('storage preview, confirmation, progress and warnings update live', async (
   await expect.poll(() => writes[2]).toEqual({ path: 'config', body: { automatic_gc_enabled: false } })
   expect(reads.filter((path) => path === 'storage').length).toBeGreaterThan(1)
 })
+
+test('publication retry details and settings', async ({ page }) => {
+  const { state, writes } = await service(page)
+  Object.assign(state.job, {
+    error: 'Could not resolve host',
+    execution: {
+      publication_retry: {
+        failed_attempts: 2,
+        max_attempts: 5,
+        last_error: 'Could not resolve host',
+        next_retry_at: Date.parse('2026-12-27T15:56:28Z') / 1000,
+      },
+    },
+  })
+  await page.goto('/jobs/1')
+  await expect(page.getByText('2 of 5')).toBeVisible()
+  await expect(page.getByText('Could not resolve host')).toBeVisible()
+  await expect(page.getByRole('main').getByText('27.12.2026 07:56:28')).toBeVisible()
+  await expect(page.getByText('Retry job')).toHaveCount(0)
+  await page.goto('/settings?tab=github')
+  await page.getByLabel('Maximum publication attempts').fill('3')
+  await page.getByLabel('Initial retry delay').fill('10')
+  await page.getByRole('button', { name: 'Save settings' }).click()
+  await expect.poll(() => writes.at(-1)?.body).toEqual({
+    publication_max_attempts: 3,
+    publication_retry_delay_seconds: 10,
+  })
+})

@@ -65,8 +65,8 @@ function Editor({ config, tab }: { config: Config; tab: string }) {
       </label>
     )
   }
-  function storageNumber(
-    key: 'gc_interval' | 'checkout_retention_hours' | 'artifact_retention_hours' |
+  function numberField(
+    key: 'publication_max_attempts' | 'publication_retry_delay_seconds' | 'gc_interval' | 'checkout_retention_hours' | 'artifact_retention_hours' |
       'low_disk_warning_gib' | 'minimum_free_space_gib',
     label: string,
     unit: string,
@@ -83,7 +83,7 @@ function Editor({ config, tab }: { config: Config; tab: string }) {
             required
             min={min}
             max={max}
-            step={key === 'gc_interval' ? 1 : 'any'}
+            step={key === 'gc_interval' || key.startsWith('publication_') ? 1 : 'any'}
             value={values[key]}
             onChange={(event) => edit({ [key]: Number(event.target.value) })}
           />
@@ -228,6 +228,15 @@ function Editor({ config, tab }: { config: Config; tab: string }) {
             </p>
           </section>
           <section id="github" hidden={tab !== 'github'}>
+            <h2>Publication retries</h2>
+            <div className="filters">
+              {numberField('publication_max_attempts', 'Maximum publication attempts', 'attempts', 1, 20)}
+              {numberField('publication_retry_delay_seconds', 'Initial retry delay', 'seconds', 1, 3600)}
+            </div>
+            <p className="form-text mb-4">
+              The limit includes the first attempt. The delay doubles after each failure, up to one hour.
+              Each wait is randomized between half and all of that delay.
+            </p>
             <h2>Repository discovery and invitations</h2>
             <div className="filters mb-3">
               {seconds('repository_discovery_interval', 'Repository discovery interval')}
@@ -263,11 +272,11 @@ function Editor({ config, tab }: { config: Config; tab: string }) {
               Automatic garbage collection
             </label>
             <div className="filters">
-              {storageNumber('gc_interval', 'Cleanup interval', 'seconds', 1, 604800)}
-              {storageNumber('checkout_retention_hours', 'Completed checkout retention', 'hours', 0, 87600)}
-              {storageNumber('artifact_retention_hours', 'Inactive development artifact retention', 'hours', 0, 87600)}
-              {storageNumber('low_disk_warning_gib', 'Low disk warning', 'GiB', 0, 1048576)}
-              {storageNumber('minimum_free_space_gib', 'Minimum free space for execution', 'GiB', 0, 1048576)}
+              {numberField('gc_interval', 'Cleanup interval', 'seconds', 1, 604800)}
+              {numberField('checkout_retention_hours', 'Completed checkout retention', 'hours', 0, 87600)}
+              {numberField('artifact_retention_hours', 'Inactive development artifact retention', 'hours', 0, 87600)}
+              {numberField('low_disk_warning_gib', 'Low disk warning', 'GiB', 0, 1048576)}
+              {numberField('minimum_free_space_gib', 'Minimum free space for execution', 'GiB', 0, 1048576)}
             </div>
             <p className="form-text mt-2">Preview and run manual cleanup from Resource usage on the dashboard.</p>
           </section>

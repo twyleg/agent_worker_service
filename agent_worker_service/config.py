@@ -28,6 +28,8 @@ class RuntimeSettings(BaseModel):
     model: str | None = Field(default=None, max_length=200)
     reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = None
     max_concurrent_jobs: int = Field(default=1, ge=1)
+    publication_max_attempts: int = Field(default=5, ge=1, le=20)
+    publication_retry_delay_seconds: int = Field(default=5, ge=1, le=3600)
 
     automatic_gc_enabled: bool = True
     gc_interval: int = Field(default=3600, ge=1, le=604800)

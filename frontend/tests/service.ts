@@ -28,6 +28,8 @@ export async function service(page: Page) {
     invitation_manager_enabled: false,
     auto_accept_enabled: false,
     max_concurrent_jobs: 1,
+    publication_max_attempts: 5,
+    publication_retry_delay_seconds: 5,
     automatic_gc_enabled: true,
     gc_interval: 3600,
     checkout_retention_hours: 24,
